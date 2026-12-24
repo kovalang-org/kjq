@@ -1,0 +1,188 @@
+import kjq::query
+import kjq::value
+import std
+import std::stack
+
+// Whether a filter, the source of a fold, surely doesn't look at its input. Then the first state can
+// be the input itself, to be changed in place: `reduce range(9) as $i (.; …)`.
+fn (m: Machine).ignores_input(first: u32) bool {
+    var id: u32 = first
+    for {
+        let node: Node = m.program.nodes[usize(id)]
+        match node {
+            Node.Number, Node.Variable, Node.Global => return true
+            Node.Field => id = node.of
+            Node.Iterate => id = node.of
+            Node.Pipe => id = node.left
+            Node.Builtin => {
+                if node.id != RANGE && node.id != INPUTS {
+                    return false
+                }
+                // Nested ranges can use the parser's full depth. Near the end of an evaluator
+                // stack, keep the input rather than descending to prove it unnecessary.
+                if stack::is_low() {
+                    return false
+                }
+                for argument in m.program.list(node.arguments) {
+                    if !m.ignores_input(argument) {
+                        return false
+                    }
+                }
+                return true
+            }
+            _ => return false
+        }
+    }
+}
+
+// The last state, null after an update without a result.
+fn (m: mut Machine)->reduce(
+    id: u32,
+    initial: Value,
+    frame: u32,
+    input: Value,
+    tracks: bool,
+    io: std::Io,
+) Value!Stop {
+    let fold: query::Fold = m.program.folds[usize(id)]
+    let state: usize = m.kept.len()
+    m.kept->push(m.heap->keep(initial))
+    let trail: Trail = m.trail()
+    let place: usize = m.rests.len()
+    m.rests->push(Rest{ step: Step.Keep{ place: u32(state) }, next: 0, .. })
+    let update = Rest{
+        step: Step.Update{ fold: id, place: u32(state) },
+        next: u32(place),
+        frame: frame,
+        tracks: tracks,
+        ..
+    }
+    let ended: !Stop = m->bind_all(fold.source, fold.pattern, frame, input, tracks, update, io)
+    m.rests->keep_first(place)
+    if ended.error != null {
+        return ended.error
+    }
+    let last: Value = m.kept[state]
+    m.kept->keep_first(state)
+    m->go_back(trail)
+    return last
+}
+
+fn (m: mut Machine)->foreach(
+    id: u32,
+    initial: Value,
+    frame: u32,
+    input: Value,
+    tracks: bool,
+    next: u32,
+    io: std::Io,
+) !Stop {
+    let fold: query::Fold = m.program.folds[usize(id)]
+    let state: usize = m.kept.len()
+    m.kept->push(m.heap->keep(initial))
+    let place: usize = m.rests.len()
+    let extract = Rest{
+        step: Step.Extract{ fold: id, place: u32(state) },
+        next: next,
+        frame: frame,
+        tracks: tracks,
+        ..
+    }
+    m.rests->push(extract)
+    let update = Rest{
+        step: Step.Update{ fold: id, place: u32(state) },
+        next: u32(place),
+        frame: frame,
+        tracks: tracks,
+        ..
+    }
+    let ended: !Stop = m->bind_all(fold.source, fold.pattern, frame, input, tracks, update, io)
+    m.rests->keep_first(place)
+    if ended.error != null {
+        return ended.error
+    }
+    m.kept->keep_first(state)
+}
+
+// `first(f)`
+fn (m: mut Machine)->first(
+    node: u32,
+    frame: u32,
+    input: Value,
+    tracks: bool,
+    io: std::Io,
+) Value!Stop {
+    if m.is_single(node, frame) {
+        return try m->one(node, frame, input, tracks, io)
+    }
+    let place: usize = m.kept.len()
+    m.kept->push(NULL)
+    let rest = Rest{ step: Step.First{ place: u32(place) }, next: 0, .. }
+    let ended: !Stop = m->run_with(node, frame, input, tracks, rest, io)
+    let found: Value = m.kept[place]
+    m.kept->keep_first(place)
+    if ended.error == null {
+        return Stop.None
+    }
+    if ended.error == Stop.Enough && m.label == u32(place) {
+        return found
+    }
+    return ended.error
+}
+
+// `last(f)`. As in jq it is no path, even if `f` is.
+fn (m: mut Machine)->last(node: u32, frame: u32, input: Value, io: std::Io) Value!Stop {
+    if m.is_single(node, frame) {
+        return try m->one(node, frame, input, false, io)
+    }
+    let place: usize = m.kept.len()
+    m.kept->push(NULL)
+    // Whether there is one.
+    m.kept->push(value::FALSE)
+    let rest = Rest{ step: Step.Last{ place: u32(place) }, next: 0, .. }
+    try m->run_with(node, frame, input, false, rest, io)
+    let found: Value = m.kept[place]
+    let is_empty: bool = !m.kept[place + 1].is_truthy()
+    m.kept->keep_first(place)
+    if is_empty {
+        return Stop.None
+    }
+    return found
+}
+
+// `limit($n; f)`, for each `$n`.
+fn (m: mut Machine)->take_first(
+    count: Value,
+    f: u32,
+    frame: u32,
+    input: Value,
+    tracks: bool,
+    next: u32,
+    io: std::Io,
+) !Stop {
+    let order: i32 = try m->compare(count, Value.number(0.0))
+    if order < 0 {
+        return m->raise("limit doesn't support negative count")
+    }
+    if order == 0 {
+        return
+    }
+    let left: usize = m.kept.len()
+    m.kept->push(count)
+    let rest = Rest{ step: Step.Count{ place: u32(left) }, next: next, .. }
+    let ended: !Stop = m->run_with(f, frame, input, tracks, rest, io)
+    m.kept->keep_first(left)
+    if ended.error != null && (ended.error != Stop.Enough || m.label != u32(left)) {
+        return ended.error
+    }
+}
+
+fn (m: mut Machine)->count_down(left: u32, v: Value, next: u32, io: std::Io) !Stop {
+    let before: Value = m.kept[usize(left)]
+    m.kept[usize(left)] = try m->operate(query::Operator.Subtract, before, Value.number(1.0))
+    try m->emit(next, v, io)
+    let now: Value = m.kept[usize(left)]
+    if (try m->compare(now, Value.number(0.0))) <= 0 {
+        return m->stop_at(left)
+    }
+}

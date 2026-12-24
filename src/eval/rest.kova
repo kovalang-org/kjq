@@ -1,0 +1,296 @@
+// What is still to be done with a result. It is data, not a function, so that it can go on in
+// whatever stack has room: see `stack.kova`.
+
+import kjq::value
+import std
+import std::stack
+
+// `rests[next]` goes on with what comes of the step.
+struct Rest {
+    step: Step,
+    next: u32,
+    frame: u32 = 0,
+    tracks: bool = false,
+    // What the nodes named in the step look at, if not at the result.
+    input: Value = value::NULL,
+}
+
+// Numbers without a comment are nodes, `place` one in `Machine.kept`.
+enum Step {
+    // The end of the filter.
+    Output,
+    // `[f]`
+    Gather,
+    // The node, with the result for its input.
+    Then {
+        node: u32,
+    },
+    // The node, once for each result.
+    Also {
+        node: u32,
+    },
+    Choose {
+        then: u32,
+        otherwise: u32,
+    },
+    Iterate {
+        optional: bool,
+    },
+    // After the left side of `and` and `or`.
+    Decide {
+        right: u32,
+        decisive: bool,
+    },
+    Truth,
+    // After the left side of `//`: `place` says whether it gave anything.
+    Found {
+        place: u32,
+    },
+    // Inside a `try`, whose own errors come from below.
+    Pass,
+    // Variables are set from the result, in each way there is.
+    Bind {
+        pattern: u32,
+    },
+    // The result is a key for the patterns `unpacking[first..<end]`.
+    Unpack {
+        first: u32,
+        end: u32,
+    },
+    // `place` has the operands so far.
+    Operand {
+        node: u32,
+        step: u32,
+        place: u32,
+    },
+    // The first state of a fold; `place` has its input for `reduce`.
+    Reduce {
+        fold: u32,
+        place: u32,
+    },
+    Foreach {
+        fold: u32,
+    },
+    // The next round of a fold, whose state is at `place`.
+    Update {
+        fold: u32,
+        place: u32,
+    },
+    Extract {
+        fold: u32,
+        place: u32,
+    },
+    // The result goes to `place`.
+    Keep {
+        place: u32,
+    },
+    // `first(f)` and `last(f)`: so it does here, and `place + 1` says that there is one.
+    First {
+        place: u32,
+    },
+    Last {
+        place: u32,
+    },
+    // `limit($n; f)`: after its count, and after a result.
+    Limit {
+        node: u32,
+    },
+    Count {
+        place: u32,
+    },
+    // A path that starts at `from` in `Machine.path` is complete.
+    Path {
+        from: u32,
+    },
+    Event {
+        place: u32,
+    },
+    // The path of an assignment, `edits[edit]`.
+    Edit {
+        edit: u32,
+    },
+    // The value of the assignment `node`.
+    Assign {
+        node: u32,
+    },
+}
+
+// Runs a node, with `rest` for each of its results.
+fn (m: mut Machine)->run_with(
+    node: u32,
+    frame: u32,
+    input: Value,
+    tracks: bool,
+    rest: Rest,
+    io: std::Io,
+) !Stop {
+    let place: usize = m.rests.len()
+    m.rests->push(rest)
+    let ended: !Stop = m->run(node, frame, input, tracks, u32(place), io)
+    m.rests->keep_first(place)
+    if ended.error != null {
+        return ended.error
+    }
+}
+
+// Goes on with a result. Never ends in `Stop.None`: it would end what gives the results.
+fn (m: mut Machine)->emit(next: u32, result: Value, io: std::Io) !Stop {
+    let rest: Rest = m.rests[usize(next)]
+    match rest.step {
+        Step.Gather => {
+            m.heap->gather(result)
+            return
+        }
+        Step.Output => {
+            try m->put_out(result, io)
+            return
+        }
+        _ => {}
+    }
+    if stack::is_low() {
+        try m->emit_on_new_stack(next, result, io)
+        return
+    }
+    let depth: usize = m.depth
+    m.depth += 1
+    let ended: !Stop = m->go_on(rest, result, io)
+    m.depth = depth
+    if ended.error != null && ended.error != Stop.None {
+        return ended.error
+    }
+}
+
+// From step to step as long as each has one result.
+fn (m: mut Machine)->go_on(first: Rest, result: Value, io: std::Io) !Stop {
+    var rest: Rest = first
+    var v: Value = result
+    for {
+        let step: Step = rest.step
+        match step {
+            Step.Gather => {
+                m.heap->gather(v)
+                return
+            }
+            Step.Output => {
+                try m->put_out(v, io)
+                return
+            }
+            Step.Then => {
+                if rest.tracks || !m.is_single(step.node, rest.frame) {
+                    try m->run(step.node, rest.frame, v, rest.tracks, rest.next, io)
+                    return
+                }
+                v = try m->one(step.node, rest.frame, v, false, io)
+            }
+            Step.Update => {
+                let old: Value = m.kept[usize(step.place)]
+                m.kept[usize(step.place)] = NULL
+                let update: u32 = m.program.folds[usize(step.fold)].update
+                if rest.tracks || !m.is_single(update, rest.frame) {
+                    try m->run(update, rest.frame, old, rest.tracks, rest.next, io)
+                    return
+                }
+                v = try m->one(update, rest.frame, old, false, io)
+            }
+            Step.Bind => {
+                if !m->bind_variable(step.pattern, rest.frame, v) {
+                    try m->bind_each(step.pattern, rest.frame, v, rest.next, io)
+                    return
+                }
+            }
+            Step.Truth => v = Value.boolean(v.is_truthy())
+            Step.Found => {
+                if !v.is_truthy() {
+                    return
+                }
+                m.kept[usize(step.place)] = value::TRUE
+            }
+            Step.Keep => {
+                m.kept[usize(step.place)] = m.heap->keep(v)
+                return
+            }
+            _ => {
+                try m->take_step(rest, v, io)
+                return
+            }
+        }
+        rest = m.rests[usize(rest.next)]
+    }
+}
+
+fn (m: mut Machine)->put_out(result: Value, io: std::Io) !Stop {
+    let output: ?fn(mut Machine, Value, std::Io) !Stop = m.sink
+    if output != null {
+        try output(mut m, result, io)
+    }
+}
+
+fn (m: mut Machine)->take_step(rest: Rest, v: Value, io: std::Io) !Stop {
+    let step: Step = rest.step
+    let next: u32 = rest.next
+    let frame: u32 = rest.frame
+    let tracks: bool = rest.tracks
+    match step {
+        Step.Also => try m->run(step.node, frame, rest.input, tracks, next, io)
+        Step.Choose => {
+            var chosen: u32 = step.otherwise
+            if v.is_truthy() {
+                chosen = step.then
+            }
+            try m->run(chosen, frame, rest.input, tracks, next, io)
+        }
+        Step.Iterate => try m->each(v, tracks, step.optional, next, io)
+        Step.Decide => {
+            if v.is_truthy() == step.decisive {
+                try m->emit(next, Value.boolean(step.decisive), io)
+                return
+            }
+            let truth = Rest{ step: Step.Truth, next: next, .. }
+            try m->run_with(step.right, frame, rest.input, false, truth, io)
+        }
+        Step.Pass => try m->pass(next, v, io)
+        Step.Unpack => try m->unpack_with(usize(step.first), usize(step.end), frame, v, next, io)
+        Step.Operand => {
+            try m->add_operand(rest, step.node, usize(step.step), usize(step.place), v, io)
+        }
+        Step.Reduce => {
+            let whole: Value = m.kept[usize(step.place)]
+            m.kept[usize(step.place)] = NULL
+            let last: Value = try m->reduce(step.fold, v, frame, whole, tracks, io)
+            try m->emit(next, last, io)
+        }
+        Step.Foreach => try m->foreach(step.fold, v, frame, rest.input, tracks, next, io)
+        Step.Extract => {
+            m.kept[usize(step.place)] = m.heap->keep(v)
+            let seen: Value = m.kept[usize(step.place)].lent()
+            let extract: u32 = m.program.folds[usize(step.fold)].extract
+            try m->run(extract, frame, seen, tracks, next, io)
+        }
+        Step.First => {
+            m.kept[usize(step.place)] = m.heap->keep(v)
+            return m->stop_at(step.place)
+        }
+        Step.Last => {
+            m.kept[usize(step.place)] = m.heap->keep(v)
+            m.kept[usize(step.place) + 1] = value::TRUE
+        }
+        Step.Limit => try m->take_first(v, step.node, frame, rest.input, tracks, next, io)
+        Step.Count => try m->count_down(step.place, v, next, io)
+        Step.Path => try m->end_path(usize(step.from), rest.input, v, next, io)
+        Step.Event => try m->take_event(usize(step.place), v, tracks, next, io)
+        Step.Edit => try m->edit_found(usize(step.edit), v, frame, rest.input, io)
+        Step.Assign => try m->edit_with(step.node, v, frame, rest.input, tracks, next, io)
+        _ => panic("`go_on` takes these")
+    }
+}
+
+// An error from what comes after a `try` isn't the `try`'s.
+fn (m: mut Machine)->pass(next: u32, v: Value, io: std::Io) !Stop {
+    let sent: !Stop = m->emit(next, v, io)
+    if sent.error != null {
+        if sent.error == Stop.Raised {
+            m.passing += 1
+        }
+        return sent.error
+    }
+}

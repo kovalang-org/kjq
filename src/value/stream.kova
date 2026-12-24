@@ -1,0 +1,226 @@
+// `--stream`: instead of whole values the parser gives events, `[path, leaf]` for each value that
+// has nothing in it, and `[path]` where an array or object ends that had something. As in jq the
+// grammar has its own words for what is wrong, and takes a little more: `[[1] [2]]`.
+
+import kjq::kind
+import std
+
+// One step of the path to where the parser is.
+enum Step {
+    Index {
+        at: usize,
+    },
+    // In an object, before its next key.
+    NoKey,
+    // Text of its own: the heap may have been released since the last event.
+    Key {
+        text: String,
+    },
+}
+
+// What was read last in the innermost container.
+enum Last implements std::Equality {
+    OpenArray,
+    OpenObject,
+    Comma,
+    Colon,
+    Value,
+}
+
+struct Stream {
+    is_on: bool = false,
+    path: List<Step> = List<Step>.new(),
+    last: Last = Last.Comma,
+    // A leaf or key that no `,`, `:` or closing bracket has taken yet. There is none between events.
+    pending: ?Value = null,
+    // Whether `[path]` comes next, for a container whose last leaf has just been given.
+    is_closing: bool = false,
+    // The path of the last event, good until the heap forgets something. Where containers end their
+    // paths are its first steps, one less each time.
+    given: Value = NULL,
+    releases: usize = 0,
+}
+
+fn (p: mut Parser)->reset_stream() {
+    p.stream = Stream{ is_on: p.stream.is_on, .. }
+}
+
+fn (s: Stream).path_value(h: mut Heap) Value {
+    var steps = List<Value>.new()
+    for step in s.path {
+        match step {
+            Step.Index => steps->push(Value.number(f64(step.at)))
+            Step.NoKey => steps->push(NULL)
+            Step.Key => steps->push(h->string(step.text))
+        }
+    }
+    return h->array(steps)
+}
+
+fn (s: mut Stream)->event(h: mut Heap, leaf: Value) Value {
+    s.given = s.path_value(mut h)
+    s.releases = h.releases
+    return h->array([s.given.lent(), leaf])
+}
+
+// The end of the innermost container, whose event, if any, has the path to its last item.
+fn (p: mut Parser)->close_event(h: mut Heap) Value {
+    let s: mut Stream = mut p.stream
+    if s.given.len() >= s.path.len() && s.releases == h.releases {
+        s.given = h->slice(s.given.lent(), 0, s.path.len())
+    } else {
+        s.given = s.path_value(mut h)
+        s.releases = h.releases
+    }
+    let event: Value = h->array([s.given.lent()])
+    s.is_closing = false
+    p->leave_stream()
+    return event
+}
+
+fn (p: mut Parser)->leave_stream() {
+    p.stream.path->pop()
+    p.stream.last = Last.Value
+    p.has_value = p.stream.path.len() > 0
+    if !p.has_value {
+        p.place = Place.Top
+    }
+}
+
+// Takes a string or literal inside a container.
+fn (p: mut Parser)->stream_value(v: Value) {
+    p.stream.pending = v
+    p.stream.last = Last.Value
+    p.has_value = true
+}
+
+// Takes `c`, one of `[]{},:`. Gives the event that it completes.
+fn (p: mut Parser)->stream_mark(c: u8, end: usize, h: mut Heap) ?Value!Fault {
+    let s: mut Stream = mut p.stream
+    let depth: usize = s.path.len()
+    var is_array = false
+    var has_key = false
+    var index: usize = 0
+    if depth > 0 {
+        let step: Step = s.path[depth - 1]
+        match step {
+            Step.Index => {
+                is_array = true
+                index = step.at
+            }
+            Step.Key => has_key = true
+            Step.NoKey => {}
+        }
+    }
+    match c {
+        '[', '{' => {
+            if (c == '[' && s.pending != null) || (c == '{' && p.has_value) {
+                return fault("Expected a separator between values", end)
+            }
+            let mark: String = mark_text(c)
+            if depth > 0 && s.last == Last.OpenObject {
+                return fault("Expected string key after '{', not '${mark}'", end)
+            }
+            if depth > 0 && s.last == Last.Comma && !is_array {
+                return fault("Expected string key after ',' in object, not '${mark}'", end)
+            }
+            if c == '[' {
+                s.path->push(Step.Index{ at: 0 })
+                s.last = Last.OpenArray
+            } else {
+                s.path->push(Step.NoKey)
+                s.last = Last.OpenObject
+            }
+            p.place = Place.Item
+            p.has_value = false
+            return null
+        }
+        ':' => {
+            if depth == 0 || is_array {
+                return fault("':' not as part of an object", end)
+            }
+            if s.pending == null {
+                return fault("Expected string key before ':'", end)
+            }
+            if s.pending.kind != kind::STRING {
+                return fault("Object keys must be strings", end)
+            }
+            s.path[depth - 1] = Step.Key{ text: h.text(s.pending).clone() }
+            s.pending = null
+            s.last = Last.Colon
+            p.has_value = false
+            return null
+        }
+        ',' => {
+            if !p.has_value {
+                return fault("Expected value before ','", end)
+            }
+            if !is_array && !has_key {
+                return fault("Objects must consist of key:value pairs", end)
+            }
+            let event: ?Value
+            let leaf: ?Value = s.pending
+            if leaf != null {
+                event = s->event(mut h, leaf)
+            } else {
+                event = null
+            }
+            s.pending = null
+            s.last = Last.Comma
+            p.has_value = false
+            if is_array {
+                s.path[depth - 1] = Step.Index{ at: index + 1 }
+            } else {
+                s.path[depth - 1] = Step.NoKey
+            }
+            return event
+        }
+        _ => {}
+    }
+    let mark: String = mark_text(c)
+    if depth == 0 {
+        return fault("Unmatched '${mark}' at the top-level", end)
+    }
+    if s.last == Last.Comma {
+        if c == ']' {
+            return fault("Expected another array element", end)
+        }
+        return fault("Expected another key:value pair", end)
+    }
+    if c == ']' && !is_array {
+        return fault("Unmatched ']' in the middle of an object", end)
+    }
+    if c == '}' && is_array {
+        return fault("Unmatched '}' in the middle of an array", end)
+    }
+    let leaf: ?Value = s.pending
+    if leaf != null {
+        if c == '}' && !has_key {
+            return fault("Objects must consist of key:value pairs", end)
+        }
+        let event: Value = s->event(mut h, leaf)
+        s.pending = null
+        s.is_closing = true
+        return event
+    }
+    if s.last == Last.Colon {
+        return fault("Missing value in key:value pair", end)
+    }
+    if s.last == Last.Value {
+        return p->close_event(mut h)
+    }
+    p->leave_stream()
+    if c == ']' {
+        return p.stream->event(mut h, EMPTY_ARRAY)
+    }
+    return p.stream->event(mut h, EMPTY_OBJECT)
+}
+
+fn mark_text(c: u8) String {
+    match c {
+        '[' => return "["
+        '{' => return "{"
+        ']' => return "]"
+        _ => return "}"
+    }
+}

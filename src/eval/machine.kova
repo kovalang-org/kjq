@@ -1,0 +1,405 @@
+// Runs a filter's tree over values.
+//
+// Two functions walk the tree. `one` gives the result of a node that has at most one, and is where
+// nearly all work is done: it loops where the last step of a node is another node, so a function
+// that ends in a call of itself takes no stack. `run` is for any node: it hands each result to
+// `emit`, which does the rest of the filter (`rest.kova`), and goes on when that returns. Which
+// nodes have at most one result is found beforehand (`count_results`).
+//
+// Everything that ends a step early comes back as a `Stop`: no result, an error, a `break`, `halt`.
+// Whoever has a use for it takes it; all others pass it on with `try`.
+//
+// A path is found by the same two functions, with `tracks`: each step from a value into it is
+// added to `Machine.path`, and `Machine.at` is the value the path leads to. `one` leaves its steps
+// there with its result; `run` takes them back after each `emit`. A value that isn't the one at the
+// path only fails when something looks into it, as in jq.
+//
+// What is held while other steps run is kept: `value::Heap->keep` first, then a slot, the list
+// `kept` or a local. An input that is used more than once is passed as `input.lent()`.
+
+import kjq::builtin
+import kjq::kind
+import kjq::query
+import kjq::value
+import std
+import std::math
+
+pub type Heap = value::Heap
+
+pub type Value = value::Value
+
+type Node = query::Node
+
+const NULL: Value = value::NULL
+
+/// Why a step ended without a result.
+pub enum Stop implements std::Error, std::Equality {
+    // It has none.
+    None,
+    // An error: `Machine.raised`.
+    Raised,
+    // A built-in has seen enough: `Machine.label`, its place in `kept`, says which. No `try` takes this for an error.
+    Enough,
+    // `halt`: `Machine.halted`.
+    Halted,
+}
+
+// What a call of a function has of its own. `slots` and `arguments` are where its variables and
+// arguments start in the lists of `Machine`.
+struct Frame {
+    // The frame of the function it was defined in.
+    parent: u32,
+    slots: u32,
+    arguments: u32,
+    // Whether each argument has at most one result, and those of the functions around it.
+    is_single: bool,
+}
+
+// A filter passed to a function, and the frame its variables are in.
+struct Argument {
+    node: u32,
+    frame: u32,
+}
+
+/// How many results a node has.
+enum Count implements std::Equality {
+    Many,
+    // One or none if the arguments of the function it is in have.
+    ByArguments,
+    One,
+}
+
+pub struct Machine {
+    pub heap: Heap,
+    program: query::Program,
+    // For each of the program's nodes and patterns.
+    counts: List<Count>,
+    pattern_counts: List<Count>,
+    // Whether the program has `input`, `debug` or `stderr`.
+    reads_or_prints: bool,
+    // The program's constants.
+    numbers: List<Value>,
+    strings: List<Value>,
+    // `$ENV`, named arguments and imported data, by the `id` of `Node.Global`.
+    globals: List<Value>,
+    frames: List<Frame>,
+    arguments: List<Argument>,
+    slots: List<Value>,
+    // What steps that are still running have so far. Each adds its places when it begins and takes
+    // them off when it ends, so that the places of those inside it always come after.
+    kept: List<Value>,
+    // What is still to be done with the results of the steps that are running. Each takes off what it
+    // has put here.
+    rests: List<Rest>,
+    edits: List<Edit>,
+    // Patterns that are still to be matched.
+    unpacking: List<Unpacking>,
+    path: List<Value>,
+    at: Value,
+    pub raised: Value,
+    // How many `try`s the current error has already passed from outside: it isn't theirs.
+    passing: usize,
+    label: u32,
+    next_label: u64,
+    pub halted: ?Halt,
+    // How many calls of `one`, `run` and `emit` are inside each other.
+    depth: usize,
+    /// Whether a filter has ever needed a second stack.
+    pub has_grown: bool,
+    // How many stacks are full.
+    stacks: usize,
+    // What is done with the filter's results.
+    sink: ?fn(mut Machine, Value, std::Io) !Stop,
+    pub inputs: Inputs,
+    pub output: Output,
+    functions: List<builtin::Function>,
+    searches: List<builtin::RegexFunction>,
+    regexes: builtin::Regexes,
+    clock: builtin::Clock,
+    pub library_paths: List<String>,
+    /// Whether it runs inside another program: it reads no library and no other file, and `debug` and
+    /// `stderr` print nothing. It goes less deep, too.
+    pub is_embedded: bool,
+    pub host: ?Host,
+    // The directories of the command and of the filter.
+    pub jq_origin: String,
+    pub program_origin: String,
+}
+
+pub fn Machine.new() Machine {
+    return Machine{
+        heap: Heap.new(),
+        program: query::Program.new(),
+        counts: List<Count>.new(),
+        pattern_counts: List<Count>.new(),
+        reads_or_prints: false,
+        numbers: List<Value>.new(),
+        strings: List<Value>.new(),
+        globals: List<Value>.new(),
+        frames: List<Frame>.new(),
+        arguments: List<Argument>.new(),
+        slots: List<Value>.new(),
+        kept: List<Value>.new(),
+        rests: List<Rest>.new(),
+        edits: List<Edit>.new(),
+        unpacking: List<Unpacking>.new(),
+        path: List<Value>.new(),
+        at: NULL,
+        raised: NULL,
+        passing: 0,
+        label: 0,
+        next_label: 0,
+        halted: null,
+        depth: 0,
+        has_grown: false,
+        stacks: 0,
+        sink: null,
+        inputs: Inputs{ reader: value::Reader.new(), .. },
+        output: Output.new(),
+        functions: List<builtin::Function>.new(),
+        searches: List<builtin::RegexFunction>.new(),
+        regexes: builtin::Regexes.new(),
+        clock: builtin::Clock.new(),
+        library_paths: List<String>.new(),
+        is_embedded: false,
+        host: null,
+        jq_origin: ".",
+        program_origin: ".",
+    }
+}
+
+/// Runs the filter that `load` has read, and hands each result to `emit`. A `Stop.Raised` leaves its
+/// error in `raised`.
+pub fn (m: mut Machine)->start(
+    input: Value,
+    emit: own fn(mut Machine, Value, std::Io) !Stop,
+    io: std::Io,
+) !Stop {
+    let kept: usize = m.kept.len()
+    m.sink = emit
+    m.passing = 0
+    let body: u32 = m.program.units[0].body
+    let ended: !Stop = m->run_with(
+        body,
+        0,
+        input,
+        false,
+        Rest{ step: Step.Output, next: 0, .. },
+        io,
+    )
+    m.kept->keep_first(kept)
+    m.path->clear()
+    if ended.error != null {
+        return ended.error
+    }
+}
+
+/// Forgets what has been made since the mark. Between two inputs.
+pub fn (m: mut Machine)->release(mark: mut value::Mark) {
+    m.heap->release(mut mark, mut m.kept)
+}
+
+/// How `halt` and `halt_error` end the program.
+pub struct Halt {
+    /// Below 0 it counts, without its sign, only with `--exit-status`.
+    pub status: i32 = 0,
+    // To be written to stderr.
+    pub message: ?Value = null,
+}
+
+fn (m: mut Machine)->raise(message: String) Stop {
+    m.raised = m.heap->string(message)
+    return Stop.Raised
+}
+
+// `Node.Call.levels` of what is defined outside the program, and so uses nothing of it.
+const FROM_MAIN: u32 = u32.MAX
+
+fn (m: Machine).frame_out(frame: u32, levels: u32) u32 {
+    if levels == FROM_MAIN {
+        return 0
+    }
+    var found: u32 = frame
+    for _ in 0..<levels {
+        found = m.frames[usize(found)].parent
+    }
+    return found
+}
+
+fn (m: Machine).slot(frame: u32, levels: u32, slot: u32) usize {
+    return usize(m.frames[usize(m.frame_out(frame, levels))].slots + slot)
+}
+
+fn (m: Machine).argument(frame: u32, levels: u32, index: u32) Argument {
+    let from: Frame = m.frames[usize(m.frame_out(frame, levels))]
+    return m.arguments[usize(from.arguments + index)]
+}
+
+fn (m: Machine).is_single(node: u32, frame: u32) bool {
+    let count: Count = m.counts[usize(node)]
+    return count.is_single(m.frames[usize(frame)])
+}
+
+fn (count: Count).is_single(frame: Frame) bool {
+    match count {
+        Count.One => return true
+        Count.ByArguments => return frame.is_single
+        Count.Many => return false
+    }
+}
+
+// The frame a function runs in. `oldest` is the first that the caller has opened itself: such a
+// frame gives its place to the new one if nothing refers to it any more, so that a recursion
+// without end takes no memory.
+fn (m: mut Machine)->enter(id: u32, arguments: u32, levels: u32, frame: u32, oldest: usize) u32 {
+    let function: query::Function = m.program.functions[usize(id)]
+    let parent: u32 = m.frame_out(frame, levels)
+    if function.parameters == 0 && function.slots == 0 {
+        return parent
+    }
+    var is_single: bool = m.frames[usize(parent)].is_single
+    var is_needed: bool = usize(frame) < oldest || parent == frame
+    var opened = Frame{
+        parent: parent,
+        slots: u32(m.slots.len()),
+        arguments: u32(m.arguments.len()),
+        is_single: false,
+    }
+    for i in 0..<usize(function.parameters) {
+        let node: u32 = m.program.list(arguments)[i]
+        let step: Node = m.program.nodes[usize(node)]
+        is_single = is_single && m.is_single(node, frame)
+        var argument = Argument{ node: node, frame: frame }
+        match step {
+            Node.Parameter => argument = m.argument(frame, step.levels, step.index)
+            _ => {}
+        }
+        is_needed = is_needed || argument.frame == frame
+        m.arguments->push(argument)
+    }
+    opened.is_single = is_single
+    if !is_needed {
+        let old: Frame = m.frames[usize(frame)]
+        for i in 0..<usize(function.parameters) {
+            let argument: Argument = m.arguments[usize(opened.arguments) + i]
+            m.arguments[usize(old.arguments) + i] = argument
+        }
+        m.arguments->keep_first(usize(old.arguments) + usize(function.parameters))
+        m.slots->keep_first(usize(old.slots))
+        m.frames->keep_first(usize(frame))
+        opened.arguments = old.arguments
+        opened.slots = old.slots
+    }
+    m->open(opened, function.slots)
+    return u32(m.frames.len() - 1)
+}
+
+// The rounds of `follow` or `follow_each` when a function ends in a call of itself. Like the passes
+// of any loop each leaves garbage: only the input of the next is still needed, what is in `kept`,
+// and variables bound since the mark, unless their frame has gone.
+struct Rounds {
+    calls: usize = 0,
+    // Taken at the second call.
+    mark: value::Mark = value::START,
+    // The oldest frame in which a variable was bound since the mark.
+    bound: u32 = NO_FRAME,
+}
+
+const NO_FRAME: u32 = u32.MAX
+
+fn (rounds: mut Rounds)->bind(frame: u32) {
+    rounds.bound = math::min(rounds.bound, frame)
+}
+
+// After `enter` has opened `frame` for the function, from the second call on. Gives the input, which may have moved.
+fn (m: mut Machine)->next_round(
+    rounds: mut Rounds,
+    function: u32,
+    frame: u32,
+    tracks: bool,
+    input: Value,
+) Value {
+    if rounds.calls == 2 {
+        rounds.mark = m.heap->mark()
+        rounds.bound = NO_FRAME
+        return input
+    }
+    let called: query::Function = m.program.functions[usize(function)]
+    if rounds.bound >= frame && called.parameters + called.slots > 0 {
+        // It has taken the place of the frame before, and has no variable yet.
+        rounds.bound = NO_FRAME
+    }
+    if tracks || rounds.bound != NO_FRAME {
+        return input
+    }
+    m.kept->push(input)
+    m.heap->release(mut rounds.mark, mut m.kept)
+    return m.kept->pop() ?? NULL
+}
+
+fn (m: mut Machine)->open(frame: Frame, slots: u32) {
+    for _ in 0..<slots {
+        m.slots->push(NULL)
+    }
+    m.frames->push(frame)
+}
+
+// Forgets what was opened since there were `frames` frames.
+fn (m: mut Machine)->leave(frames: usize) {
+    if m.frames.len() > frames {
+        let first: Frame = m.frames[frames]
+        m.frames->keep_first(frames)
+        m.arguments->keep_first(usize(first.arguments))
+        m.slots->keep_first(usize(first.slots))
+    }
+}
+
+fn (m: mut Machine)->new_label() u64 {
+    let label: u64 = m.next_label
+    m.next_label += 1
+    return label
+}
+
+// The error that `break` raises: in jq a `try` catches it like any other.
+fn (m: mut Machine)->raise_break(label: Value) Stop {
+    let key: Value = m.heap->string(BREAK_KEY)
+    var pair: [2]Value = [key, label]
+    m.raised = m.heap->object(mut pair)
+    return Stop.Raised
+}
+
+// Whether the error is the `break` of this label.
+fn (m: Machine).is_break(cause: Stop, label: u64) bool {
+    if cause != Stop.Raised || m.raised.kind != kind::OBJECT || m.raised.len() != 1 {
+        return false
+    }
+    let found: Value = m.heap.member(m.raised, BREAK_KEY) ?? NULL
+    return found.kind == kind::NUMBER && m.heap.number(found) == f64(label)
+}
+
+const BREAK_KEY: String = "__jq"
+
+fn (m: mut Machine)->stop_at(label: u32) Stop {
+    m.label = label
+    return Stop.Enough
+}
+
+// How far a path has come.
+struct Trail {
+    length: usize,
+    at: Value,
+}
+
+fn (m: Machine).trail() Trail {
+    return Trail{ length: m.path.len(), at: m.at }
+}
+
+fn (m: mut Machine)->go_back(trail: Trail) {
+    m.path->keep_first(trail.length)
+    m.at = trail.at
+}
+
+fn (m: mut Machine)->go_to(key: Value, v: Value) {
+    m.path->push(key)
+    m.at = v
+}

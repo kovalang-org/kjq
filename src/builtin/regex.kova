@@ -1,0 +1,677 @@
+// jq's functions on regular expressions: `test`, `match`, `capture`, `scan`, `splits`, `split` with
+// flags, `sub` and `gsub`.
+//
+// A running filter has one `Regexes`, which keeps the patterns it has compiled. A call is resolved
+// once, by `find_regex("scan/1")`, and made by
+//
+// ```
+// let found: value::Value!builtin::Raised =
+//     regexes->call(function, mut heap, input, pattern, flags)
+// ```
+//
+// - `flags` is null where the filter has no such argument: `scan/1`, `sub/2`, `gsub/2`.
+// - `Test` gives a boolean, `Split` its array. `Match`, `Capture`, `Scan` and `Splits` give an array
+//   too: its items are the results of the call, none, one or many.
+// - `Sub` and `Gsub` give an array for the evaluator to go through: by turns the text before a match
+//   and the object of its captures, last the text after the last match. The replacement is run on
+//   each object, and all its results for that one are added at once:
+//
+// ```
+// var made = builtin::Replaced.new()
+// for i in 0..<(found.len() / 2) {
+//     // `results`: a list of what the replacement gives for `heap.item(found, 2 * i + 1)`.
+//     try made->add(mut heap, heap.item(found, 2 * i), results)
+// }
+// // An array again, of the results of the call.
+// let all: value::Value = made.finish(mut heap, input, heap.item(found, found.len() - 1))
+// ```
+//
+// - Where the arguments have several results, `test`, `match` and `capture` go through the patterns
+//   for each of the flags, the others through the flags for each of the patterns.
+//
+// jq searches with Oniguruma, kjq with `std::regex`: `translate` rewrites the one's syntax into the
+// other's.
+import kjq::kind
+import kjq::value
+import std
+import std::ascii
+import std::math
+import std::regex
+import std::utf8
+
+pub enum RegexFunction implements std::Equality {
+    Test,
+    Match,
+    Capture,
+    Scan,
+    Splits,
+    Split,
+    Sub,
+    Gsub,
+}
+
+/// The function on regular expressions called `name`, with its arity after a slash.
+pub fn find_regex(name: String) ?RegexFunction {
+    match name {
+        "test/1", "test/2" => return RegexFunction.Test
+        "match/1", "match/2" => return RegexFunction.Match
+        "capture/1", "capture/2" => return RegexFunction.Capture
+        "scan/1", "scan/2" => return RegexFunction.Scan
+        "splits/1", "splits/2" => return RegexFunction.Splits
+        "split/2" => return RegexFunction.Split
+        "sub/2", "sub/3" => return RegexFunction.Sub
+        "gsub/2", "gsub/3" => return RegexFunction.Gsub
+        _ => return null
+    }
+}
+
+/// The patterns a filter has used, compiled.
+pub struct Regexes {
+    kept: List<Pattern>,
+    // The one to make place when there are too many.
+    oldest: usize,
+    // Of the matches found last: each match, then its groups.
+    spans: List<Span>,
+}
+
+const MAX_KEPT: usize = 32
+
+pub fn Regexes.new() Regexes {
+    return Regexes{ kept: List<Pattern>.new(), oldest: 0, spans: List<Span>.new() }
+}
+
+// Bytes of the text searched.
+struct Span {
+    from: usize,
+    to: usize,
+}
+
+// A group that took no part in the match.
+const NOWHERE: Span = Span{ from: 0xFFFF_FFFF_FFFF, to: 0xFFFF_FFFF_FFFF }
+
+pub fn (r: mut Regexes)->call(
+    function: RegexFunction,
+    h: mut value::Heap,
+    input: value::Value,
+    pattern: value::Value,
+    flags: ?value::Value,
+) value::Value!Raised {
+    var wanted: value::Value = pattern
+    var options: value::Value = flags ?? value::NULL
+    var is_global = true
+    match function {
+        RegexFunction.Test, RegexFunction.Match, RegexFunction.Capture => {
+            if flags == null && pattern.kind != kind::STRING {
+                if pattern.kind != kind::ARRAY || pattern.len() == 0 {
+                    return raise(mut h, "${pattern.type_name()} not a string or array")
+                }
+                wanted = h.item(pattern, 0)
+                options = h.item(pattern, 1)
+            }
+            is_global = false
+        }
+        RegexFunction.Sub => is_global = false
+        _ => {}
+    }
+    let is_text: bool = options.kind == kind::STRING || options.kind == kind::NULL
+    if is_global && !is_text {
+        // jq adds the "g" to the flags.
+        let g: value::Value = h->string("g")
+        if function == RegexFunction.Scan {
+            return try add(mut h, g, options)
+        }
+        return try add(mut h, options, g)
+    }
+    if input.kind != kind::STRING {
+        return type_error(mut h, input, "cannot be matched, as it is not a string")
+    }
+    if wanted.kind != kind::STRING {
+        return type_error(mut h, wanted, "is not a string")
+    }
+    if !is_text {
+        return type_error(mut h, options, "is not a string")
+    }
+    let kept: ?usize = r.find(h.text(wanted), h.text(options))
+    let at: usize
+    if kept != null {
+        at = kept
+    } else {
+        let made: Pattern!BadPattern = Pattern.compile(h.text(wanted), h.text(options))
+        if made.error != null {
+            if !made.error.is_flag {
+                return raise(mut h, "Regex failure: ${made.error.problem}")
+            }
+            var given: String = h.text(options).clone()
+            if function == RegexFunction.Scan {
+                given = "g${given}"
+            } else if is_global {
+                given->push('g')
+            }
+            return raise(mut h, "${given} is not a valid modifier string")
+        }
+        at = r->keep(own made)
+    }
+    let p: Pattern = r.kept[at]
+    if function == RegexFunction.Test && !p.skips_empty {
+        return value::Value.boolean(p.regex.found_in(h.text(input)))
+    }
+    r.spans->clear()
+    p.search(h.text(input), is_global || p.is_global, mut r.spans)
+    match function {
+        RegexFunction.Test => return value::Value.boolean(r.spans.len() > 0)
+        RegexFunction.Match => return p.matches(mut h, input, r.spans)
+        RegexFunction.Capture => return p.captures(mut h, input, r.spans, false)
+        RegexFunction.Sub, RegexFunction.Gsub => return p.captures(mut h, input, r.spans, true)
+        RegexFunction.Scan => return p.texts(mut h, input, r.spans)
+        RegexFunction.Splits, RegexFunction.Split => {
+            var pieces = List<value::Value>.new()
+            var from: usize = 0
+            for i in 0..<(r.spans.len() / p.groups.names.len()) {
+                let found: Span = r.spans[i * p.groups.names.len()]
+                pieces->push(input.part(from, found.from))
+                from = found.to
+            }
+            pieces->push(input.part(from, input.len()))
+            return h->array(pieces)
+        }
+    }
+}
+
+fn (r: Regexes).find(source: String, flags: String) ?usize {
+    for i, p in r.kept {
+        if p.source == source && p.flags == flags {
+            return i
+        }
+    }
+    return null
+}
+
+fn (r: mut Regexes)->keep(p: own Pattern) usize {
+    if r.kept.len() < MAX_KEPT {
+        r.kept->push(own p)
+        return r.kept.len() - 1
+    }
+    let at: usize = r.oldest
+    r.kept[at] = own p
+    r.oldest = (at + 1) % MAX_KEPT
+    return at
+}
+
+struct Pattern {
+    source: String,
+    flags: String,
+    regex: regex::Regex,
+    groups: Captures,
+    is_global: bool,
+    skips_empty: bool,
+    can_be_empty: bool,
+}
+
+struct BadPattern implements std::Error {
+    problem: String,
+    is_flag: bool = false,
+}
+
+fn Pattern.compile(source: String, flags: String) Pattern!BadPattern {
+    var is_global = false
+    var skips_empty = false
+    var written = ""
+    for c in flags.bytes() {
+        match c {
+            'g' => is_global = true
+            'n' => skips_empty = true
+            'i' => written->append("(?i)")
+            'x' => written->append("(?x)")
+            // Oniguruma's names: its `single line`, `$` at the end alone, is always on.
+            'm', 'p' => written->append("(?s)")
+            's' => {}
+            _ => return BadPattern{ problem: "", is_flag: true }
+        }
+    }
+    let groups: Captures = try translate(source, mut written)
+    let made: regex::Regex!regex::SyntaxError = regex::Regex.compile(written)
+    if made.error != null {
+        return bad(problem_of(made.error))
+    }
+    if made.group_names().len() != groups.count + 1 {
+        return bad("a comment with a parenthesis is not supported")
+    }
+    let has_boundary: bool = source.contains("\\b") || source.contains("\\B")
+    let can_be_empty: bool = has_boundary || made.matches_whole("")
+    return Pattern{
+        source: source.clone(),
+        flags: flags.clone(),
+        regex: own made,
+        groups: own groups,
+        is_global: is_global,
+        skips_empty: skips_empty,
+        can_be_empty: can_be_empty,
+    }
+}
+
+fn bad(problem: String) BadPattern {
+    return BadPattern{ problem: problem.clone(), .. }
+}
+
+// In jq's words where it has the same fault.
+fn problem_of(e: regex::SyntaxError) String {
+    match e.kind {
+        regex::SyntaxErrorKind.MissingParen => return "end pattern with unmatched parenthesis"
+        regex::SyntaxErrorKind.UnexpectedParen => return "unmatched close parenthesis"
+        regex::SyntaxErrorKind.MissingBracket => return "premature end of char-class"
+        regex::SyntaxErrorKind.BadRange => return "empty range in char class"
+        regex::SyntaxErrorKind.TrailingBackslash => return "end pattern at escape"
+        regex::SyntaxErrorKind.MissingRepeatArgument => {
+            return "target of repeat operator is not specified"
+        }
+        regex::SyntaxErrorKind.TooManyGroups => {
+            return "more than 32 captures, each $ counting as one"
+        }
+        _ => {}
+    }
+    if e.text == "" {
+        return "the pattern is too large"
+    }
+    return "${e.text} is not supported"
+}
+
+fn (p: Pattern).search(s: String, is_global: bool, spans: mut List<Span>) {
+    if p.groups.count == 0 && !p.can_be_empty {
+        for m in p.regex.all_matches(s) {
+            spans->push(Span{ from: m.start, to: m.end })
+            if !is_global {
+                return
+            }
+        }
+        return
+    }
+    for m in p.regex.all_groups(s) {
+        p.add(s, m, mut spans)
+        if !is_global && spans.len() > 0 {
+            spans->keep_first(p.groups.names.len())
+            return
+        }
+    }
+}
+
+// Adds a match, and those right after it that jq finds and std passes over: an empty one that
+// touches it, and what begins at the line feed a `$` stood before.
+fn (p: Pattern).add(s: String, m: regex::Groups, spans: mut List<Span>) {
+    var end: usize = m.end
+    for g in p.groups.ends {
+        if m.numbered(g) != null {
+            end = m.end - 1
+        }
+    }
+    if m.start < end || !p.skips_empty {
+        for g in p.groups.numbers {
+            let group: ?regex::Match = m.numbered(g)
+            if group == null {
+                spans->push(NOWHERE)
+            } else {
+                spans->push(
+                    Span{ from: math::min(group.start, end), to: math::min(group.end, end) },
+                )
+            }
+        }
+    }
+    // Where jq goes on. After an empty match that is a character further, as in std.
+    let at: usize
+    if m.start < end {
+        at = end
+    } else if end < m.end {
+        at = m.end
+    } else {
+        return
+    }
+    if at == m.end && !p.can_be_empty {
+        return
+    }
+    let next: ?regex::Groups = p.regex.groups_at(s, at)
+    if next != null && (next.end == at || at < m.end) {
+        p.add(s, next, mut spans)
+    }
+}
+
+// The objects of `match`.
+fn (p: Pattern).matches(h: mut value::Heap, input: value::Value, spans: []Span) value::Value {
+    if spans.len() == 0 {
+        return value::EMPTY_ARRAY
+    }
+    let offset: value::Value = h->string("offset")
+    let length: value::Value = h->string("length")
+    let string: value::Value = h->string("string")
+    let name: value::Value = h->string("name")
+    let captures: value::Value = h->string("captures")
+    let names: List<value::Value> = p.names_in(mut h)
+    var all = List<value::Value>.new()
+    var groups = List<value::Value>.new()
+    // The code points before the byte `at`.
+    var at: usize = 0
+    var count: usize = 0
+    for found in spans.chunks(p.groups.names.len()) {
+        count += utf8::count(h.text(input)[at..<found[0].from])
+        at = found[0].from
+        groups->clear()
+        for i, span in found {
+            let start: f64
+            let len: f64
+            if span.from == NOWHERE.from {
+                start = -1.0
+                len = 0.0
+            } else {
+                start = f64(count + utf8::count(h.text(input)[at..<span.from]))
+                len = f64(utf8::count(h.text(input)[span.from..<span.to]))
+            }
+            let part: value::Value = part_at(input, span)
+            var fields: [8]value::Value = [
+                offset,
+                value::Value.number(start),
+                length,
+                value::Value.number(len),
+                string,
+                part,
+                name,
+                names[i],
+            ]
+            if i > 0 {
+                if len == 0.0 {
+                    // jq's order.
+                    fields[2] = string
+                    fields[3] = part
+                    fields[4] = length
+                    fields[5] = value::Value.number(0.0)
+                }
+                groups->push(h->object(mut fields))
+            } else {
+                fields[6] = captures
+                all->append(fields)
+            }
+        }
+        let first: usize = all.len() - 8
+        all[first + 7] = h->array(groups)
+        let object: value::Value = h->object(mut all[first..])
+        all->keep_first(first)
+        all->push(object)
+    }
+    return h->array(all)
+}
+
+fn (p: Pattern).names_in(h: mut value::Heap) List<value::Value> {
+    var names = List<value::Value>.new()
+    for name in p.groups.names {
+        if name == "" {
+            names->push(value::NULL)
+        } else {
+            names->push(h->string(name))
+        }
+    }
+    return names
+}
+
+fn part_at(input: value::Value, span: Span) value::Value {
+    if span.from == NOWHERE.from {
+        return value::NULL
+    }
+    return input.part(span.from, span.to)
+}
+
+// The objects of `capture`; `with_gaps` each after the text before its match, and at the end the
+// text that is left.
+fn (p: Pattern).captures(
+    h: mut value::Heap,
+    input: value::Value,
+    spans: []Span,
+    with_gaps: bool,
+) value::Value {
+    let names: List<value::Value> = p.names_in(mut h)
+    var all = List<value::Value>.new()
+    var pairs = List<value::Value>.new()
+    var from: usize = 0
+    for found in spans.chunks(p.groups.names.len()) {
+        if with_gaps {
+            all->push(input.part(from, found[0].from))
+            from = found[0].to
+        }
+        pairs->clear()
+        for i, span in found {
+            if names[i].kind != kind::NULL {
+                pairs->push(names[i])
+                pairs->push(part_at(input, span))
+            }
+        }
+        all->push(h->object(mut pairs))
+    }
+    if with_gaps {
+        all->push(input.part(from, input.len()))
+    }
+    return h->array(all)
+}
+
+// The results of `scan`.
+fn (p: Pattern).texts(h: mut value::Heap, input: value::Value, spans: []Span) value::Value {
+    var all = List<value::Value>.new()
+    var groups = List<value::Value>.new()
+    for found in spans.chunks(p.groups.names.len()) {
+        if found.len() == 1 {
+            all->push(part_at(input, found[0]))
+            continue
+        }
+        groups->clear()
+        for span in found[1..] {
+            groups->push(part_at(input, span))
+        }
+        all->push(h->array(groups))
+    }
+    return h->array(all)
+}
+
+/// The results of `sub` while they are made: the first from the first result of the replacement for
+/// every match, the second from the second.
+pub struct Replaced {
+    texts: List<String>,
+}
+
+pub fn Replaced.new() Replaced {
+    return Replaced{ texts: List<String>.new() }
+}
+
+/// Adds the text before a match, and what the replacement gave for the match.
+pub fn (r: mut Replaced)->add(
+    h: mut value::Heap,
+    gap: value::Value,
+    results: []value::Value,
+) !Raised {
+    for i, v in results {
+        if v.kind != kind::STRING && v.kind != kind::NULL {
+            // Always an error.
+            try add(mut h, gap, v)
+        }
+        if i == r.texts.len() {
+            r.texts->push("")
+        }
+        r.texts[i]->append(h.text(gap))
+        if v.kind == kind::STRING {
+            r.texts[i]->append(h.text(v))
+        }
+    }
+}
+
+/// The array of the results, `rest` being the text after the last match.
+pub fn (r: Replaced).finish(
+    h: mut value::Heap,
+    input: value::Value,
+    rest: value::Value,
+) value::Value {
+    if r.texts.len() == 0 {
+        return h->array([input])
+    }
+    var all = List<value::Value>.new()
+    for text in r.texts {
+        let start: value::Value = h->string(text)
+        all->push(h->join_strings(start, rest))
+    }
+    return h->array(all)
+}
+
+// The groups of a pattern, by their numbers in std's.
+struct Captures {
+    count: usize,
+    // Those jq has, the whole match first, and their names, "" for those without one.
+    numbers: List<usize>,
+    names: List<String>,
+    // Those that hold the line feed after a `$`.
+    ends: List<usize>,
+}
+
+fn (g: mut Captures)->add(name: String) {
+    g.count += 1
+    g.numbers->push(g.count)
+    g.names->push(name.clone())
+}
+
+// Adds the group that `rest` starts with, `(?<name>`, and returns the length of that. std has no `-`
+// in a name and no name twice, so it isn't told the name.
+fn (g: mut Captures)->add_named(rest: String) usize!BadPattern {
+    let end: usize = rest.index_of(">") ?? rest.len()
+    let name: String = rest[3..<end]
+    let first: u8 = name.get(0) ?? 0
+    if end == rest.len() || (first < 0x80 && first != '_' && !ascii::is_letter(first)) {
+        return bad("invalid group name <${name}>")
+    }
+    g->add(name)
+    return end + 1
+}
+
+// Writes a pattern in the syntax of `std::regex`. Most of Oniguruma's, `ONIG_SYNTAX_PERL_NG`, is the
+// same there, or an error; this rewrites what isn't.
+fn translate(source: String, out: mut String) Captures!BadPattern {
+    var groups = Captures{
+        count: 0,
+        numbers: List<usize>.from([0]),
+        names: List<String>.from([""]),
+        ends: List<usize>.new(),
+    }
+    var is_extended: bool = out.contains("x")
+    var is_in_class = false
+    var at: usize = 0
+    for at < source.len() {
+        let rest: String = source[at..]
+        let next: u8 = rest.get(1) ?? 0
+        // How much of `rest` this pass reads, and what it becomes, if not itself.
+        var len: usize = 1
+        var other = ""
+        match rest[0] {
+            '\\' => {
+                len = math::min(2, rest.len())
+                match next {
+                    'd' => other = "\\p{Nd}"
+                    'D' => other = "\\P{Nd}"
+                    'e' => other = "\\x1B"
+                    'R' => {
+                        if !is_in_class {
+                            other = "(?:\\r\\n|[\\n-\\r\\x{85}\\x{2028}\\x{2029}])"
+                        }
+                    }
+                    'Z' => {
+                        if !is_in_class {
+                            other = groups->add_end()
+                        }
+                    }
+                    'Q' => len = rest.index_of("\\E") ?? rest.len()
+                    _ => {}
+                }
+            }
+            '[' => {
+                if !is_in_class {
+                    is_in_class = true
+                    len += usize(u8(next == '^'))
+                    len += usize(u8(rest.get(len) == ']'))
+                } else if next == ':' {
+                    // No longer than `[:^xdigit:]`.
+                    let end: ?usize = rest[..<math::min(11, rest.len())].index_of(":]")
+                    if end != null && end >= 2 {
+                        len = end + 2
+                        other = try posix_class(rest[2..<end])
+                    }
+                }
+            }
+            ']' => is_in_class = false
+            // `(?x)` is for the outside of a class only.
+            ' ', '\t', '\n', '\r', 0x0B, 0x0C => {
+                if is_in_class {
+                    other = "\\x{${rest[0]:X}}"
+                }
+            }
+            '#' => {
+                if is_extended && !is_in_class {
+                    len = rest.index_of("\n") ?? rest.len()
+                }
+            }
+            '$' => {
+                if !is_in_class {
+                    other = groups->add_end()
+                }
+            }
+            '(' => {
+                if is_in_class {
+                    // A bracket is itself there.
+                } else if next != '?' {
+                    groups->add("")
+                } else if rest.starts_with("(?<") && rest.get(3) != '=' && rest.get(3) != '!' {
+                    len = try groups->add_named(rest)
+                    other = "("
+                } else if rest.get(2) == 'P' {
+                    return bad("undefined group option")
+                } else {
+                    for c in rest[2..].bytes() {
+                        if !ascii::is_letter(c) {
+                            break
+                        }
+                        is_extended = is_extended || c == 'x'
+                    }
+                }
+            }
+            _ => {}
+        }
+        if other == "" {
+            out->append(rest[..<len])
+        } else {
+            out->append(other)
+        }
+        at += len
+    }
+    return groups
+}
+
+// `$` matches at the end and before a line feed at the end. std can't look ahead, so there it takes
+// the line feed, in a group that tells `Pattern.add` to give it back.
+fn (g: mut Captures)->add_end() String {
+    g.count += 1
+    g.ends->push(g.count)
+    return "(?:$|(\\n)\\z)"
+}
+
+// The set named `name`, for the inside of a class. std's own are ASCII's.
+fn posix_class(name: String) String!BadPattern {
+    match name {
+        "alnum" => return "\\pL\\p{Nl}\\p{Mc}\\p{Nd}"
+        "alpha" => return "\\pL\\p{Nl}\\p{Mc}"
+        "ascii", "xdigit" => return "[:${name}:]"
+        "blank" => return "\\p{Zs}\\t"
+        "cntrl" => return "\\p{Cc}"
+        "digit" => return "\\p{Nd}"
+        "graph" => return "\\pL\\pM\\pN\\pP\\pS\\p{Cf}\\p{Co}"
+        "lower" => return "\\p{Ll}\\xAA\\xBA"
+        "print" => return "\\pL\\pM\\pN\\pP\\pS\\p{Cf}\\p{Co}\\p{Zs}"
+        "punct" => return "\\pP\\pS"
+        "space" => return "\\s"
+        "upper" => return "\\p{Lu}"
+        "word" => return "\\w"
+        _ => {}
+    }
+    if name.starts_with("^") {
+        return bad("[:${name}:] is not supported")
+    }
+    return bad("invalid POSIX bracket type")
+}

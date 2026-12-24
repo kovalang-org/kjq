@@ -1,0 +1,185 @@
+// JSON values, kept in a heap and named by plain data.
+//
+// A `Value` is 16 bytes that copy freely. What doesn't fit, texts, items and members, lies in the
+// `Heap` that made it, so keeping a value a second time costs the same however large it is.
+//
+// The heap changes a container in place when nobody else can see the change, and copies it otherwise.
+// A place past the end of what all others see is free: a longer array or object may share the cells
+// of the shorter one. Anything else changes in place only if nobody else has the container, which two
+// marks tell. A value read out of a container is lent: it still belongs there. Storing a lent value
+// (`array`, `push`, `put` do it, `keep` does it for a list of your own) marks the container it names
+// as shared, and what a shared one has is never changed again.
+// So the holder of a value that isn't lent must not use it twice: pass `v.lent()` to whoever only
+// looks, or `keep` that and hold on to it. What was lent is good until its owner is changed. A heap
+// built for development or tests panics where this was forgotten (`checked.kova`).
+//
+// Nothing is freed one by one. A loop that makes garbage takes a `mark` before it starts and calls
+// `release` after a pass.
+
+import kjq::kind
+
+// The compiler takes no constant of another module in a pattern.
+const NULL_KIND: u8 = kind::NULL
+
+const FALSE_KIND: u8 = kind::FALSE
+
+const TRUE_KIND: u8 = kind::TRUE
+
+const NUMBER_KIND: u8 = kind::NUMBER
+
+const STRING_KIND: u8 = kind::STRING
+
+const ARRAY_KIND: u8 = kind::ARRAY
+
+const OBJECT_KIND: u8 = kind::OBJECT
+
+pub struct Value {
+    pub kind: u8,
+    // The text is written as it is: a string without escapes, a number's literal in jq's own form.
+    // Of an object: it may have holes (`holes.kova`).
+    is_plain: bool,
+    // Someone else holds this container. In a run's header: more than one does.
+    is_lent: bool,
+    // An array whose items are some of another array's, a shared one: it has no header of its own.
+    is_part: bool,
+    // Bytes of text, items, or cells of an object: two for a member. A number without a text has 0.
+    size: u32,
+    // Where the text or the items start in the heap; the bits of a number without a text.
+    at: u64,
+}
+
+pub const NULL: Value = Value{
+    kind: kind::NULL,
+    is_plain: false,
+    is_lent: false,
+    is_part: false,
+    size: 0,
+    at: 0,
+}
+
+pub const TRUE: Value = Value{
+    kind: kind::TRUE,
+    is_plain: false,
+    is_lent: false,
+    is_part: false,
+    size: 0,
+    at: 0,
+}
+
+pub const FALSE: Value = Value{
+    kind: kind::FALSE,
+    is_plain: false,
+    is_lent: false,
+    is_part: false,
+    size: 0,
+    at: 0,
+}
+
+pub const EMPTY_STRING: Value = Value{
+    kind: kind::STRING,
+    is_plain: true,
+    is_lent: false,
+    is_part: false,
+    size: 0,
+    at: 0,
+}
+
+pub const EMPTY_ARRAY: Value = Value{
+    kind: kind::ARRAY,
+    is_plain: false,
+    is_lent: false,
+    is_part: false,
+    size: 0,
+    at: 0,
+}
+
+pub const EMPTY_OBJECT: Value = Value{
+    kind: kind::OBJECT,
+    is_plain: false,
+    is_lent: false,
+    is_part: false,
+    size: 0,
+    at: 0,
+}
+
+pub fn Value.boolean(b: bool) Value {
+    if b {
+        return TRUE
+    }
+    return FALSE
+}
+
+pub fn Value.number(x: f64) Value {
+    return Value{
+        kind: kind::NUMBER,
+        is_plain: false,
+        is_lent: false,
+        is_part: false,
+        size: 0,
+        at: f64.to_bits(x),
+    }
+}
+
+/// A number that keeps no text, but stands in the filter as it is. jq has -0 for `-` of a computed
+/// 0 and 0 for `-` of one that was written.
+pub fn (v: Value).written() Value {
+    var number: Value = v
+    number.is_plain = true
+    return number
+}
+
+pub fn (v: Value).is_written() bool {
+    return v.is_plain
+}
+
+/// Whether it is a number with the digits it was read with, which may say more than its `f64`.
+pub fn (v: Value).has_digits() bool {
+    return v.kind == kind::NUMBER && v.size > 0
+}
+
+/// jq's name of the type.
+pub fn (v: Value).type_name() String {
+    match v.kind {
+        NULL_KIND => return "null"
+        FALSE_KIND, TRUE_KIND => return "boolean"
+        NUMBER_KIND => return "number"
+        STRING_KIND => return "string"
+        ARRAY_KIND => return "array"
+        _ => return "object"
+    }
+}
+
+/// What `if` takes for true: all but `null` and `false`.
+pub fn (v: Value).is_truthy() bool {
+    return v.kind != kind::NULL && v.kind != kind::FALSE
+}
+
+/// Items of an array, members of an object, bytes of a string.
+pub fn (v: Value).len() usize {
+    if v.kind == kind::OBJECT {
+        return usize(v.size) / 2
+    }
+    return usize(v.size)
+}
+
+/// Whether they are the same value and not only equal ones. Empty containers are all the same.
+pub fn (v: Value).is_same(other: Value) bool {
+    return v.kind == other.kind && v.size == other.size && v.at == other.at
+}
+
+/// The same value for someone who only looks at it, while the caller holds on to it.
+pub fn (v: Value).lent() Value {
+    var seen: Value = v
+    seen.is_lent = true
+    return seen
+}
+
+// Where the text or the items end. It wraps, as sums of places do in what is called most: used on
+// the heap, a wrong place panics all the same, and a second check at each use is much code.
+fn (v: Value).end() usize {
+    return usize(v.at) +% usize(v.size)
+}
+
+pub fn (v: Value).is_container() bool {
+    return v.kind == kind::ARRAY || v.kind == kind::OBJECT
+}

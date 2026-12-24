@@ -1,0 +1,52 @@
+import std::testing
+
+test "escapes" {
+    let text: String = "a\"b'c&<>\t\r\n\\\0é"
+    var out = ""
+    append_csv(mut out, text)
+    testing::expect(out == "\"a\"\"b'c&<>\t\r\n\\\\0é\"")
+    out->clear()
+    append_tsv(mut out, text)
+    testing::expect(out == r#"a"b'c&<>\t\r\n\\\0é"#)
+    out->clear()
+    append_html(mut out, text)
+    testing::expect(out == "a&quot;b&apos;c&amp;&lt;&gt;\t\r\n\\\\0é")
+    out->clear()
+    append_sh(mut out, text)
+    testing::expect(out == "'a\"b'\\''c&<>\t\r\n\\\\0é'")
+}
+
+test "URIs" {
+    var out = ""
+    append_uri(mut out, "aZ09-_.~ %/é\0")
+    testing::expect(out == "aZ09-_.~%20%25%2F%C3%A9%00")
+    out = "<"
+    testing::expect(append_uri_decoded(mut out, "a+%20%c3%A9é%00"))
+    testing::expect(out == "<a+ éé\0")
+    for text in ["ab%", "%4", "%g1", "%+1", "%FF", "%C3", "a%C3b"] {
+        out = "<"
+        testing::expect(!append_uri_decoded(mut out, text))
+        testing::expect(out == "<")
+    }
+}
+
+test "base64" {
+    var out = ""
+    let cases: [_][2]String = [
+        ["w6k/Pg==", "é?>"],
+        ["w6k/Pg", "é?>"],
+        // Bits left over, and text after the padding.
+        ["YR", "a"],
+        ["YWI=!!", "ab"],
+        ["=", ""],
+        ["/+D/", "\u{FFFD}\u{FFFD}"],
+    ]
+    for c in cases {
+        out->clear()
+        try append_base64_decoded(mut out, c[0])
+        testing::expect(out == c[1])
+    }
+    testing::expect(append_base64_decoded(mut out, "YWJjZ").error == Base64Error.TrailingByte)
+    testing::expect(append_base64_decoded(mut out, "YW Jj").error == Base64Error.BadByte)
+    testing::expect("${Base64Error.TrailingByte}" == "trailing base64 byte found")
+}

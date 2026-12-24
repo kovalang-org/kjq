@@ -1,0 +1,155 @@
+import kjq::kind
+import kjq::text
+import std::math
+
+// How deep two values may be before jq gives up comparing them.
+const MAX_COMPARE_DEPTH: usize = 10_000
+
+struct Pair {
+    a: Value,
+    b: Value,
+    // The next item to compare. For objects, the keys are equal by then.
+    next: usize,
+    a_order: List<u32>,
+    b_order: List<u32>,
+}
+
+/// Which of the two jq sorts first: below 0 if it is `a`, 0 if they are equal; null if they are
+/// nested too deep to say.
+pub fn (h: Heap).compare(first: Value, second: Value) ?i32 {
+    if first.kind == second.kind && first.is_container() {
+        return h.compare_containers(first, second)
+    }
+    return h.compare_leaves(first, second)
+}
+
+// Not of two arrays or two objects.
+fn (h: Heap).compare_leaves(a: Value, b: Value) i32 {
+    if a.kind != b.kind {
+        return i32(a.kind) - i32(b.kind)
+    }
+    match a.kind {
+        NUMBER_KIND => return h.compare_numbers(a, b)
+        STRING_KIND => return compare_texts(h.text(a), h.text(b))
+        _ => return 0
+    }
+}
+
+fn (h: Heap).compare_containers(first: Value, second: Value) ?i32 {
+    var open = List<Pair>.new()
+    var a: Value = first
+    var b: Value = second
+    for {
+        var order: i32 = 0
+        if a.kind != b.kind || !a.is_container() {
+            order = h.compare_leaves(a, b)
+        } else if a.kind == kind::ARRAY {
+            open->push(
+                Pair{ a: a, b: b, next: 0, a_order: List<u32>.new(), b_order: List<u32>.new() },
+            )
+        } else {
+            let pair = Pair{
+                a: a,
+                b: b,
+                next: 0,
+                a_order: h.sorted_members(a),
+                b_order: h.sorted_members(b),
+            }
+            order = h.compare_keys(pair)
+            open->push(own pair)
+        }
+        if order != 0 {
+            return order
+        }
+        if open.len() > MAX_COMPARE_DEPTH {
+            return null
+        }
+        // The next two of the innermost pair that has more.
+        for {
+            if open.len() == 0 {
+                return 0
+            }
+            let pair: mut Pair = mut open[open.len() - 1]
+            let i: usize = pair.next
+            pair.next += 1
+            if i < pair.a.len() && i < pair.b.len() {
+                if pair.a.kind == kind::ARRAY {
+                    a = h.item(pair.a, i)
+                    b = h.item(pair.b, i)
+                } else {
+                    a = h.member_in(pair.a, usize(pair.a_order[i]))
+                    b = h.member_in(pair.b, usize(pair.b_order[i]))
+                }
+                break
+            }
+            if pair.a.size != pair.b.size {
+                return compare_sizes(pair.a.len(), pair.b.len())
+            }
+            open->pop()
+        }
+    }
+}
+
+// A NaN is less than any number, itself included.
+fn (h: Heap).compare_numbers(a: Value, b: Value) i32 {
+    if a.size == 0 && b.size == 0 {
+        let p: f64 = f64.from_bits(a.at)
+        let q: f64 = f64.from_bits(b.at)
+        if p == q {
+            return 0
+        }
+        if p < q || math::is_nan(p) {
+            return -1
+        }
+        return 1
+    }
+    if a.is_nan() {
+        return -1
+    }
+    if b.is_nan() {
+        return 1
+    }
+    // Two literals differ even where their `f64`s don't.
+    if a.size > 0 && b.size > 0 {
+        return text::compare_literals(text_in(h.bytes, a), text_in(h.bytes, b))
+    }
+    let x: f64 = h.number(a)
+    let y: f64 = h.number(b)
+    if x < y {
+        return -1
+    }
+    return i32(u8(x != y))
+}
+
+fn compare_texts(a: String, b: String) i32 {
+    if a == b {
+        return 0
+    }
+    if a < b {
+        return -1
+    }
+    return 1
+}
+
+fn compare_sizes(a: usize, b: usize) i32 {
+    if a < b {
+        return -1
+    }
+    return i32(u8(a != b))
+}
+
+// Objects differ by their keys first, each sorted, and only then by their values.
+fn (h: Heap).compare_keys(pair: Pair) i32 {
+    for i, member in pair.a_order {
+        if i == pair.b_order.len() {
+            return 1
+        }
+        let a: Value = h.key_in(pair.a, usize(member))
+        let b: Value = h.key_in(pair.b, usize(pair.b_order[i]))
+        let order: i32 = compare_texts(h.text(a), h.text(b))
+        if order != 0 {
+            return order
+        }
+    }
+    return compare_sizes(pair.a.len(), pair.b.len())
+}

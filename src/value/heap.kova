@@ -1,0 +1,232 @@
+import kjq::kind
+import std::math
+
+pub struct Heap {
+    // Arrays and objects. Each is a run: a header, whose `size` is the room of the run, then the
+    // items, or key and value in turn. An object with room for more than `LINEAR` cells has a cell
+    // before the header, which says where its table lies in `tables`.
+    cells: List<Value>,
+    bytes: String,
+    // Hash tables of large objects: a member's position plus 1, or 0. A power of two each, and after
+    // it the counts of `holes.kova`.
+    tables: List<u32>,
+    // `release` leaves garbage alone until there are this many bytes of it.
+    least_garbage: usize,
+    // How many bytes from before its mark the last `release` had to go through.
+    looked_at: usize,
+    // Where the last `mark` was: a run from before it must not grow past it.
+    sealed: usize,
+    // How many bytes the last release left.
+    settled: usize,
+    // How often values have been forgotten or moved.
+    releases: usize,
+    scratch: String,
+    // The items of arrays that are not complete.
+    gathered: List<Value>,
+}
+
+const LINEAR: usize = 32
+
+// Fills the room of a run where nobody has an item yet. No item is `null` with this mark.
+const FREE: Value = Value{
+    kind: kind::NULL,
+    is_plain: false,
+    is_lent: false,
+    is_part: true,
+    size: 0,
+    at: 0,
+}
+
+fn (v: Value).is_free() bool {
+    return v.kind == kind::NULL && v.is_part
+}
+
+// Stands for an item that nobody saw at the last release: longer values that shared the run are gone.
+// Not `FREE`, as an object's table may still name the place.
+const UNSEEN: Value = Value{
+    kind: kind::NULL,
+    is_plain: false,
+    is_lent: true,
+    is_part: false,
+    size: 0,
+    at: 0,
+}
+
+pub fn Heap.new() Heap {
+    return Heap{
+        cells: List<Value>.new(),
+        bytes: "",
+        tables: List<u32>.new(),
+        least_garbage: SLACK,
+        looked_at: 0,
+        sealed: 0,
+        settled: 0,
+        releases: 0,
+        scratch: "",
+        gathered: List<Value>.new(),
+    }
+}
+
+/// `v` for a second place that will hold it: see the module's overview.
+pub fn (h: mut Heap)->keep(v: Value) Value {
+    h.check(v)
+    if !v.is_lent {
+        return v
+    }
+    var kept: Value = v
+    kept.is_lent = false
+    if v.size > 0 && v.is_container() && !v.is_part {
+        h.cells[usize(v.at) - 1].is_lent = true
+    }
+    return kept
+}
+
+// Whether the run can be changed where it is.
+fn (h: Heap).is_own(v: Value) bool {
+    return v.size > 0 && !v.is_lent && !v.is_part && !h.cells[usize(v.at) - 1].is_lent
+}
+
+fn (h: Heap).room_of(v: Value) usize {
+    return usize(h.cells[usize(v.at) - 1].size)
+}
+
+// Adds what comes before the items of a run, which the caller adds next, and returns their place.
+fn (h: mut Heap)->open_run(kind: u8, room: usize) usize {
+    h.cells->reserve(room + 2)
+    if kind == kind::OBJECT && room > LINEAR {
+        let size: usize = table_size(room)
+        var table: Value = NULL
+        table.at = u64(h.tables.len())
+        table.size = u32(size)
+        h.cells->push(table)
+        h.tables->append(List<u32>.filled(table_words(size), 0))
+    }
+    h.cells->push(
+        Value{
+            kind: kind,
+            is_plain: false,
+            is_lent: false,
+            is_part: false,
+            size: u32(room),
+            at: 0,
+        },
+    )
+    return h.cells.len()
+}
+
+// Of members no more than `LINEAR` cells. `may_be_lent` unless the caller knows that none of `items` is.
+fn (h: mut Heap)->add_run(kind: u8, items: []Value, may_be_lent: bool) Value {
+    if items.len() == 0 {
+        return Value{ kind: kind, is_plain: false, is_lent: false, is_part: false, size: 0, at: 0 }
+    }
+    let at: usize = h->open_run(kind, items.len())
+    if may_be_lent {
+        for item in items {
+            let kept: Value = h->keep(item)
+            h.cells->push(kept)
+        }
+    } else {
+        h.cells->append(items)
+    }
+    return Value{
+        kind: kind,
+        is_plain: false,
+        is_lent: false,
+        is_part: false,
+        size: u32(items.len()),
+        at: u64(at),
+    }
+}
+
+// Whether `v` can grow to `cells` where it is though others see it: they see nothing past its end,
+// and no other value has grown there. Not a run from before the last mark: what it gets here isn't
+// known to `release` if nobody keeps it.
+fn (h: Heap).is_free_past(v: Value, cells: usize) bool {
+    if v.size == 0 || v.is_part || usize(v.at) <= h.sealed || cells > h.room_of(v) {
+        return false
+    }
+    return h.cells[usize(v.at) + usize(v.size)].is_free()
+}
+
+// The container ready to be changed in place, with room for `cells`: itself if nobody else can see
+// the change and it has the room, else a copy. If that is more than it has, the change may only be
+// past its end.
+fn (h: mut Heap)->with_room(whole: Value, cells: usize) Value {
+    h.check(whole)
+    var v: Value = whole
+    let is_own: bool = h.is_own(v)
+    let is_tight: bool
+    if (
+        v.is_plain
+        && (!is_own || h.is_moving() || h.extent(v) + (cells - usize(v.size)) > h.room_of(v))
+    ) {
+        v = h->settle(v)
+        // A few places won't do: they would be used up at once, and it all begins again.
+        is_tight = cells > h.room_of(v) / 4 * 3
+    } else {
+        is_tight = false
+    }
+    if !is_own {
+        if cells <= usize(v.size) {
+            return h->copy_run(v, 0, cells, cells, false)
+        }
+        if h.is_free_past(v, cells) {
+            h.cells[usize(v.at) - 1].is_lent = true
+            v.is_lent = false
+            return v
+        }
+        return h->copy_run(v, 0, usize(v.size), math::max(4, cells + cells / 4 * 2), false)
+    }
+    let old: usize = h.room_of(v)
+    if h.is_moving() {
+        let moved: Value = h->copy_run(v, 0, usize(v.size), math::max(cells, old), true)
+        h->wipe_cells(usize(v.at) - 1, usize(v.at) + old)
+        return moved
+    }
+    if cells <= old && !is_tight {
+        return v
+    }
+    let room: usize = math::max(4, cells + cells / 2)
+    let at = usize(v.at)
+    if v.kind == kind::ARRAY && at + old == h.cells.len() && at > h.sealed {
+        for _ in old..<room {
+            h.cells->push(FREE)
+        }
+        h.cells[at - 1].size = u32(room)
+        return v
+    }
+    return h->copy_run(v, 0, usize(v.size), room, true)
+}
+
+// A run of `room` cells with `len` of those of `v`. Unless `v` is given up (`is_moved`), what they
+// hold is shared from now on.
+fn (h: mut Heap)->copy_run(v: Value, from: usize, len: usize, room: usize, is_moved: bool) Value {
+    let at: usize = h->open_run(v.kind, room)
+    // A list can't be added to itself. By way of another costs less than one item at a time.
+    let start: usize = h.start_array()
+    h.gathered->append(h.cells[(usize(v.at) + from)..<(usize(v.at) + from + len)])
+    if !is_moved {
+        for item in h.gathered[start..] {
+            if item.size > 0 && item.is_container() && !item.is_part {
+                h.cells[usize(item.at) - 1].is_lent = true
+            }
+        }
+    }
+    h.cells->append(h.gathered[start..])
+    h->drop_gathered(start)
+    for _ in len..<room {
+        h.cells->push(FREE)
+    }
+    let copy = Value{
+        kind: v.kind,
+        is_plain: false,
+        is_lent: false,
+        is_part: false,
+        size: u32(len),
+        at: u64(at),
+    }
+    if v.kind == kind::OBJECT && room > LINEAR {
+        h->index_all(copy)
+    }
+    return copy
+}

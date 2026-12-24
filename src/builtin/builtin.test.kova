@@ -1,0 +1,239 @@
+import kjq::text
+import kjq::value
+import std
+import std::fs
+import std::testing
+
+// `testdata/cases.txt` has the name of a function, then by turns its input and arguments, and what
+// jq 1.8.2 gives for them.
+
+type Two = fn(mut value::Heap, value::Value, value::Value) value::Value!Raised
+
+fn run_two(h: mut value::Heap, xs: []value::Value, f: Two) value::Value!Raised {
+    return try f(mut h, xs[1], xs[2])
+}
+
+fn run_named(name: String, h: mut value::Heap, xs: []value::Value) value::Value!Raised {
+    var zone = text::Zone.new()
+    match name {
+        "strftime/1" => return try strftime(mut h, xs[0], xs[1], mut zone, false)
+        "strptime/1" => return try strptime(mut h, xs[0], xs[1], zone)
+        "_plus" => return try run_two(mut h, xs, add)
+        "_minus" => return try run_two(mut h, xs, subtract)
+        "_multiply" => return try run_two(mut h, xs, multiply)
+        "_divide" => return try run_two(mut h, xs, divide)
+        "_mod" => return try run_two(mut h, xs, remainder)
+        "_negate" => return try negate(mut h, xs[0])
+        "_equal" => return value::Value.boolean(try equal(mut h, xs[1], xs[2]))
+        "_less" => return value::Value.boolean(try compare(mut h, xs[1], xs[2]) < 0)
+        "_sort_by_impl" => return try sort_by(mut h, xs[0], xs[1])
+        "_group_by_impl" => return try group_by(mut h, xs[0], xs[1])
+        "_unique_by_impl" => return try unique_by(mut h, xs[0], xs[1])
+        "_min_by_impl" => return try min_by(mut h, xs[0], xs[1])
+        "_max_by_impl" => return try max_by(mut h, xs[0], xs[1])
+        "index" => return try index(mut h, xs[0], xs[1])
+        "slice" => return try slice(mut h, xs[0], xs[1], xs[2])
+        _ => {}
+    }
+    if name.starts_with("@") {
+        let to: value::Value = h->string(name[1..])
+        return try format(mut h, xs[0], to)
+    }
+    let f: ?Function = find(name)
+    if f == null {
+        panic("no function ${name}")
+    }
+    return try f.call(mut h, xs)
+}
+
+fn json(h: value::Heap, v: value::Value) String {
+    var out = ""
+    h.write(mut out, v, value::COMPACT)
+    return out
+}
+
+fn result_of(name: String, h: mut value::Heap, xs: []value::Value) String {
+    let r: value::Value!Raised = run_named(name, mut h, xs)
+    if r.error != null {
+        return "error ${json(h, r.error.value)}"
+    }
+    return json(h, r)
+}
+
+test "as jq, and what is lent stays as it is" (io: std::Io) {
+    var file: fs::FileReader = try fs::FileReader.open("testdata/cases.txt", io)
+    let cases: String = try file->read_all(1 << 20, io)
+    var name = ""
+    var input = ""
+    for line in cases.lines() {
+        if !line.starts_with(" ") {
+            name = line.clone()
+            continue
+        }
+        if input == "" {
+            input = line.trim().clone()
+            continue
+        }
+        var h = value::Heap.new()
+        let given: value::Value = try h->read_text(input)
+        let before: String = json(h, given)
+        var xs = [4]value::Value.filled(value::NULL)
+        for i in 0..<4 {
+            xs[i] = h.item(given, i)
+        }
+        let lent: String = "${name} ${input} ${result_of(name, mut h, xs)}"
+        testing::expect(lent == "${name} ${input} ${line[4..]}")
+        testing::expect(json(h, given) == before)
+        for i in 0..<4 {
+            xs[i] = h->take_item(given, i)
+        }
+        let given_up: String = "${name} ${input} ${result_of(name, mut h, xs)}"
+        testing::expect(given_up == lent)
+        input = ""
+    }
+}
+
+fn nested(h: mut value::Heap, depth: usize, is_object: bool) value::Value {
+    var v: value::Value = value::Value.number(0.0)
+    for _ in 0..<depth {
+        if is_object {
+            var pairs: [2]value::Value = [h->string("a"), v]
+            v = h->object(mut pairs)
+        } else {
+            v = h->array([v])
+        }
+    }
+    return v
+}
+
+test "too deep" {
+    let names: [4]String = ["_equal", "_less", "contains/1", "_multiply"]
+    let problems: [4]String = [
+        "error \"Equality check too deep\"",
+        "error \"Comparison too deep\"",
+        "error \"Containment check too deep\"",
+        "error \"Object merge too deep\"",
+    ]
+    for i, name in names {
+        for depth in 10_000..=10_002 {
+            var h = value::Heap.new()
+            let a: value::Value = nested(mut h, depth, name == "_multiply")
+            let b: value::Value = nested(mut h, depth, name == "_multiply")
+            let xs: [3]value::Value = [a, a, b]
+            let is_error: bool = result_of(name, mut h, xs) == problems[i]
+            testing::expect(is_error == (depth > 10_000 + usize(u8(name == "_multiply"))))
+        }
+    }
+}
+
+test "what differs in type isn't too deep to compare" {
+    var h = value::Heap.new()
+    // In the end an array is compared with an object, neither of them empty.
+    var outer: value::Value = h->array([value::TRUE])
+    var other: value::Value = try h->read_text("{\"a\": 1}")
+    for _ in 0..<10_000 {
+        outer = h->array([outer])
+        other = h->array([other])
+    }
+    let found: value::Value = try contains(mut h, outer, other)
+    testing::expect(!found.is_truthy())
+}
+
+test "a long array is sorted as a short one" {
+    var h = value::Heap.new()
+    let some: value::Value = try h->read_text("""
+        [3, -1, 1e3, 1000, 0, -0, 0.5, "b", "a", "", "a\\u0000", "commonprefix2", "commonprefix1", null, true, false,
+        [2], [1, 2], [], {"a": 1}, {}, nan, 100000000000000000001, 100000000000000000000, -1e1000, 1e1000]
+        """)
+    for count in [_]usize([255, 256, 257, 3_000]) {
+        var keys = List<value::Value>.new()
+        var positions = List<value::Value>.new()
+        for i in 0..<count {
+            let key: value::Value = h.item(some, i * i * 7 % 1_009 % some.len())
+            keys->push(h->array([key]))
+            positions->push(value::Value.number(f64(i)))
+        }
+        let by: value::Value = h->array(keys)
+        let all: value::Value = h->array(positions)
+        let sorted: value::Value = try sort_by(mut h, all.lent(), by.lent())
+        testing::expect(sorted.len() == count)
+        for i in 1..<count {
+            let a: f64 = h.number(h.item(sorted, i - 1))
+            let b: f64 = h.number(h.item(sorted, i))
+            let left: value::Value = h.item(by, usize(a))
+            let right: value::Value = h.item(by, usize(b))
+            let order: i32 = try compare(mut h, left, right)
+            testing::expect(order < 0 || (order == 0 && a < b))
+        }
+    }
+}
+
+test "long paths" {
+    for length in 10_000..=10_001 {
+        var h = value::Heap.new()
+        let key: value::Value = h->string("a")
+        let path: value::Value = h->array(List<value::Value>.filled(length, key))
+        let paths: value::Value = h->array([path])
+        let deep: value::Value!Raised = set_path(mut h, value::NULL, path, value::TRUE)
+        if deep.error != null {
+            testing::expect(length == 10_001)
+            testing::expect(json(h, deep.error.value) == "\"Path too deep\"")
+            continue
+        }
+        testing::expect(length == 10_000)
+        testing::expect((try get_path(mut h, deep, path)).is_truthy())
+        let pruned: value::Value = try delete_paths(mut h, deep, paths)
+        let found: value::Value = try get_path(mut h, pruned, path)
+        testing::expect(json(h, found) == "null")
+    }
+}
+
+test "what is given up is changed in place" {
+    var h = value::Heap.new()
+    var list: value::Value = value::EMPTY_ARRAY
+    let key: value::Value = h->string("n")
+    for i in 0..<2_000 {
+        let item: value::Value = h->array([value::Value.number(f64(i))])
+        list = try add(mut h, list, item)
+    }
+    var mark: value::Mark = h->mark()
+    var held: value::Value = try set(mut h, value::NULL, key, list)
+    let path: value::Value = h->array([key, value::Value.number(5.0)])
+    for i in 0..<20_000 {
+        held = try set_path(mut h, held, path, value::Value.number(f64(i)))
+    }
+    let found: value::Value = try get_path(mut h, held, path)
+    testing::expect(json(h, found) == "19999")
+    // Had it copied the array each time, this would have taken gigabytes.
+    var kept: [1]value::Value = [held]
+    h->release(mut mark, mut kept)
+}
+
+test "what is left after a deletion is still changed in place" {
+    var h = value::Heap.new()
+    let list: value::Value = h->array(List<value::Value>.filled(5_000, value::NULL))
+    let big: value::Value = h->string("big")
+    let small: value::Value = h->string("small")
+    let paths: value::Value = try h->read_text("[[\"small\"]]")
+    var held: value::Value = try set(mut h, value::NULL, big, list)
+    var before: value::Mark = h->mark()
+    for i in 0..<2_000 {
+        let path: value::Value = h->array([big, value::Value.number(f64(i))])
+        held = try set_path(mut h, held, path, value::TRUE)
+        held = try set(mut h, held, small, value::TRUE)
+        held = try delete_paths(mut h, held, paths)
+        // Had it copied the list, this would be 80 KB each time.
+        testing::expect(held.len() == 1)
+    }
+    var kept: [1]value::Value = [held]
+    h->release(mut before, mut kept)
+    let list_now: value::Value = try index(mut h, kept[0], big)
+    testing::expect(list_now.len() == 5_000 && h.item(list_now, 1_999).is_truthy())
+}
+
+test "names" {
+    testing::expect(find("length/1") == null)
+    testing::expect(find("map/1") == null)
+    testing::expect(find("tgamma/0") != null)
+    testing::expect(find_format("base32") == null)
+}

@@ -1,0 +1,280 @@
+import kjq::kind
+import kjq::text
+import kjq::value
+import std::ascii
+import std::base64
+import std::math
+import std::utf8
+
+fn check_strings(h: mut value::Heap, a: value::Value, b: value::Value, problem: String) !Raised {
+    if a.kind != kind::STRING || b.kind != kind::STRING {
+        return raise(mut h, problem)
+    }
+}
+
+fn starts_with(h: mut value::Heap, v: value::Value, start: value::Value) value::Value!Raised {
+    try check_strings(mut h, v, start, "startswith() requires string inputs")
+    return value::Value.boolean(text::starts_with(h.text(v), h.text(start)))
+}
+
+fn ends_with(h: mut value::Heap, v: value::Value, end: value::Value) value::Value!Raised {
+    try check_strings(mut h, v, end, "endswith() requires string inputs")
+    return value::Value.boolean(text::ends_with(h.text(v), h.text(end)))
+}
+
+fn trim_prefix(h: mut value::Heap, v: value::Value, start: value::Value) value::Value!Raised {
+    if (try starts_with(mut h, v, start)).is_truthy() {
+        return v.part(start.len(), v.len())
+    }
+    return v
+}
+
+fn trim_suffix(h: mut value::Heap, v: value::Value, end: value::Value) value::Value!Raised {
+    if (try ends_with(mut h, v, end)).is_truthy() {
+        return v.part(0, v.len() - end.len())
+    }
+    return v
+}
+
+fn trim_both(h: mut value::Heap, v: value::Value, part: value::Value) value::Value!Raised {
+    return try trim_suffix(mut h, try trim_prefix(mut h, v, part), part)
+}
+
+fn trim(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    return try trim_end(mut h, try trim_start(mut h, v))
+}
+
+fn trim_start(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    try check_strings(mut h, v, v, "trim input must be a string")
+    return v.part(v.len() - h.text(v).trim_start().len(), v.len())
+}
+
+fn trim_end(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    try check_strings(mut h, v, v, "trim input must be a string")
+    return v.part(0, h.text(v).trim_end().len())
+}
+
+fn split_text(h: mut value::Heap, v: value::Value, by: value::Value) value::Value!Raised {
+    try check_strings(mut h, v, by, "split input and separator must be strings")
+    return try split_by(mut h, v, by)
+}
+
+fn split_by(h: mut value::Heap, v: value::Value, by: value::Value) value::Value!Raised {
+    var pieces = List<value::Value>.new()
+    var at: usize = 0
+    for piece in text::split(h.text(v), h.text(by)) {
+        pieces->push(v.part(at, at + piece.len()))
+        at += piece.len() + by.len()
+    }
+    return h->array(pieces)
+}
+
+fn join(h: mut value::Heap, v: value::Value, by: value::Value) value::Value!Raised {
+    try check_iterable(mut h, v)
+    var out = ""
+    for i in 0..<v.len() {
+        if i > 0 && by.kind == kind::STRING {
+            out->append(h.text(by))
+        } else if i > 0 && by.kind != kind::NULL {
+            let so_far: value::Value = try new_string(mut h, out)
+            return try add(mut h, so_far, by)
+        }
+        let item: value::Value = child(h, v, i)
+        match item.kind {
+            NULL_KIND => {}
+            STRING_KIND => out->append(h.text(item))
+            ARRAY_KIND, OBJECT_KIND => {
+                let so_far: value::Value = try new_string(mut h, out)
+                return try add(mut h, so_far, item)
+            }
+            _ => h.write(mut out, item, value::COMPACT)
+        }
+    }
+    return try new_string(mut h, out)
+}
+
+fn explode(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    try check_strings(mut h, v, v, "explode input must be a string")
+    var numbers = List<value::Value>.new()
+    for c in utf8::code_points(h.text(v)) {
+        numbers->push(value::Value.number(f64(c)))
+    }
+    return h->array(numbers)
+}
+
+fn implode(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    if v.kind != kind::ARRAY {
+        return raise(mut h, "implode input must be an array")
+    }
+    var out = ""
+    for i in 0..<v.len() {
+        let item: value::Value = h.item(v, i)
+        if item.kind != kind::NUMBER || math::is_nan(h.number(item)) {
+            return type_error(
+                mut h,
+                item,
+                "can't be imploded, unicode codepoint needs to be numeric",
+            )
+        }
+        text::append_code_point(mut out, h.number(item))
+    }
+    return try new_string(mut h, out)
+}
+
+fn to_lower(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    try check_strings(mut h, v, v, "explode input must be a string")
+    let lower: String = ascii::lower(h.text(v))
+    return h->string(lower)
+}
+
+fn to_upper(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    try check_strings(mut h, v, v, "explode input must be a string")
+    let upper: String = ascii::upper(h.text(v))
+    return h->string(upper)
+}
+
+fn indices(h: mut value::Heap, v: value::Value, wanted: value::Value) value::Value!Raised {
+    if v.kind == kind::STRING && wanted.kind == kind::STRING {
+        var found = List<value::Value>.new()
+        for i in text::indices(h.text(v), h.text(wanted)) {
+            found->push(value::Value.number(f64(i)))
+        }
+        return h->array(found)
+    }
+    if v.kind == kind::ARRAY && wanted.kind != kind::ARRAY {
+        let list: value::Value = h->array([wanted.lent()])
+        return try index(mut h, v, list)
+    }
+    return try index(mut h, v, wanted)
+}
+
+fn first_index(h: mut value::Heap, v: value::Value, wanted: value::Value) value::Value!Raised {
+    return try index(mut h, try indices(mut h, v, wanted), value::Value.number(0.0))
+}
+
+fn last_index(h: mut value::Heap, v: value::Value, wanted: value::Value) value::Value!Raised {
+    let found: value::Value = try indices(mut h, v, wanted)
+    let last: value::Value = try slice(mut h, found, value::Value.number(-1.0), value::NULL)
+    return try index(mut h, last, value::Value.number(0.0))
+}
+
+fn format(h: mut value::Heap, v: value::Value, name: value::Value) value::Value!Raised {
+    if name.kind != kind::STRING {
+        return type_error(mut h, name, "is not a valid format")
+    }
+    let run: ?fn(mut value::Heap, value::Value) value::Value!Raised = find_format(h.text(name))
+    if run == null {
+        let message: String = "${h.text(name)} is not a valid format"
+        return raise(mut h, message)
+    }
+    return try run(mut h, v)
+}
+
+/// What `@name` does to a value; null if jq says of `name` that it "is not a valid format".
+pub fn find_format(name: String) ?fn(mut value::Heap, value::Value) value::Value!Raised {
+    match name {
+        "text" => return to_string
+        "json" => return to_json
+        "csv" => return to_csv
+        "tsv" => return to_tsv
+        "html" => return to_html
+        "uri" => return to_uri
+        "urid" => return from_uri
+        "sh" => return to_sh
+        "base64" => return to_base64
+        "base64d" => return from_base64
+        _ => return null
+    }
+}
+
+fn to_csv(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    if v.kind != kind::ARRAY {
+        return type_error(mut h, v, "cannot be csv-formatted, only array")
+    }
+    return try to_row(mut h, v, ",", text::append_csv, "is not valid in a csv row")
+}
+
+fn to_tsv(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    if v.kind != kind::ARRAY {
+        return type_error(mut h, v, "cannot be tsv-formatted, only array")
+    }
+    return try to_row(mut h, v, "\t", text::append_tsv, "is not valid in a csv row")
+}
+
+fn to_sh(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    var row: value::Value = v
+    if v.kind != kind::ARRAY {
+        row = h->array([v])
+    }
+    return try to_row(mut h, row, " ", text::append_sh, "can not be escaped for shell")
+}
+
+fn to_row(
+    h: mut value::Heap,
+    v: value::Value,
+    separator: String,
+    append_string: fn(mut String, String),
+    problem: String,
+) value::Value!Raised {
+    var out = ""
+    for i in 0..<v.len() {
+        if i > 0 {
+            out->append(separator)
+        }
+        let item: value::Value = h.item(v, i)
+        match item.kind {
+            STRING_KIND => append_string(mut out, h.text(item))
+            ARRAY_KIND, OBJECT_KIND => return type_error(mut h, item, problem)
+            _ => {
+                // Null and NaN leave a field of a row empty.
+                let is_empty: bool = (
+                    item.kind == kind::NULL
+                    || (item.kind == kind::NUMBER && math::is_nan(h.number(item)))
+                )
+                if !is_empty || separator == " " {
+                    h.write(mut out, item, value::COMPACT)
+                }
+            }
+        }
+    }
+    return try new_string(mut h, out)
+}
+
+fn to_html(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    let source: value::Value = try to_string(mut h, v)
+    var out = ""
+    text::append_html(mut out, h.text(source))
+    return try new_string(mut h, out)
+}
+
+fn to_uri(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    let source: value::Value = try to_string(mut h, v)
+    var out = ""
+    text::append_uri(mut out, h.text(source))
+    return try new_string(mut h, out)
+}
+
+fn from_uri(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    let source: value::Value = try to_string(mut h, v)
+    var out = ""
+    if !text::append_uri_decoded(mut out, h.text(source)) {
+        return type_error(mut h, source, "is not a valid uri encoding")
+    }
+    return try new_string(mut h, out)
+}
+
+fn to_base64(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    let source: value::Value = try to_string(mut h, v)
+    let encoded: String = base64::encode(h.text(source))
+    return h->string(encoded)
+}
+
+fn from_base64(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    let source: value::Value = try to_string(mut h, v)
+    var out = ""
+    let decoded: !text::Base64Error = text::append_base64_decoded(mut out, h.text(source))
+    if decoded.error != null {
+        return type_error(mut h, source, "${decoded.error}")
+    }
+    return try new_string(mut h, out)
+}

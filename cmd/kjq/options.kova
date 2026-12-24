@@ -1,0 +1,293 @@
+import kjq::eval
+import std
+import std::math
+
+const USAGE: String = """
+    Usage:	kjq [options] <jq filter> [file...]
+    	kjq [options] --args <jq filter> [strings...]
+    	kjq [options] --jsonargs <jq filter> [JSON_TEXTS...]
+
+    kjq applies the filter to each JSON value of the files, or of standard input, and prints the
+    results as JSON. The filter language is jq's: https://jqlang.org/manual/
+
+      -n, --null-input          use `null` as the single input value
+      -R, --raw-input           read each line as string instead of JSON
+      -s, --slurp               read all inputs into an array and use it as the single input value
+      -c, --compact-output      compact instead of pretty-printed output
+      -r, --raw-output          output strings without escapes and quotes
+          --raw-output0         implies -r and output NUL after each output
+      -j, --join-output         implies -r and output without newline after each output
+      -a, --ascii-output        output strings by only ASCII characters using escape sequences
+      -S, --sort-keys           sort keys of each object on output
+          --tab                 use tabs for indentation
+          --indent n            use n spaces for indentation (max 7 spaces)
+          --seq                 use the application/json-seq scheme for input and output
+          --stream              parse the input value in streaming fashion
+          --unbuffered          flush output stream after each output
+      -f, --from-file           load the filter from a file
+      -L, --library-path dir    search modules from the directory
+          --arg name value      set $name to the string value
+          --argjson name value  set $name to the JSON value
+          --slurpfile name file set $name to an array of JSON values read from the file
+          --rawfile name file   set $name to string contents of file
+          --args                consume remaining arguments as positional string values
+          --jsonargs            consume remaining arguments as positional JSON values
+      -e, --exit-status         set exit status code based on the output
+      -V, --version             show the version
+      -h, --help                show the help
+      --                        terminates argument processing
+
+    Named arguments are also available as $ARGS.named[], positional arguments as
+    $ARGS.positional[].
+
+    """
+
+struct Usage implements std::Error {
+    message: String,
+}
+
+// What an argument that is no option is, after the filter.
+enum Rest {
+    Files,
+    Strings,
+    Values,
+}
+
+enum NamedKind implements std::Equality {
+    Text,
+    Json,
+    // The next two from a file.
+    AllText,
+    AllJson,
+}
+
+struct Named {
+    kind: NamedKind,
+    name: String,
+    text: String,
+}
+
+struct Positional {
+    is_json: bool,
+    text: String,
+}
+
+struct Options {
+    filter: ?String = null,
+    files: List<String> = List<String>.new(),
+    named: List<Named> = List<Named>.new(),
+    positional: List<Positional> = List<Positional>.new(),
+    library_paths: ?List<String> = null,
+    command: String,
+    output: eval::Output,
+    is_file: bool = false,
+    is_null_input: bool = false,
+    is_raw_input: bool = false,
+    is_slurped: bool = false,
+    is_streamed: bool = false,
+    // With `is_streamed`: errors of the input are values, too.
+    gives_errors: bool = false,
+    is_sequence: bool = false,
+    has_exit_status: bool = false,
+    has_colors: bool = false,
+    is_monochrome: bool = false,
+    wants_help: bool = false,
+    wants_version: bool = false,
+    wants_configuration: bool = false,
+}
+
+fn Options.read(args: []String) Options!Usage {
+    var options = Options{ command: args[0].clone(), output: eval::Output.new(), .. }
+    var rest: Rest = Rest.Files
+    var is_done = false
+    var i: usize = 1
+    for i < args.len() && !options.is_asking() {
+        let argument: String = args[i]
+        i += 1
+        if is_done || !is_option(argument) {
+            if options.filter == null {
+                options.filter = argument.clone()
+                continue
+            }
+            match rest {
+                Rest.Files => options.files->push(argument.clone())
+                Rest.Strings => {
+                    options.positional->push(Positional{ is_json: false, text: argument.clone() })
+                }
+                Rest.Values => {
+                    options.positional->push(Positional{ is_json: true, text: argument.clone() })
+                }
+            }
+            continue
+        }
+        if argument == "--" {
+            is_done = true
+            continue
+        }
+        if argument[1] == '-' {
+            match argument[2..] {
+                "args" => rest = Rest.Strings
+                "jsonargs" => rest = Rest.Values
+                _ => i += try options->long(argument[2..], args[i..])
+            }
+            continue
+        }
+        for at in 1..<argument.len() {
+            if options.is_asking() {
+                break
+            }
+            if argument[at] == 'L' && at + 1 < argument.len() {
+                options->add_library_path(argument[(at + 1)..])
+                break
+            }
+            i += try options->short(argument[at], args[i..])
+        }
+    }
+    return options
+}
+
+// Whether it is only to say something of itself: then the arguments after that don't count.
+fn (options: Options).is_asking() bool {
+    return options.wants_help || options.wants_version || options.wants_configuration
+}
+
+fn is_option(argument: String) bool {
+    if argument.len() < 2 || argument[0] != '-' {
+        return false
+    }
+    let c: u8 = argument[1]
+    return c == '-' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+fn (options: mut Options)->short(letter: u8, next: []String) usize!Usage {
+    let name: String
+    match letter {
+        'n' => name = "null-input"
+        'R' => name = "raw-input"
+        's' => name = "slurp"
+        'c' => name = "compact-output"
+        'r' => name = "raw-output"
+        'j' => name = "join-output"
+        'a' => name = "ascii-output"
+        'S' => name = "sort-keys"
+        'C' => name = "color-output"
+        'M' => name = "monochrome-output"
+        'f' => name = "from-file"
+        'L' => name = "library-path"
+        'e' => name = "exit-status"
+        'V' => name = "version"
+        'h' => name = "help"
+        'b' => name = "binary"
+        _ => {
+            let shown: String = String.over([letter]).clone()
+            return Usage{ message: "jq: Unknown option -${shown}\n" }
+        }
+    }
+    return try options->long(name, next)
+}
+
+// Returns how many of the arguments after it the option takes.
+fn (options: mut Options)->long(name: String, next: []String) usize!Usage {
+    match name {
+        "null-input" => options.is_null_input = true
+        "raw-input" => options.is_raw_input = true
+        "slurp" => options.is_slurped = true
+        "compact-output" => options.output.style.is_compact = true
+        "raw-output" => options.output.is_raw = true
+        "raw-output0" => {
+            options.output.is_raw = true
+            options.output.has_newlines = false
+            options.output.ends_with_nul = true
+        }
+        "join-output" => {
+            options.output.is_raw = true
+            options.output.has_newlines = false
+        }
+        "ascii-output" => options.output.style.ascii_only = true
+        "sort-keys" => options.output.style.sort_keys = true
+        "color-output" => options.has_colors = true
+        "monochrome-output" => options.is_monochrome = true
+        "binary" => {}
+        "unbuffered" => options.output.is_unbuffered = true
+        "from-file" => options.is_file = true
+        "stream" => options.is_streamed = true
+        "stream-errors" => {
+            options.is_streamed = true
+            options.gives_errors = true
+        }
+        "seq" => {
+            options.is_sequence = true
+            options.output.is_sequence = true
+        }
+        "exit-status" => options.has_exit_status = true
+        "help" => options.wants_help = true
+        "build-configuration" => options.wants_configuration = true
+        "version" => options.wants_version = true
+        "tab" => {
+            options.output.style.is_compact = false
+            options.output.style.indent = 1
+            options.output.style.indent_byte = '\t'
+        }
+        "indent" => {
+            if next.len() == 0 {
+                return Usage{ message: "jq: --indent takes one parameter\n" }
+            }
+            let indent: ?i64 = i64.parse(next[0])
+            if indent == null || indent < -1 || indent > 7 {
+                return Usage{ message: "jq: --indent takes a number between -1 and 7\n" }
+            }
+            options.output.style.is_compact = false
+            options.output.style.indent = usize(math::abs(indent))
+            options.output.style.indent_byte = ' '
+            if indent == -1 {
+                options.output.style.indent_byte = '\t'
+            }
+            return 1
+        }
+        "library-path" => {
+            if next.len() == 0 {
+                return Usage{
+                    message: "-L takes a parameter: (e.g. -L /search/path or -L/search/path)\n",
+                }
+            }
+            options->add_library_path(next[0])
+            return 1
+        }
+        "arg" => return try options->add_named(NamedKind.Text, name, "value", next)
+        "argjson" => return try options->add_named(NamedKind.Json, name, "text", next)
+        "rawfile" => return try options->add_named(NamedKind.AllText, name, "filename", next)
+        "slurpfile" => return try options->add_named(NamedKind.AllJson, name, "filename", next)
+        _ => return Usage{ message: "jq: Unknown option --${name}\n" }
+    }
+    return 0
+}
+
+const HINT: String = "Use jq --help for help with command-line options,\nor see the jq manpage, or online docs at https://jqlang.org\n"
+
+fn (options: mut Options)->add_library_path(directory: String) {
+    if options.library_paths == null {
+        options.library_paths = List<String>.new()
+    }
+    options.library_paths->push(directory.clone())
+}
+
+fn (options: mut Options)->add_named(
+    kind: NamedKind,
+    flag: String,
+    what: String,
+    next: []String,
+) usize!Usage {
+    if next.len() < 2 {
+        return Usage{
+            message: "jq: --${flag} takes two parameters (e.g. --${flag} varname ${what})\n",
+        }
+    }
+    for named in options.named {
+        // The first one wins.
+        if named.name == next[0] {
+            return 2
+        }
+    }
+    options.named->push(Named{ kind: kind, name: next[0].clone(), text: next[1].clone() })
+    return 2
+}

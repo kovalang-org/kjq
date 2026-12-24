@@ -1,0 +1,292 @@
+import kjq::kind
+
+/// The value of the member `name`, lent; null if there is none.
+pub fn (h: Heap).member(v: Value, name: String) ?Value {
+    let i: ?usize = h.find(v, name)
+    if i == null {
+        return null
+    }
+    let item: Value = h.cells[usize(v.at) +% i +% 1]
+    h.check(item)
+    return item.lent()
+}
+
+/// The key of member `i`, in the order they were added.
+pub fn (h: Heap).key_at(v: Value, i: usize) Value {
+    return h.key_in(v, h.cell_of(v, i))
+}
+
+/// The value of member `i`, lent.
+pub fn (h: Heap).member_at(v: Value, i: usize) Value {
+    return h.member_in(v, h.cell_of(v, i))
+}
+
+/// The key of the member at `cell`, one of `members`.
+pub fn (h: Heap).key_in(v: Value, cell: usize) Value {
+    h.check(v)
+    return h.cells[usize(v.at) +% cell]
+}
+
+/// An array of the keys at `cells`.
+pub fn (h: mut Heap)->keys_in(v: Value, cells: []u32) Value {
+    var names = List<Value>.new()
+    names->reserve(cells.len())
+    for cell in cells {
+        names->push(h.key_in(v, usize(cell)))
+    }
+    return h->array(names)
+}
+
+/// The value of the member at `cell`, lent.
+pub fn (h: Heap).member_in(v: Value, cell: usize) Value {
+    h.check(v)
+    let item: Value = h.cells[usize(v.at) +% cell +% 1]
+    h.check(item)
+    return item.lent()
+}
+
+/// An object from key and value in turn. Of two equal keys the first gives the place, the last the
+/// value. `pairs` is used as working space.
+pub fn (h: mut Heap)->object(pairs: mut []Value) Value {
+    return h->add_members(mut pairs, true)
+}
+
+// As `object`. `may_be_lent` unless the caller knows that no value is.
+fn (h: mut Heap)->add_members(pairs: mut []Value, may_be_lent: bool) Value {
+    if pairs.len() <= LINEAR {
+        let left: usize = h.keep_last(mut pairs)
+        return h->add_run(kind::OBJECT, pairs[..<left], may_be_lent)
+    }
+    let at: usize = h->open_run(kind::OBJECT, pairs.len())
+    let table: Value = h.cells[at - 2]
+    let start = usize(table.at)
+    var size: usize = 0
+    var i: usize = 0
+    for i < pairs.len() {
+        let slots: []u32 = h.tables[start..<(start + usize(table.size))]
+        let slot: usize = start + h.slot_of(text_in(h.bytes, pairs[i]), slots, at)
+        let item: Value
+        if may_be_lent {
+            item = h->keep(pairs[i + 1])
+        } else {
+            item = pairs[i + 1]
+        }
+        if h.tables[slot] == 0 {
+            h.tables[slot] = u32(size + 1)
+            h.cells->push(pairs[i])
+            h.cells->push(item)
+            size += 2
+        } else {
+            h.cells[at + usize(h.tables[slot])] = item
+        }
+        i += 2
+    }
+    for _ in size..<pairs.len() {
+        h.cells->push(FREE)
+    }
+    var all: Value = EMPTY_OBJECT
+    all.at = u64(at)
+    all.size = u32(size)
+    return all
+}
+
+// Where the table of the run at `at` has the member `name`, or has room for it.
+fn (h: Heap).slot_of(name: String, table: []u32, at: usize) usize {
+    var slot: usize = first_slot(name, table.len())
+    for table[slot] != 0 && text_in(h.bytes, h.cells[at +% usize(table[slot]) -% 1]) != name {
+        slot = (slot + 1) & (table.len() - 1)
+    }
+    return slot
+}
+
+/// The object with the member `name` set. `name` is a string.
+pub fn (h: mut Heap)->put(v: Value, name: Value, item: Value) Value {
+    let kept: Value = h->keep(item)
+    let found: ?usize = h.find(v, h.text(name))
+    if found != null {
+        let changed: Value = h->with_room(v, usize(v.size))
+        let place: usize
+        if v.is_plain {
+            // A copy has no holes.
+            place = h.find(changed, h.text(name)) ?? found
+        } else {
+            place = found
+        }
+        h.cells[usize(changed.at) + place + 1] = kept
+        return changed
+    }
+    var longer: Value = h->with_room(v, usize(v.size) + 2)
+    let next: usize = h.extent(longer)
+    let end: usize = usize(longer.at) + next
+    h.cells[end] = name
+    h.cells[end + 1] = kept
+    longer.size += 2
+    if h.room_of(longer) > LINEAR {
+        h->index_member(longer, next)
+    }
+    return longer
+}
+
+/// The value of the member `key`, a string, to be changed and given back with `put`, as `take_item`; null if
+/// there is none.
+pub fn (h: mut Heap)->take_member(v: Value, key: Value) ?Value {
+    let i: ?usize = h.find(v, h.text(key))
+    if i == null {
+        return null
+    }
+    return h->take(v, i + 1)
+}
+
+/// The cells where an object's members start, for `key_in` and `member_in` until the object changes:
+/// to go through all costs less than by position.
+pub fn (h: Heap).members(v: Value) List<u32> {
+    h.check(v)
+    var cells = List<u32>.new()
+    cells->reserve(v.len())
+    var cell: usize = 0
+    for cells.len() < v.len() {
+        if !v.is_plain || h.cells[usize(v.at) + cell].kind == kind::STRING {
+            cells->push(u32(cell))
+        }
+        cell += 2
+    }
+    return cells
+}
+
+/// `members`, sorted by their keys.
+pub fn (h: Heap).sorted_members(v: Value) List<u32> {
+    var order: List<u32> = h.members(v)
+    var spare = List<u32>.new()
+    h.sort_members(v, mut order, mut spare)
+    return order
+}
+
+// A merge sort. Next to it a list's `sort_by` is several times the code, in every program.
+fn (h: Heap).sort_members(v: Value, order: mut []u32, spare: mut List<u32>) {
+    if order.len() < 2 {
+        return
+    }
+    let half: usize = order.len() / 2
+    h.sort_members(v, mut order[..<half], mut spare)
+    h.sort_members(v, mut order[half..], mut spare)
+    spare->clear()
+    spare->append(order[..<half])
+    var left: usize = 0
+    var right: usize = half
+    for to in 0..<order.len() {
+        if left == half {
+            return
+        }
+        if (
+            right < order.len()
+            && h.text(h.key_in(v, usize(order[right]))) < h.text(h.key_in(v, usize(spare[left])))
+        ) {
+            order[to] = order[right]
+            right += 1
+        } else {
+            order[to] = spare[left]
+            left += 1
+        }
+    }
+}
+
+// The position of the member's key among the cells of the run.
+fn (h: Heap).find(v: Value, name: String) ?usize {
+    h.check(v)
+    if usize(v.size) > LINEAR || v.is_plain {
+        let start: usize = usize(v.at)
+        let header: Value = h.cells[start - 2]
+        let table: []u32 = h.tables[usize(header.at)..<(usize(header.at) + usize(header.size))]
+        var slot: usize = first_slot(name, table.len())
+        for table[slot] != 0 {
+            let i: usize = usize(table[slot]) - 1
+            // Past the end it is a longer object's that shares the cells.
+            if (
+                text_in(h.bytes, h.cells[start + i]) == name
+                && (i < usize(v.size) || i < h.extent(v))
+            ) {
+                return i
+            }
+            slot = (slot + 1) & (table.len() - 1)
+        }
+        return null
+    }
+    let run: []Value = h.cells[usize(v.at)..<v.end()]
+    var i: usize = 0
+    for i < run.len() {
+        if usize(run[i].size) == name.len() && text_in(h.bytes, run[i]) == name {
+            return i
+        }
+        i += 2
+    }
+    return null
+}
+
+// Drops the earlier value of each repeated key of a few, and returns how many cells are left.
+fn (h: Heap).keep_last(pairs: mut []Value) usize {
+    // A bit for each key seen: most keys differ in it.
+    var seen: u64 = 0
+    var end: usize = 0
+    var i: usize = 0
+    for i < pairs.len() {
+        let bit: u64 = 1 << u64(short_hash(text_in(h.bytes, pairs[i])))
+        var place: usize = end
+        if (seen & bit) != 0 {
+            place = 0
+            for place < end && !h.is_same_text(pairs[place], pairs[i]) {
+                place += 2
+            }
+        }
+        seen |= bit
+        if place < i {
+            pairs[place] = pairs[i]
+            pairs[place + 1] = pairs[i + 1]
+        }
+        end += 2 * usize(u8(place == end))
+        i += 2
+    }
+    return end
+}
+
+fn (h: Heap).is_same_text(a: Value, b: Value) bool {
+    return a.size == b.size && text_in(h.bytes, a) == text_in(h.bytes, b)
+}
+
+fn short_hash(s: String) u8 {
+    if s.len() == 0 {
+        return 0
+    }
+    return (u8.wrap(s.len()) +% (s[0] *% 7) +% (s[s.len() - 1] *% 31)) & 63
+}
+
+fn first_slot(name: String, size: usize) usize {
+    return usize(name.hash() & u64(size - 1))
+}
+
+// Half full at most, for a run of `room` cells, two for each member.
+fn table_size(room: usize) usize {
+    var size: usize = LINEAR
+    for size < room {
+        size *= 2
+    }
+    return size
+}
+
+// Fills the table of an object, which is empty.
+fn (h: mut Heap)->index_all(v: Value) {
+    for i in 0..<v.len() {
+        h->index_member(v, 2 * i)
+    }
+}
+
+// Enters the member at cell `i`, whose key the table doesn't have.
+fn (h: mut Heap)->index_member(v: Value, i: usize) {
+    let header: Value = h.cells[usize(v.at) - 2]
+    let start = usize(header.at)
+    let size = usize(header.size)
+    var slot: usize = first_slot(text_in(h.bytes, h.cells[usize(v.at) + i]), size)
+    for h.tables[start + slot] != 0 {
+        slot = (slot + 1) & (size - 1)
+    }
+    h.tables[start + slot] = u32(i + 1)
+}

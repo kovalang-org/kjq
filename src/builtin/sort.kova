@@ -1,0 +1,404 @@
+import kjq::kind
+import kjq::value
+import std::math
+import std::mem
+
+// A key, by its place in the array of keys.
+struct Entry {
+    // Orders most keys of the same kind by itself: where two differ, the keys do so in that way.
+    prefix: u64,
+    place: u32,
+    kind: u8,
+    // Among such keys of the same kind, the same prefix means the same key.
+    is_exact: bool,
+}
+
+fn Entry.new(h: value::Heap, key: value::Value, at: usize) Entry {
+    var is_exact = false
+    match key.kind {
+        NULL_KIND, FALSE_KIND, TRUE_KIND => is_exact = true
+        // A literal may have more digits than its `f64`, and NaN isn't even itself.
+        NUMBER_KIND => is_exact = !key.has_digits() && !math::is_nan(h.number(key))
+        _ => {}
+    }
+    return Entry{ prefix: prefix_of(h, key), place: u32(at), kind: key.kind, is_exact: is_exact }
+}
+
+// The keys of an array's items, themselves an array.
+struct Keys {
+    all: value::Value,
+    // Each is in an array of its own, and stands for that.
+    are_wrapped: bool,
+}
+
+fn (keys: Keys).at(h: value::Heap, at: usize) value::Value {
+    let key: value::Value = h.item(keys.all, at)
+    if keys.are_wrapped {
+        return h.item(key, 0)
+    }
+    return key
+}
+
+fn prefix_of(h: value::Heap, key: value::Value) u64 {
+    match key.kind {
+        NUMBER_KIND => {
+            let x: f64 = h.number(key)
+            if math::is_nan(x) {
+                return 0
+            }
+            // With the sign turned, and all bits of what is below 0, the bits of an `f64` sort as
+            // it does. Adding 0 makes one of the two zeros.
+            let bits: u64 = f64.to_bits(x + 0.0)
+            if (bits >> 63) != 0 {
+                return ~bits
+            }
+            return bits | (1 << 63)
+        }
+        STRING_KIND => {
+            let s: String = h.text(key)
+            if s.len() >= 8 {
+                return u64.from_big_endian(s[..<8].bytes())
+            }
+            var start = [8]u8.filled(0)
+            for i, b in s.bytes() {
+                start[i] = b
+            }
+            return u64.from_big_endian(start)
+        }
+        _ => return 0
+    }
+}
+
+// As `Heap.compare`. An array of keys, what `sort_by` makes, is looked into here, so that no list
+// is needed to go through it.
+fn (keys: Keys).compare(h: value::Heap, a: Entry, b: Entry) ?i32 {
+    if a.kind == b.kind && a.prefix != b.prefix {
+        if a.prefix < b.prefix {
+            return -1
+        }
+        return 1
+    }
+    if a.kind == b.kind && a.is_exact && b.is_exact {
+        return 0
+    }
+    let left: value::Value = keys.at(h, usize(a.place))
+    let right: value::Value = keys.at(h, usize(b.place))
+    if a.kind != kind::ARRAY || b.kind != kind::ARRAY {
+        return h.compare(left, right)
+    }
+    for i in 0..<math::min(left.len(), right.len()) {
+        let order: ?i32 = h.compare(h.item(left, i), h.item(right, i))
+        if order != 0 {
+            return order
+        }
+    }
+    return i32(left.len() > right.len()) - i32(left.len() < right.len())
+}
+
+fn Keys.new(h: value::Heap, all: value::Value) Keys {
+    // Arrays of one key each sort as the keys do. A key that holds others stays: jq counts how deep
+    // the values are with the array around it.
+    for i in 0..<all.len() {
+        let key: value::Value = h.item(all, i)
+        if (
+            key.kind != kind::ARRAY
+            || key.len() != 1
+            || h.item(key, 0).kind == kind::ARRAY
+            || h.item(key, 0).kind == kind::OBJECT
+        ) {
+            return Keys{ all: all, are_wrapped: false }
+        }
+    }
+    return Keys{ all: all, are_wrapped: true }
+}
+
+fn (keys: Keys).sorted(h: mut value::Heap) List<Entry>!Raised {
+    var entries = List<Entry>.new()
+    entries->reserve(keys.all.len())
+    for i in 0..<keys.all.len() {
+        entries->push(Entry.new(h, keys.at(h, i), i))
+    }
+    var spare = List<Entry>.new()
+    if entries.len() < LEAST_BY_BYTES {
+        if !keys.sort(h, mut entries, mut spare) {
+            return raise(mut h, "Comparison too deep")
+        }
+        return entries
+    }
+    entries = by_prefix(own entries)
+    // What the prefix leaves open.
+    var start: usize = 0
+    var is_exact = true
+    for i in 0..<entries.len() {
+        let entry: Entry = entries[i]
+        is_exact = is_exact && entry.is_exact
+        if i + 1 < entries.len() && !entry.is_before(entries[i + 1]) {
+            continue
+        }
+        if !is_exact && !keys.sort(h, mut entries[start..=i], mut spare) {
+            return raise(mut h, "Comparison too deep")
+        }
+        start = i + 1
+        is_exact = true
+    }
+    return entries
+}
+
+// With fewer entries, to go through the 256 counts costs more than to compare.
+const LEAST_BY_BYTES: usize = 256
+
+// Of two in order: whether the kind or the prefix already tells them apart.
+fn (a: Entry).is_before(b: Entry) bool {
+    return a.kind < b.kind || (a.kind == b.kind && a.prefix < b.prefix)
+}
+
+// One of the nine bytes that `is_before` goes by, the lowest first.
+fn (entry: Entry).byte(i: usize) usize {
+    if i == 8 {
+        return usize(entry.kind)
+    }
+    return usize((entry.prefix >> u64(8 * i)) & 0xFF)
+}
+
+// `entries` by kind and prefix, equal ones in the order they had: one pass for each byte in which any
+// two differ.
+fn by_prefix(entries: own List<Entry>) List<Entry> {
+    var from: List<Entry> = own entries
+    let first: Entry = from[0]
+    var differing = Entry{ prefix: 0, place: 0, kind: 0, is_exact: true }
+    var last: Entry = first
+    var is_sorted = true
+    for entry in from {
+        differing.prefix |= entry.prefix ^ first.prefix
+        differing.kind |= entry.kind ^ first.kind
+        is_sorted = is_sorted && !entry.is_before(last)
+        last = entry
+    }
+    if is_sorted {
+        return from
+    }
+    var to = List<Entry>.filled(from.len(), first)
+    for i in 0..<9 {
+        if differing.byte(i) == 0 {
+            continue
+        }
+        // How many there are with each byte, then where the next of them goes.
+        var next = [256]u32.filled(0)
+        for entry in from {
+            next[entry.byte(i)] += 1
+        }
+        var sum: u32 = 0
+        for byte in 0..<next.len() {
+            let count: u32 = next[byte]
+            next[byte] = sum
+            sum += count
+        }
+        for entry in from {
+            let byte: usize = entry.byte(i)
+            to[usize(next[byte])] = entry
+            next[byte] += 1
+        }
+        mem::swap(mut from, mut to)
+    }
+    return from
+}
+
+// A merge sort that always asks for the earlier item first, as glibc's does: a NaN is less than
+// itself, and so stays where it is. False if two keys are nested too deep.
+fn (keys: Keys).sort(h: value::Heap, entries: mut []Entry, spare: mut List<Entry>) bool {
+    if entries.len() < 2 {
+        return true
+    }
+    let half: usize = entries.len() / 2
+    if !keys.sort(h, mut entries[..<half], mut spare) {
+        return false
+    }
+    if !keys.sort(h, mut entries[half..], mut spare) {
+        return false
+    }
+    let border: ?i32 = keys.compare(h, entries[half - 1], entries[half])
+    if border == null {
+        return false
+    }
+    if border <= 0 {
+        return true
+    }
+    spare->clear()
+    spare->append(entries[..<half])
+    var left: usize = 0
+    var right: usize = half
+    var to: usize = 0
+    for left < half && right < entries.len() {
+        let order: ?i32 = keys.compare(h, spare[left], entries[right])
+        if order == null {
+            return false
+        }
+        if order <= 0 {
+            entries[to] = spare[left]
+            left += 1
+        } else {
+            entries[to] = entries[right]
+            right += 1
+        }
+        to += 1
+    }
+    for left < half {
+        entries[to] = spare[left]
+        left += 1
+        to += 1
+    }
+    return true
+}
+
+fn order_of(entries: []Entry) List<u32> {
+    var order = List<u32>.new()
+    order->reserve(entries.len())
+    for entry in entries {
+        order->push(entry.place)
+    }
+    return order
+}
+
+fn check_sortable(h: mut value::Heap, v: value::Value, by: value::Value) !Raised {
+    if v.kind != kind::ARRAY || by.kind != kind::ARRAY || v.len() != by.len() {
+        return pair_error(mut h, v, by, "cannot be sorted, as they are not both arrays")
+    }
+}
+
+fn check_array(h: mut value::Heap, v: value::Value) !Raised {
+    if v.kind != kind::ARRAY {
+        return type_error(mut h, v, "cannot be sorted, as it is not an array")
+    }
+}
+
+fn sort(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    try check_array(mut h, v)
+    return try sort_by(mut h, v, v)
+}
+
+/// `sort_by(f)`, where `by` is `map([f])`; so in the next four.
+pub fn sort_by(h: mut value::Heap, v: value::Value, by: value::Value) value::Value!Raised {
+    try check_sortable(mut h, v, by)
+    let keys: Keys = Keys.new(h, by)
+    let entries: List<Entry> = try keys.sorted(mut h)
+    return h->selection(v, order_of(entries))
+}
+
+pub fn group_by(h: mut value::Heap, v: value::Value, by: value::Value) value::Value!Raised {
+    try check_sortable(mut h, v, by)
+    let keys: Keys = Keys.new(h, by)
+    let entries: List<Entry> = try keys.sorted(mut h)
+    let order: List<u32> = order_of(entries)
+    var groups = List<value::Value>.new()
+    var start: usize = 0
+    for i in 1..=entries.len() {
+        if i < entries.len() && try keys.is_same(mut h, entries[start], entries[i]) {
+            continue
+        }
+        if start < order.len() {
+            groups->push(h->selection(v, order[start..<i]))
+        }
+        start = i
+    }
+    return h->array(groups)
+}
+
+fn (keys: Keys).is_same(h: mut value::Heap, a: Entry, b: Entry) bool!Raised {
+    return (
+        a.kind == b.kind
+        && a.prefix == b.prefix
+        && (
+            (a.is_exact && b.is_exact)
+            || try equal(mut h, keys.at(h, usize(a.place)), keys.at(h, usize(b.place)))
+        )
+    )
+}
+
+fn unique(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    try check_array(mut h, v)
+    return try unique_by(mut h, v, v)
+}
+
+pub fn unique_by(h: mut value::Heap, v: value::Value, by: value::Value) value::Value!Raised {
+    try check_sortable(mut h, v, by)
+    let keys: Keys = Keys.new(h, by)
+    let entries: List<Entry> = try keys.sorted(mut h)
+    var firsts = List<u32>.new()
+    var last: usize = 0
+    for i, entry in entries {
+        if i == 0 || !(try keys.is_same(mut h, entries[last], entry)) {
+            firsts->push(entry.place)
+            last = i
+        }
+    }
+    return h->selection(v, firsts)
+}
+
+fn min(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    return try extreme(mut h, v, v, true)
+}
+
+fn max(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    return try extreme(mut h, v, v, false)
+}
+
+pub fn min_by(h: mut value::Heap, v: value::Value, by: value::Value) value::Value!Raised {
+    return try extreme(mut h, v, by, true)
+}
+
+pub fn max_by(h: mut value::Heap, v: value::Value, by: value::Value) value::Value!Raised {
+    return try extreme(mut h, v, by, false)
+}
+
+// The first of the least items, or the last of the greatest.
+fn extreme(
+    h: mut value::Heap,
+    v: value::Value,
+    by: value::Value,
+    is_min: bool,
+) value::Value!Raised {
+    if v.kind != kind::ARRAY || by.kind != kind::ARRAY {
+        return pair_error(mut h, v, by, "cannot be iterated over")
+    }
+    if v.len() != by.len() {
+        return pair_error(mut h, v, by, "have wrong length")
+    }
+    if v.len() == 0 {
+        return value::NULL
+    }
+    let keys = Keys{ all: by, are_wrapped: false }
+    var best: Entry = Entry.new(h, h.item(by, 0), 0)
+    for i in 1..<v.len() {
+        let entry: Entry = Entry.new(h, h.item(by, i), i)
+        let order: ?i32 = keys.compare(h, entry, best)
+        if order == null {
+            return raise(mut h, "Comparison too deep")
+        }
+        if (order < 0) == is_min {
+            best = entry
+        }
+    }
+    return h.item(v, usize(best.place))
+}
+
+/// `bsearch`.
+fn binary_search(h: mut value::Heap, v: value::Value, wanted: value::Value) value::Value!Raised {
+    if v.kind != kind::ARRAY {
+        return type_error(mut h, v, "cannot be searched from")
+    }
+    var start: usize = 0
+    var end: usize = v.len()
+    for start < end {
+        let middle: usize = start + (end - start) / 2
+        let order: i32 = try compare(mut h, wanted, h.item(v, middle))
+        if order == 0 {
+            return value::Value.number(f64(middle))
+        }
+        if order < 0 {
+            end = middle
+        } else {
+            start = middle + 1
+        }
+    }
+    return value::Value.number(-1.0 - f64(start))
+}

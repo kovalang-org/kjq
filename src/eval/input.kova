@@ -1,0 +1,226 @@
+import kjq::text
+import kjq::value
+import std
+import std::fs
+import std::stderr
+import std::utf8
+
+/// Where the filter's inputs come from: the files, or standard input if there are none.
+pub struct Inputs {
+    pub files: List<String> = List<String>.new(),
+    /// Each line is a string, not JSON.
+    pub is_raw: bool = false,
+    /// All in one array, or in one string if `is_raw`.
+    pub is_slurped: bool = false,
+    /// JSON text sequences, which `reader` has to know too.
+    pub is_sequence: bool = false,
+    /// How many files couldn't be read.
+    pub failures: usize = 0,
+    next_file: usize = 0,
+    file: ?fs::FileReader = null,
+    name: ?String = null,
+    is_ended: bool = false,
+    is_slurp_done: bool = false,
+    pub reader: value::Reader,
+    // Raw input. What comes before `line_start` has been given out.
+    line: String = "",
+    line_start: usize = 0,
+    // Raw: how many lines have been given out. Else how many came before this file.
+    lines: usize = 0,
+}
+
+/// The inputs are those in `json`, and nothing after them.
+pub fn Inputs.over(json: String) Inputs {
+    return Inputs{ next_file: 1, is_ended: true, reader: value::Reader.over(json), .. }
+}
+
+/// Where in the input it is, for messages.
+pub fn (m: mut Machine)->place() String {
+    if m.inputs.next_file == 0 {
+        return "<unknown>"
+    }
+    let name: String = m.inputs.name.clone() ?? "<unknown>"
+    return "${name}:${m.inputs->lines_read()}"
+}
+
+fn (inputs: mut Inputs)->lines_read() usize {
+    if inputs.is_raw {
+        return inputs.lines
+    }
+    return inputs.reader->lines_read() - inputs.lines
+}
+
+/// The next input, or null at the end. After an error it can be called again.
+pub fn (m: mut Machine)->next_input(io: std::Io) ?Value!Stop {
+    if !m.inputs.is_slurped {
+        if m.inputs.is_raw {
+            return m->next_line(io)
+        }
+        return try m->next_value(io)
+    }
+    if m.inputs.is_slurp_done {
+        return null
+    }
+    m.inputs.is_slurp_done = true
+    if m.inputs.is_raw {
+        for m->read_line(io) {}
+        m.inputs.lines = m.inputs.line.count("\n")
+        return m->string(m.inputs.line.clone())
+    }
+    let base: usize = m.kept.len()
+    for {
+        let v: ?Value!Stop = m->next_value(io)
+        if v.error != null {
+            if !m.inputs.is_sequence {
+                m.kept->keep_first(base)
+                return v.error
+            }
+            stderr::print("jq: ignoring parse error: ${m.shown(m.raised)}\n", io)
+        } else if v == null {
+            break
+        } else {
+            m.kept->push(v)
+        }
+    }
+    let all: Value = m.heap->array(m.kept[base..])
+    m.kept->keep_first(base)
+    return all
+}
+
+fn (m: mut Machine)->next_value(io: std::Io) ?Value!Stop {
+    for {
+        let v: ?Value!value::JsonError = m.inputs.reader->next(mut m.heap)
+        if v.error != null {
+            return m->raise("${v.error}")
+        }
+        if v != null || m.inputs.is_ended {
+            return v
+        }
+        if !m.inputs->open_next(io) {
+            m.inputs.reader->finish()
+            m.inputs.is_ended = true
+        } else if m.inputs.file != null {
+            let got: bool!std::IoError = m.inputs.reader->fill(mut m.inputs.file, io)
+            m.inputs->after_read(got.error == null && got, got.error, io)
+        }
+    }
+}
+
+// Has a file open to read from, if one is left.
+fn (inputs: mut Inputs)->open_next(io: std::Io) bool {
+    for inputs.file == null {
+        if inputs.files.len() == 0 && inputs.next_file == 0 {
+            inputs.next_file = 1
+            inputs.file = fs::FileReader.stdin(io)
+            inputs.name = "<stdin>"
+            return true
+        }
+        if inputs.next_file >= inputs.files.len() {
+            return false
+        }
+        let path: String = inputs.files[inputs.next_file].clone()
+        inputs.next_file += 1
+        inputs.name = path.clone()
+        let file: fs::FileReader!std::IoError = fs::FileReader.open(path, io)
+        if file.error != null {
+            let what: String
+            if file.error == std::IoError.IsDir {
+                what = ""
+            } else {
+                what = "Could not open file ${path}: "
+            }
+            stderr::print("jq: error: ${what}${reason(file.error)}\n", io)
+            inputs.failures += 1
+            continue
+        }
+        if !inputs.is_raw {
+            inputs.lines = inputs.reader->lines_read()
+        }
+        inputs.file = own file
+    }
+    return true
+}
+
+fn (inputs: mut Inputs)->after_read(is_more: bool, cause: ?std::IoError, io: std::Io) {
+    if cause != null {
+        stderr::print("jq: error: ${reason(cause)}\n", io)
+        inputs.failures += 1
+    }
+    if !is_more {
+        inputs.file = null
+    }
+}
+
+// The words of the C library.
+pub fn reason(cause: std::IoError) String {
+    match cause {
+        std::IoError.NotFound => return "No such file or directory"
+        std::IoError.PermissionDenied => return "Permission denied"
+        std::IoError.IsDir => return "Is a directory"
+        std::IoError.NotDir => return "Not a directory"
+        _ => return "${cause}"
+    }
+}
+
+fn (m: mut Machine)->next_line(io: std::Io) ?Value {
+    var searched: usize = m.inputs.line_start
+    for {
+        let start: usize = m.inputs.line_start
+        let end: ?usize = m.inputs.line[searched..].index_of("\n")
+        if end != null {
+            let text: String = m.inputs.line[start..<(searched + end)].clone()
+            let line: Value = m->string(text)
+            m.inputs.line_start = searched + end + 1
+            m.inputs.lines += 1
+            return line
+        }
+        if start > 0 {
+            m.inputs.line = m.inputs.line[start..].clone()
+            m.inputs.line_start = 0
+        }
+        searched = m.inputs.line.len()
+        if !m->read_line(io) {
+            if searched == 0 {
+                return null
+            }
+            m.inputs.line_start = searched
+            return m->string(m.inputs.line.clone())
+        }
+    }
+}
+
+// Reads more raw input. False at the end of the last file.
+fn (m: mut Machine)->read_line(io: std::Io) bool {
+    var buffer = List<u8>.filled(1 << 16, 0)
+    if !m.inputs->open_next(io) || m.inputs.file == null {
+        return false
+    }
+    let got: ?[]u8!std::IoError = m.inputs.file->read(mut buffer, io)
+    if got.error != null {
+        m.inputs->after_read(false, got.error, io)
+        return true
+    }
+    if got != null {
+        m.inputs.line->append(String.over(got))
+    }
+    m.inputs->after_read(got != null, null, io)
+    return true
+}
+
+fn (m: mut Machine)->each_input(next: u32, io: std::Io) !Stop {
+    var mark: value::Mark = m.heap->mark()
+    for let v = try m->next_input(io) {
+        try m->emit(next, v, io)
+        m.heap->release(mut mark, mut m.kept)
+    }
+}
+
+/// A string value of a text from outside: jq puts U+FFFD for what isn't UTF-8.
+pub fn (m: mut Machine)->string(bytes: String) Value {
+    if utf8::is_valid(bytes) {
+        return m.heap->string(bytes)
+    }
+    var repaired = ""
+    text::append_text(mut repaired, bytes)
+    return m.heap->string(repaired)
+}

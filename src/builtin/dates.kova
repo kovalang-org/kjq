@@ -1,0 +1,214 @@
+import kjq::kind
+import kjq::text
+import kjq::value
+import std
+import std::env
+import std::fs
+import std::math
+
+pub struct Clock {
+    zone: text::Zone,
+}
+
+pub fn Clock.new() Clock {
+    return Clock{ zone: text::Zone.new() }
+}
+
+const ZONE_LIMIT: usize = 1 << 20
+
+fn zone_file(path: String, io: std::Io) ?text::Zone!std::IoError {
+    let stat: ?fs::Stat = try fs::stat(path, io)
+    if stat == null || stat.kind != fs::Kind.File || stat.size < 44 || stat.size > u64(ZONE_LIMIT) {
+        return null
+    }
+    var reader = try fs::FileReader.open(path, io)
+    return text::tzif(try reader->read_all(ZONE_LIMIT, io))
+}
+
+fn (clock: mut Clock)->prepare(embedded: bool, io: std::Io) {
+    if !clock.zone.is_empty() {
+        return
+    }
+    if embedded {
+        clock.zone = text::posix_zone("UTC0")
+        return
+    }
+    let tz: String = env::get("TZ", io) ?? "/etc/localtime"
+    if tz == "" || tz == ":" {
+        clock.zone = text::posix_zone("UTC0")
+        return
+    }
+    let name: String = tz[usize(tz.starts_with(":"))..]
+    let path: String
+    if name.starts_with("/") {
+        path = name.clone()
+    } else {
+        var root: String = env::get("TZDIR", io) ?? ""
+        if root == "" {
+            root = "/usr/share/zoneinfo"
+        }
+        path = "${root}/${name}"
+    }
+    let file: ?text::Zone!std::IoError = zone_file(path, io)
+    if file.error == null && file != null {
+        clock.zone = own file
+    } else {
+        clock.zone = text::posix_zone(name)
+    }
+}
+
+pub fn (clock: mut Clock)->localtime(
+    h: mut value::Heap,
+    v: value::Value,
+    embedded: bool,
+    io: std::Io,
+) value::Value!Raised {
+    if v.kind != kind::NUMBER {
+        return raise(mut h, "localtime() requires numeric inputs")
+    }
+    clock->prepare(embedded, io)
+    let time: ?text::BrokenTime = clock.zone.localtime(h.number(v))
+    return try time_array(mut h, time)
+}
+
+fn gmtime(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    if v.kind != kind::NUMBER {
+        return raise(mut h, "gmtime() requires numeric inputs")
+    }
+    let time: ?text::BrokenTime = text::gmtime(h.number(v))
+    return try time_array(mut h, time)
+}
+
+fn time_array(h: mut value::Heap, time: ?text::BrokenTime) value::Value!Raised {
+    if time == null {
+        return raise(mut h, "error converting number of seconds since epoch to datetime")
+    }
+    var items = [8]value::Value.filled(value::NULL)
+    for i, x in time {
+        items[i] = value::Value.number(x)
+    }
+    return h->array(items)
+}
+
+// The numbers of an array that stands for a time. jq stops at the eighth.
+fn time_of(h: mut value::Heap, v: value::Value, problem: String) List<f64>!Raised {
+    var time = List<f64>.new()
+    for i in 0..<math::min(v.len(), 8) {
+        let item: value::Value = h.item(v, i)
+        if item.kind != kind::NUMBER || math::is_nan(h.number(item)) {
+            return raise(mut h, problem)
+        }
+        time->push(h.number(item))
+    }
+    return time
+}
+
+fn mktime(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    if v.kind != kind::ARRAY {
+        return raise(mut h, "mktime requires array inputs")
+    }
+    let time: List<f64> = try time_of(mut h, v, "mktime requires parsed datetime inputs")
+    let seconds: ?f64 = text::mktime(time)
+    if seconds == null {
+        return raise(mut h, "invalid gmtime representation")
+    }
+    if seconds == -2.0 {
+        return raise(mut h, "mktime not supported on this platform")
+    }
+    return value::Value.number(seconds)
+}
+
+pub fn (clock: mut Clock)->format_time(
+    h: mut value::Heap,
+    v: value::Value,
+    format_text: value::Value,
+    local: bool,
+    embedded: bool,
+    io: std::Io,
+) value::Value!Raised {
+    if local || (format_text.kind == kind::STRING && text::uses_epoch(h.text(format_text))) {
+        clock->prepare(embedded, io)
+    }
+    return try strftime(mut h, v, format_text, mut clock.zone, local)
+}
+
+fn strftime(
+    h: mut value::Heap,
+    v: value::Value,
+    format_text: value::Value,
+    zone: mut text::Zone,
+    local: bool,
+) value::Value!Raised {
+    let name: String
+    if local {
+        name = "strflocaltime/1"
+    } else {
+        name = "strftime/1"
+    }
+    let problem: String = "${name} requires parsed datetime inputs"
+    var parsed: value::Value = v
+    if v.kind == kind::NUMBER {
+        if local {
+            parsed = try time_array(mut h, zone.localtime(h.number(v)))
+        } else {
+            parsed = try gmtime(mut h, v)
+        }
+    } else if v.kind != kind::ARRAY {
+        return raise(mut h, problem)
+    }
+    if format_text.kind != kind::STRING {
+        return raise(mut h, "${name} requires a string format")
+    }
+    let time: List<f64> = try time_of(mut h, parsed, problem)
+    var out = ""
+    zone->append_strftime(mut out, time, h.text(format_text), local)
+    if (out == "" && format_text.len() != 0) || out.len() >= format_text.len() + 100 {
+        return raise(mut h, "${name}: unknown system failure")
+    }
+    return try new_string(mut h, out)
+}
+
+pub fn (clock: mut Clock)->parse_time(
+    h: mut value::Heap,
+    v: value::Value,
+    format_text: value::Value,
+    embedded: bool,
+    io: std::Io,
+) value::Value!Raised {
+    if format_text.kind == kind::STRING && text::uses_epoch(h.text(format_text)) {
+        clock->prepare(embedded, io)
+    }
+    return try strptime(mut h, v, format_text, clock.zone)
+}
+
+fn strptime(
+    h: mut value::Heap,
+    v: value::Value,
+    format_text: value::Value,
+    zone: text::Zone,
+) value::Value!Raised {
+    try check_strings(mut h, v, format_text, "strptime/1 requires string inputs and arguments")
+    let read: ?text::ParsedTime = zone.strptime(h.text(v), h.text(format_text))
+    if read == null {
+        let message: String = "date \"${h.text(v)}\" does not match format \"${h.text(format_text)}\""
+        return raise(mut h, message)
+    }
+    let time: value::Value = try time_array(mut h, read.time)
+    if read.end < v.len() {
+        return h->push(time, v.part(read.end, v.len()))
+    }
+    return time
+}
+
+const ISO_FORMAT: String = "%Y-%m-%dT%H:%M:%SZ"
+
+fn to_date(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    let iso: value::Value = h->string(ISO_FORMAT)
+    var zone = text::Zone.new()
+    return try strftime(mut h, v, iso, mut zone, false)
+}
+
+fn from_date(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    let iso: value::Value = h->string(ISO_FORMAT)
+    return try mktime(mut h, try strptime(mut h, v, iso, text::Zone.new()))
+}

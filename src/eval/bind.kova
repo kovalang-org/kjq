@@ -1,0 +1,197 @@
+import kjq::query
+import std
+
+// A part of a value that is still to be taken apart by a pattern; the first `entry` items or
+// entries are done.
+struct Unpacking {
+    pattern: u32,
+    value: Value,
+    entry: usize = 0,
+}
+
+fn (m: Machine).is_simple(pattern: u32, frame: u32) bool {
+    return m.pattern_counts[usize(pattern)].is_single(m.frames[usize(frame)])
+}
+
+// Sets the variables of a simple pattern: one that matches in only one way.
+fn (m: mut Machine)->bind(pattern: u32, frame: u32, v: Value, io: std::Io) !Stop {
+    if m->bind_variable(pattern, frame, v) {
+        return
+    }
+    let base: usize = m.unpacking.len()
+    m.unpacking->push(Unpacking{ pattern: pattern, value: v, .. })
+    let ended: ?u32!Stop = m->unpack(base, frame, io)
+    if ended.error != null {
+        m.unpacking->keep_first(base)
+        return ended.error
+    }
+}
+
+// Works off `unpacking` down to `base`. Stops before a key that may have many results, and returns
+// its node: the object it is a key for is then the last of the list.
+fn (m: mut Machine)->unpack(base: usize, frame: u32, io: std::Io) ?u32!Stop {
+    for m.unpacking.len() > base {
+        let last: usize = m.unpacking.len() - 1
+        let next: Unpacking = m.unpacking[last]
+        let pattern: query::Pattern = m.program.patterns[usize(next.pattern)]
+        match pattern {
+            query::Pattern.Variable => {
+                m.unpacking->keep_first(last)
+                m.slots[m.slot(frame, 0, pattern.slot)] = m.heap->keep(next.value)
+            }
+            query::Pattern.Array => {
+                // As jq does it, from the last.
+                let left: usize = m.program.list(pattern.items).len() - next.entry
+                if left == 0 {
+                    m.unpacking->keep_first(last)
+                    continue
+                }
+                m.unpacking[last].entry += 1
+                let place = Value.number(f64(left - 1))
+                let item: Value = try m->look(next.value.lent(), place, false, false)
+                let inner: u32 = m.program.list(pattern.items)[left - 1]
+                m.unpacking->push(Unpacking{ pattern: inner, value: item, .. })
+            }
+            query::Pattern.Object => {
+                if next.entry == m.program.list(pattern.entries).len() {
+                    m.unpacking->keep_first(last)
+                    continue
+                }
+                let key: u32 = m.program.list(pattern.entries)[next.entry]
+                if !m.is_single(key, frame) {
+                    return key
+                }
+                try m->unpack_member(try m->one(key, frame, next.value.lent(), false, io))
+            }
+            query::Pattern.Alternatives => panic("alternatives are not simple")
+        }
+    }
+    return null
+}
+
+// Goes on with the member `key` of the object that is the last of `unpacking`.
+fn (m: mut Machine)->unpack_member(key: Value) !Stop {
+    let last: usize = m.unpacking.len() - 1
+    let object: Unpacking = m.unpacking[last]
+    m.unpacking[last].entry += 2
+    let member: Value = try m->look(object.value.lent(), key, false, false)
+    let pattern: query::Pattern = m.program.patterns[usize(object.pattern)]
+    match pattern {
+        query::Pattern.Object => {
+            let inner: u32 = m.program.list(pattern.entries)[object.entry + 1]
+            m.unpacking->push(Unpacking{ pattern: inner, value: member, .. })
+        }
+        _ => panic("not an object's pattern")
+    }
+}
+
+// Whether the pattern is a variable, which is then set.
+fn (m: mut Machine)->bind_variable(pattern: u32, frame: u32, v: Value) bool {
+    let whole: query::Pattern = m.program.patterns[usize(pattern)]
+    match whole {
+        query::Pattern.Variable => {
+            m.slots[m.slot(frame, 0, whole.slot)] = m.heap->keep(v)
+            return true
+        }
+        _ => return false
+    }
+}
+
+// Runs `source`, sets the variables from each result in every way the pattern matches, and goes on
+// with `rest` each time.
+fn (m: mut Machine)->bind_all(
+    source: u32,
+    pattern: u32,
+    frame: u32,
+    input: Value,
+    tracks: bool,
+    rest: Rest,
+    io: std::Io,
+) !Stop {
+    let place: usize = m.rests.len()
+    m.rests->push(rest)
+    let bound = Rest{ step: Step.Bind{ pattern: pattern }, next: u32(place), frame: frame, .. }
+    let ended: !Stop = m->run_with(source, frame, input, tracks, bound, io)
+    m.rests->keep_first(place)
+    if ended.error != null {
+        return ended.error
+    }
+}
+
+// As `unpack`, then goes on, for each result of the keys.
+fn (m: mut Machine)->unpack_each(base: usize, frame: u32, next: u32, io: std::Io) !Stop {
+    let key: ?u32 = try m->unpack(base, frame, io)
+    if key == null {
+        try m->emit(next, NULL, io)
+        return
+    }
+    let end: usize = m.unpacking.len()
+    let rest = Rest{
+        step: Step.Unpack{ first: u32(base), end: u32(end) },
+        next: next,
+        frame: frame,
+        ..
+    }
+    let object: Value = m.unpacking[end - 1].value.lent()
+    try m->run_with(key, frame, object, false, rest, io)
+}
+
+// Goes on with a copy of the patterns `unpacking[first..<end]`, whose key is `name`.
+fn (m: mut Machine)->unpack_with(
+    first: usize,
+    end: usize,
+    frame: u32,
+    name: Value,
+    next: u32,
+    io: std::Io,
+) !Stop {
+    let start: usize = m.unpacking.len()
+    for i in first..<end {
+        m.unpacking->push(m.unpacking[i])
+    }
+    try m->unpack_member(name)
+    try m->unpack_each(start, frame, next, io)
+    m.unpacking->keep_first(start)
+}
+
+// Sets the variables in every way the pattern matches, and goes on for each.
+fn (m: mut Machine)->bind_each(id: u32, frame: u32, v: Value, next: u32, io: std::Io) !Stop {
+    if m->bind_variable(id, frame, v) {
+        try m->emit(next, NULL, io)
+        return
+    }
+    let pattern: query::Pattern = m.program.patterns[usize(id)]
+    match pattern {
+        query::Pattern.Alternatives => {
+            let trail: Trail = m.trail()
+            let passing: usize = m.passing
+            let count: usize = m.program.list(pattern.items).len()
+            for i in 0..<count {
+                let first: usize = m.slot(frame, 0, pattern.slot)
+                for slot in first..<(first + usize(pattern.count)) {
+                    m.slots[slot] = NULL
+                }
+                let item: u32 = m.program.list(pattern.items)[i]
+                let ended: !Stop = m->bind_each(item, frame, v.lent(), next, io)
+                if ended.error == null {
+                    return
+                }
+                if ended.error != Stop.Raised || i == count - 1 {
+                    return ended.error
+                }
+                // Also an error that a `try` outside has let pass, as in jq.
+                m.passing = passing
+                m->go_back(trail)
+            }
+        }
+        _ => {
+            let base: usize = m.unpacking.len()
+            m.unpacking->push(Unpacking{ pattern: id, value: v, .. })
+            let ended: !Stop = m->unpack_each(base, frame, next, io)
+            m.unpacking->keep_first(base)
+            if ended.error != null && ended.error != Stop.None {
+                return ended.error
+            }
+        }
+    }
+}

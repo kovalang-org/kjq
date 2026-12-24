@@ -1,0 +1,252 @@
+import std
+import std::fs
+import std::testing
+
+// The expected results are jq 1.8.2's.
+
+// Everything in the stream: a value or an error a line.
+fn read_stream(text: String, piece: usize, sim: testing::World) String!std::IoError {
+    var r = Reader.new()
+    return try r->read_with(text, piece, sim)
+}
+
+fn (r: mut Reader)->read_with(text: String, piece: usize, sim: testing::World) String!std::IoError {
+    let io: std::Io = sim.io()
+    sim.set_stdin(text)
+    var file = Pieces{ file: fs::FileReader.stdin(io), size: piece }
+    var h = Heap.new()
+    var out = ""
+    var is_open = true
+    for {
+        let v: ?Value!JsonError = r->next(mut h)
+        if v.error != null {
+            out->append("${v.error}\n")
+        } else if v != null {
+            h.write(mut out, v, COMPACT)
+            out->append("\n")
+        } else if is_open {
+            is_open = try r->fill(mut file, io)
+            if !is_open {
+                r->finish()
+            }
+        } else {
+            return out
+        }
+    }
+}
+
+struct Pieces implements std::Reader {
+    file: fs::FileReader,
+    size: usize,
+}
+
+fn (p: mut Pieces)->read(buf: mut []u8, io: std::Io) ?[]u8!std::IoError in buf {
+    return try p.file->read(mut buf[..<p.size], io)
+}
+
+test "a stream in pieces of any size" (sim: testing::World) {
+    let text: String = "\u{FEFF}1\nx y [1,2]\n[3]\n\"a\nb\"\n 5 6 q r\n{\"a\\u00e9\":\"é\\ud83d\\ude00\"}7"
+    let expected: String = """
+        1
+        Invalid numeric literal at line 2, column 2
+        [3]
+        Invalid string: control characters from U+0000 through U+001F must be escaped at line 4, column 2
+        5
+        6
+        Invalid numeric literal at line 4, column 9
+        {"aé":"é😀"}
+        7
+
+        """
+    for piece in [_]usize([1, 2, 3, 7, 16, 1000]) {
+        testing::expect(try read_stream(text, piece, sim) == expected)
+    }
+}
+
+test "events of a stream" (sim: testing::World) {
+    let text: String = "[1,[],{\"a\":{\"b\":2}}] 3 {}\n[4,{\"c\":5 6\n{\"d\":7,8}\n[9,"
+    let expected: String = """
+        [[0],1]
+        [[1],[]]
+        [[2,"a","b"],2]
+        [[2,"a","b"]]
+        [[2,"a"]]
+        [[2]]
+        [[],3]
+        [[],{}]
+        [[0],4]
+        ["Expected separator between values at line 3, column 0",[1,"c"]]
+        [["d"],7]
+        ["Objects must consist of key:value pairs at line 3, column 9",[null]]
+        [[0],9]
+        ["Unfinished JSON term at EOF at line 3, column 12",[1]]
+
+        """
+    for piece in [_]usize([1, 2, 3, 7, 16, 1000]) {
+        var r = Reader.new()
+        r->stream(true)
+        testing::expect(try r->read_with(text, piece, sim) == expected)
+    }
+}
+
+test "a token longer than the buffer" (sim: testing::World) {
+    let long: String = "x".repeat(200_000)
+    testing::expect(try read_stream("[\"${long}\"]", 60_000, sim) == "[\"${long}\"]\n")
+    // Read on from each place where the bytes can end.
+    let escaped: String = "\\\"é\\\\ ".repeat(20)
+    let text: String = "[\"${escaped}\",${"12".repeat(20)}]"
+    for piece in 1..<30 {
+        testing::expect(try read_stream(text, piece, sim) == "${text}\n")
+    }
+}
+
+test "white space takes no memory" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    sim.set_stdin("[1,${" ".repeat(1_000_000)}2]")
+    var file = fs::FileReader.stdin(io)
+    var r = Reader.new()
+    var h = Heap.new()
+    for try r->fill(mut file, io) {
+        let v: ?Value = try r->next(mut h)
+        testing::expect(v == null || v.len() == 2)
+    }
+    // What is in one buffer with a value may be kept.
+    testing::expect(h.bytes.len() < 2 * BUFFER_SIZE)
+}
+
+test "errors have jq's words and places" (sim: testing::World) {
+    let cases: [_][2]String = [
+        ["1]", "Unmatched ']' at line 1, column 2"],
+        ["[1 2]", "Expected separator between values at line 1, column 5"],
+        ["{\"a\" 1", "Expected separator between values at EOF at line 1, column 6"],
+        ["{1:2}", "Object keys must be strings at line 1, column 3"],
+        ["[1:2]", "':' not as part of an object at line 1, column 3"],
+        ["[1,]", "Expected another array element at line 1, column 4"],
+        ["{\"a\":1,}", "Expected another key-value pair at line 1, column 8"],
+        ["{\"a\"}", "Objects must consist of key:value pairs at line 1, column 5"],
+        ["{\"a\":}", "Unmatched '}' at line 1, column 6"],
+        [":", "Expected string key before ':' at line 1, column 1"],
+        ["nope\n", "Invalid numeric literal at line 2, column 0"],
+        ["tru", "Invalid literal at EOF at line 1, column 3"],
+        ["'a' ", "Invalid string literal; expected \", but got ' at line 1, column 4"],
+        ["\"\\x\"", "Invalid escape at line 1, column 4"],
+        ["\"\\u12\"", "Invalid \\uXXXX escape at line 1, column 6"],
+        ["\"\\u12xy\"", "Invalid characters in \\uXXXX escape at line 1, column 8"],
+        ["\"\\ud800\"", "Invalid \\uXXXX\\uXXXX surrogate pair escape at line 1, column 8"],
+        ["\"a", "Unfinished string at EOF at line 1, column 2"],
+        ["[1", "Unfinished JSON term at EOF at line 1, column 2"],
+        ["\xEF\xBB1", "Malformed BOM"],
+    ]
+    for c in cases {
+        testing::expect(try read_stream(c[0], 100, sim) == "${c[1]}\n")
+    }
+}
+
+test "nesting" (sim: testing::World) {
+    let deep: String = "${"[".repeat(10_000)}${"]".repeat(10_000)}"
+    testing::expect(try read_stream(deep, 1000, sim) == "${deep}\n")
+    testing::expect(
+        try read_stream("[".repeat(10_001), 1000, sim)
+        == "Exceeds depth limit for parsing at line 1, column 10001\n",
+    )
+    // A key takes a level too.
+    testing::expect(
+        try read_stream("{\"a\":".repeat(5001), 1000, sim)
+        == "Exceeds depth limit for parsing at line 1, column 25001\n",
+    )
+}
+
+test "one text" {
+    var h = Heap.new()
+    testing::expect(h->read(" [1.10, 1e2, nan, -0]").show(h) == "[1.10,1E+2,null,-0]")
+    testing::expect(h->read("""{"a":1,"b":2,"a":3}""").show(h) == """{"a":3,"b":2}""")
+    let cases: [_][2]String = [
+        ["", "Expected JSON value (while parsing '')"],
+        ["1 2", "Unexpected extra JSON values (while parsing '1 2')"],
+        [
+            "\u{FEFF}x",
+            "Invalid numeric literal at EOF at line 1, column 1 (while parsing '\u{FEFF}x')",
+        ],
+        ["[1,\0x]", "Invalid numeric literal at line 1, column 6 (while parsing '[1,')"],
+        ["1\nx", "Invalid numeric literal at EOF at line 2, column 1 (while parsing '1\nx')"],
+    ]
+    for c in cases {
+        let v: Value!JsonError = h->read_text(c[0])
+        testing::expect(v.error != null && "${v.error}" == c[1])
+    }
+}
+
+test "styles" {
+    var h = Heap.new()
+    let v: Value = h->read("""{"b":[1,{}],"a":"é😀\\u007f\\u0001\\n/"}""")
+    var out = ""
+    h.write(mut out, v, PRETTY)
+    testing::expect(out == """
+        {
+          "b": [
+            1,
+            {}
+          ],
+          "a": "é😀\\u007f\\u0001\\n/"
+        }
+        """)
+    out = ""
+    h.write(
+        mut out,
+        v,
+        Style{ indent: 1, indent_byte: '\t', sort_keys: true, ascii_only: true, .. },
+    )
+    testing::expect(
+        out
+        == "{\n\t\"a\": \"\\u00e9\\ud83d\\ude00\\u007f\\u0001\\n/\",\n\t\"b\": [\n\t\t1,\n\t\t{}\n\t]\n}",
+    )
+}
+
+test "what is too deep to write is skipped" {
+    var h = Heap.new()
+    var v: Value = EMPTY_ARRAY
+    for _ in 0..<10_001 {
+        v = h->array([v])
+    }
+    let text: String = v.show(h)
+    testing::expect(text == "${"[".repeat(10_001)}<skipped: too deep>${"]".repeat(10_001)}")
+    testing::expect(h.compare(v, v) == null)
+}
+
+test "the order of values" {
+    var h = Heap.new()
+    let sorted: [_]String = [
+        "null",
+        "false",
+        "true",
+        "-1",
+        "100000000000000000001",
+        "100000000000000000002",
+        "\"\"",
+        "\"a\"",
+        "\"aa\"",
+        "\"é\"",
+        "[]",
+        "[0,[]]",
+        "[1]",
+        "{}",
+        """{"a":2}""",
+        """{"b":0,"a":1}""",
+        """{"a":1,"b":1}""",
+        """{"b":1}""",
+    ]
+    for i, a in sorted {
+        for j, b in sorted {
+            let x: Value = h->read(a)
+            let y: Value = h->read(b)
+            let order: ?i32 = h.compare(x, y)
+            testing::expect(order != null && (order < 0) == (i < j) && (order == 0) == (i == j))
+        }
+    }
+    let nan: Value = h->read("nan")
+    testing::expect(h.compare(nan, nan) == -1)
+    let one: Value = h->read("""{"a":1,"b":[2]}""")
+    let other: Value = h->read("""{"b":[2.0],"a":1}""")
+    let equal: ?i32 = h.compare(one, other)
+    testing::expect(equal == 0)
+}

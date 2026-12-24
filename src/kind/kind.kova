@@ -1,0 +1,16 @@
+// The types of JSON values, in the order jq sorts them. They are numbers because an enum takes four
+// bytes, which would make a `Value` 24 bytes long and not 16.
+
+pub const NULL: u8 = 0
+
+pub const FALSE: u8 = 1
+
+pub const TRUE: u8 = 2
+
+pub const NUMBER: u8 = 3
+
+pub const STRING: u8 = 4
+
+pub const ARRAY: u8 = 5
+
+pub const OBJECT: u8 = 6

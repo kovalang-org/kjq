@@ -1,0 +1,605 @@
+import kjq::kind
+import std::random
+import std::testing
+
+fn (h: mut Heap)->read(s: String) Value {
+    let v: Value!JsonError = h->read_text(s)
+    if v.error != null {
+        panic("${v.error}")
+    }
+    return v
+}
+
+fn (v: Value).show(h: Heap) String {
+    var out = ""
+    h.write(mut out, v, COMPACT)
+    return out
+}
+
+test "a value that is lent or shared stays as it is" {
+    var h = Heap.new()
+    let a: Value = h->read("[1,[2]]")
+    let b: Value = h->push(a.lent(), TRUE)
+    testing::expect(a.show(h) == "[1,[2]]")
+    testing::expect(b.show(h) == "[1,[2],true]")
+    // `a` and `b` have the inner array in common.
+    let inner: Value = h->take_item(a, 1)
+    let longer: Value = h->push(inner, NULL)
+    testing::expect(longer.show(h) == "[2,null]")
+    testing::expect(b.show(h) == "[1,[2],true]")
+    // Storing a value shares it.
+    let c: Value = h->read("[0]")
+    let pair: Value = h->array([c.lent(), c.lent()])
+    let d: Value = h->push(h->keep(c.lent()), NULL)
+    testing::expect(pair.show(h) == "[[0],[0]]")
+    testing::expect(d.show(h) == "[0,null]")
+}
+
+// Ends a test of misuse, which nothing catches in a release build.
+fn unchecked() {
+    if !CHECKED {
+        panic("a value was used after")
+    }
+}
+
+test "a value held twice without lending it is caught" panics "a value was used after" {
+    unchecked()
+    var h = Heap.new()
+    let a: Value = h->read("[1]")
+    h->push(a, TRUE)
+    a.show(h)
+}
+
+test "a value stored and then changed is caught" panics "a value was used after" {
+    unchecked()
+    var h = Heap.new()
+    let a: Value = h->read("[1]")
+    let outer: Value = h->array([a])
+    h->set_item(a, 0, NULL)
+    outer.show(h)
+}
+
+test "an item taken out and not put back is caught" panics "a value was used after" {
+    unchecked()
+    var h = Heap.new()
+    let a: Value = h->read("[1]")
+    h->take_item(a, 0)
+    a.show(h)
+}
+
+test "a container that release wasn't told of is caught" panics "a value was used after" {
+    unchecked()
+    var h = Heap.new()
+    var mark: Mark = h->mark()
+    let a: Value = h->read("[1]")
+    var kept: [1]Value = [h->read("[2]")]
+    h->release(mut mark, mut kept)
+    h.item(a, 0)
+}
+
+test "a string that release wasn't told of is caught" panics "a value was used after" {
+    unchecked()
+    var h = Heap.new()
+    let s: Value = h->string("a")
+    var mark: Mark = h->mark()
+    let longer: Value = h->join_strings(s, s)
+    var none = List<Value>.new()
+    h->release(mut mark, mut none)
+    testing::expect(h.text(s) == "a")
+    h.text(longer)
+}
+
+test "a change to an older container that release wasn't told of is caught" panics "a value was used after" {
+    unchecked()
+    var h = Heap.new()
+    let old: Value = h->read("[[1]]")
+    var mark: Mark = h->mark()
+    let changed: Value = h->set_item(old, 0, h->string("a"))
+    var none = List<Value>.new()
+    h->release(mut mark, mut none)
+    changed.show(h)
+}
+
+test "a value as JSON" {
+    var h = Heap.new()
+    let v: Value = h->read("""{"a": [1.0, "é"]}""")
+    let s: Value = h->json(v)
+    testing::expect(h.text(s) == """{"a":[1.0,"é"]}""")
+}
+
+test "what nobody else holds is changed in place" {
+    var h = Heap.new()
+    var o: Value = h->read("""{"a":[1,2,3]}""")
+    let cells: usize = h.cells.len()
+    let name: Value = h->string("a")
+    let a: ?Value = h->take_member(o, name)
+    if a == null {
+        panic("no member")
+    }
+    o = h->put(o, name, h->set_item(a, 1, TRUE))
+    testing::expect(o.show(h) == """{"a":[1,true,3]}""")
+    testing::expect(CHECKED || h.cells.len() == cells)
+}
+
+test "keeping a large value costs nothing" {
+    var h = Heap.new()
+    var a: Value = EMPTY_ARRAY
+    for i in 0..<20_000 {
+        a = h->push(a, Value.number(f64(i)))
+    }
+    testing::expect(a.len() == 20_000)
+    let before: usize = h.cells.len()
+    var all: Value = EMPTY_ARRAY
+    for _ in 0..<300 {
+        all = h->push(all, a.lent())
+    }
+    testing::expect(h.cells.len() - before < 1000)
+}
+
+test "arrays" {
+    var h = Heap.new()
+    let a: Value = h->read("[1,2,3,4]")
+    testing::expect(h->slice(a.lent(), 1, 3).show(h) == "[2,3]")
+    testing::expect(h->slice(a.lent(), 3, 3).show(h) == "[]")
+    testing::expect(h->set_item(EMPTY_ARRAY, 2, TRUE).show(h) == "[null,null,true]")
+    testing::expect(h->join_arrays(a.lent(), a.lent()).show(h) == "[1,2,3,4,1,2,3,4]")
+    testing::expect(h.item(a, 9).kind == kind::NULL)
+}
+
+test "a slice is not a copy" {
+    var h = Heap.new()
+    var held: Value = EMPTY_ARRAY
+    for i in 0..<20_000 {
+        held = h->push(held, Value.number(f64(i)))
+    }
+    let before: usize = h.cells.len()
+    var rest: Value = h->keep(held.lent())
+    for i in 0..<20_000 {
+        testing::expect(h.number(h.item(rest, 0)) == f64(i))
+        rest = h->slice(rest, 1, rest.len())
+    }
+    testing::expect(rest.len() == 0 && h.cells.len() < before + 200)
+}
+
+test "a look at a few items doesn't make the array shared" {
+    var h = Heap.new()
+    var list: Value = h->array([Value.number(0.0), Value.number(1.0)])
+    for i in 0..<20_000 {
+        let last: Value = h->slice(list.lent(), list.len() - 2, list.len())
+        list = h->push(list, h.item(last, i % 2))
+    }
+    testing::expect(h.cells.len() < 200_000)
+}
+
+test "a queue is changed in place" {
+    var h = Heap.new()
+    var queue: Value = EMPTY_ARRAY
+    for i in 0..<20_000 {
+        queue = h->push(queue, Value.number(f64(i)))
+    }
+    for i in 0..<20_000 {
+        queue = h->push(h->slice(queue, 1, queue.len()), Value.number(f64(i)))
+    }
+    testing::expect(h.cells.len() < 200_000)
+    testing::expect(queue.len() == 20_000 && h.number(h.item(queue, 0)) == 0.0)
+}
+
+test "strings share their bytes" {
+    var h = Heap.new()
+    var s: Value = h->string("ab")
+    let first: Value = s
+    for _ in 0..<1000 {
+        s = h->join_strings(s, h->string("é\n"))
+    }
+    testing::expect(s.len() == 2 + 3000)
+    testing::expect(h.text(first) == "ab")
+    testing::expect(h.text(s.part(1, 4)) == "bé")
+    // Another one goes on from the same start.
+    testing::expect(h->join_strings(first, first).show(h) == "\"abab\"")
+    testing::expect(h->join_strings(first, h->string("\"")).show(h) == "\"ab\\\"\"")
+}
+
+test "objects large and small" {
+    for size in [_]usize([1, 15, 16, 17, 40, 300]) {
+        var h = Heap.new()
+        var o: Value = EMPTY_OBJECT
+        for i in 0..<size {
+            o = h->put(o, h->string("k${i}"), Value.number(f64(i)))
+        }
+        for i in 0..<size {
+            let found: ?Value = h.member(o, "k${i}")
+            testing::expect(found != null && h.number(found) == f64(i))
+        }
+        testing::expect(h.member(o, "k") == null)
+        let copy: Value = h->put(o.lent(), h->string("k0"), NULL)
+        let first: Value = h->string("k0")
+        let less: Value = h->remove(o.lent(), first)
+        testing::expect(less.len() == size - 1 && h.member(less, "k0") == null)
+        testing::expect(o.len() == size && copy.len() == size)
+        for i in 1..<size {
+            let left: ?Value = h.member(less, "k${i}")
+            testing::expect(left != null && h.number(left) == f64(i))
+        }
+        testing::expect(h.sorted_members(o).len() == size)
+        // One by one, from the middle on, each time finding all that are left.
+        for gone in 0..<size {
+            o = h->remove(o, h->string("k${(gone + size / 2) % size}"))
+            for i in 0..<size {
+                let is_left: bool = (i + size - size / 2) % size > gone
+                testing::expect((h.member(o, "k${i}") != null) == is_left)
+            }
+        }
+    }
+}
+
+test "release keeps what is reached and nothing else" {
+    var h = Heap.new()
+    let old: Value = h->read("""{"old":["text of the old one"]}""")
+    var mark: Mark = h->mark()
+    var kept: [2]Value = [h->array([old.lent()]), EMPTY_ARRAY]
+    var most: usize = 0
+    for i in 0..<20_000 {
+        let line: Value = h->read(
+            """{"id":${i},"text":"a text that is long enough to move once"}""",
+        )
+        let id: ?Value = h.member(line, "id")
+        let long: ?Value = h.member(line, "text")
+        if id == null || long == null {
+            panic("no member")
+        }
+        if i % 1000 == 0 {
+            kept[1] = h->push(kept[1], h->array([id, long, long]))
+        }
+        h->release(mut mark, mut kept)
+        most = larger(most, h.size())
+    }
+    testing::expect(most < 4 * SLACK)
+    testing::expect(kept[1].len() == 20)
+    testing::expect(h.item(h.item(kept[1], 19), 0).show(h) == "19000")
+    testing::expect(kept[0].show(h) == """[{"old":["text of the old one"]}]""")
+    h->release(mut mark, mut kept[..<0])
+    testing::expect(old.show(h) == """{"old":["text of the old one"]}""")
+    testing::expect(h.size() < 1000)
+}
+
+test "an empty string outlives the text it was made in" {
+    var h = Heap.new()
+    var mark: Mark = h->mark()
+    let long: Value = h->string("x".repeat(100_000))
+    var kept: [3]Value = [h->string(""), long.part(50_000, 50_000), h->read("""{"":""}""")]
+    h.least_garbage = 0
+    h->release(mut mark, mut kept)
+    testing::expect(h.size() < 100)
+    testing::expect(h.text(kept[0]) == "" && h.text(kept[1]) == "")
+    testing::expect(kept[2].show(h) == """{"":""}""")
+}
+
+test "a container that lost all its items outlives where it was" {
+    var h = Heap.new()
+    var mark: Mark = h->mark()
+    var pairs: [2]Value = [h->string("a"), h->array([NULL])]
+    let object: Value = h->object(mut pairs)
+    var kept: [2]Value = [
+        h->remove(object, h->string("a")),
+        h->without(h->array([NULL, TRUE]), [true, true]),
+    ]
+    h.least_garbage = 0
+    h->release(mut mark, mut kept)
+    testing::expect(h.member(kept[0], "a") == null && h.item(kept[1], 0).kind == kind::NULL)
+    let again: Value = h->put(kept[0], h->string("b"), h->push(kept[1], TRUE))
+    testing::expect(again.show(h) == """{"b":[true]}""")
+}
+
+test "a container from before the mark gets items after it" {
+    var h = Heap.new()
+    // Room for four, so three more pushes fit and the next two don't.
+    var a: Value = h->push(EMPTY_ARRAY, NULL)
+    var mark: Mark = h->mark()
+    for i in 0..<5 {
+        let text: Value = h->string("${i}")
+        let item: Value = h->array([text])
+        a = h->push(a, item)
+        var kept: [1]Value = [a]
+        h.least_garbage = 0
+        h->release(mut mark, mut kept)
+        a = kept[0]
+        // What was forgotten is written over.
+        h->read("""["x","y",["z"]]""")
+    }
+    testing::expect(a.show(h) == """[null,["0"],["1"],["2"],["3"],["4"]]""")
+}
+
+test "the last run of the heap doesn't grow past a mark" {
+    var h = Heap.new()
+    var a: Value = h->push(EMPTY_ARRAY, NULL)
+    var mark: Mark = h->mark()
+    for _ in 0..<5 {
+        a = h->push(a, TRUE)
+    }
+    var kept: [1]Value = [a]
+    h.least_garbage = 0
+    h->release(mut mark, mut kept)
+    h->read("[1,2,3,4,5,6,7,8]")
+    testing::expect(kept[0].show(h) == "[null,true,true,true,true,true]")
+}
+
+fn larger(a: usize, b: usize) usize {
+    if a < b {
+        return b
+    }
+    return a
+}
+
+// Changes random values, some lent and some given up, and checks after each step that the result
+// is that of the same change to a fresh copy and that no other value has changed.
+test "no change shows anywhere else, and release moves values whole" {
+    var rng = random::PredictableGenerator.new(7)
+    for _ in 0..<30 {
+        var h = Heap.new()
+        let old: Value = h->read(
+            """{"a":[1,[2,{"b":[]}],3,[4,[5,6,7]],[]],"b":{"c":"some text that is over 32 bytes"}}""",
+        )
+        var mark: Mark = h->mark()
+        var pool: [6]Value = [old.lent(), old.lent(), EMPTY_ARRAY, EMPTY_OBJECT, NULL, NULL]
+        var texts = List<String>.new()
+        for v in pool {
+            texts->push(v.show(h))
+        }
+        for _ in 0..<150 {
+            let from: usize = rng->below(pool.len())
+            let to: usize = rng->below(pool.len())
+            let other: usize = rng->below(pool.len())
+            let choice: u64 = rng->below(6)
+            let name_at: u32 = rng->below(40)
+            let name: String = "k${name_at}"
+            // A value that takes the place it came from may be changed where it is.
+            var v: Value = pool[from]
+            if from != to || other == from {
+                v = h->keep(v.lent())
+            }
+            let item: Value = pool[other].lent()
+            let copy: Value = h->read(texts[from])
+            let item_copy: Value = h->read(texts[other])
+            let result: Value = h->change(v, choice, name, item)
+            let expected: Value = h->change(copy, choice, name, item_copy)
+            testing::expect(result.show(h) == expected.show(h))
+            pool[to] = result
+            texts[to] = result.show(h)
+            if texts[to].len() > 2000 {
+                pool[to] = EMPTY_ARRAY
+                texts[to] = "[]"
+            }
+            let turn: u32 = rng->below(3)
+            if turn == 0 {
+                h.least_garbage = 0
+                h->release(mut mark, mut pool)
+            }
+            for i, kept in pool {
+                testing::expect(kept.show(h) == texts[i])
+            }
+        }
+    }
+}
+
+fn (h: mut Heap)->change(v: Value, choice: u64, name: String, item: Value) Value {
+    if v.kind == kind::ARRAY {
+        match choice {
+            0 => return h->push(v, item)
+            1 => return h->set_item(v, v.len() / 2, item)
+            2 => return h->slice(v, v.len() / 3, v.len() - v.len() / 4)
+            3 => {
+                if item.kind == kind::ARRAY {
+                    return h->join_arrays(v, item)
+                }
+                return v
+            }
+            _ => {
+                if v.len() == 0 {
+                    return v
+                }
+                let last: usize = v.len() - 1
+                let inner: Value = h->take_item(v, last)
+                return h->set_item(v, last, h->change(inner, choice, name, item))
+            }
+        }
+    }
+    if v.kind == kind::OBJECT {
+        match choice {
+            0, 1, 2 => return h->put(v, h->string(name), item)
+            3 => return h->remove(v, h->string(name))
+            _ => {
+                if v.len() == 0 {
+                    return v
+                }
+                let key: Value = h.key_at(v, v.len() / 2)
+                let inner: ?Value = h->take_member(v, key)
+                if inner == null {
+                    return v
+                }
+                return h->put(v, key, h->change(inner, choice, name, item))
+            }
+        }
+    }
+    return h->array([item])
+}
+
+// `def r: if . > 0 then . - 1 | r | [.[]?, 1] else 0 end`
+test "calls that end inside each other leave little behind" {
+    var h = Heap.new()
+    var calls = List<Call>.new()
+    for _ in 0..<3000 {
+        calls->push(h->begin_call(NULL))
+    }
+    var kept = List<Value>.from([NULL])
+    for calls.len() > 0 {
+        let call: Call = calls->pop() ?? NO_CALL
+        let old: Value = kept[0]
+        var items = List<Value>.new()
+        for i in 0..<old.len() {
+            items->push(h.item(old, i))
+        }
+        items->push(Value.number(f64(calls.len())))
+        kept[0] = h->array(items)
+        h->end_call(call, mut kept)
+    }
+    testing::expect(kept[0].len() == 3000)
+    testing::expect(h.number(h.item(kept[0], 2999)) == 0.0)
+    testing::expect(h.cells.len() < 200_000)
+}
+
+test "an array given to a function still grows in place" {
+    var h = Heap.new()
+    h.least_garbage = 1 << 30
+    var kept = List<Value>.from([NULL])
+    // More than a checked heap moves.
+    var all: Value = h->array(List<Value>.filled(5000, value_of(1)))
+    for i in 0..<20_000 {
+        let call: Call = h->begin_call(all)
+        kept[0] = h->push(all, value_of(i))
+        h->end_call(call, mut kept)
+        all = kept[0]
+    }
+    testing::expect(all.len() == 25_000)
+    testing::expect(h.cells.len() < 100_000)
+}
+
+fn value_of(i: usize) Value {
+    return Value.number(f64(i))
+}
+
+fn (h: mut Heap)->show_members(names: []String, numbers: []usize) String {
+    var out = "{"
+    for i, name in names {
+        if i > 0 {
+            out->append(",")
+        }
+        out->append("\"${name}\":${numbers[i]}")
+    }
+    out->append("}")
+    let v: Value = h->read(out)
+    return v.show(h)
+}
+
+test "a large object with holes is as one without" {
+    var rng = random::PredictableGenerator.new(3)
+    for round in 0..<12 {
+        var h = Heap.new()
+        if round % 2 == 0 {
+            // More than a checked heap moves.
+            h->array(List<Value>.filled(5000, NULL))
+        }
+        var mark: Mark = h->mark()
+        // The object, and an earlier state of it that someone holds.
+        var kept: [2]Value = [EMPTY_OBJECT, EMPTY_OBJECT]
+        var held = "{}"
+        var names = List<String>.new()
+        var numbers = List<usize>.new()
+        for turn in 0..<1500 {
+            let number: u32 = rng->below(150)
+            let name: String = "k${number}"
+            let place: ?usize = names.index_of(name)
+            let key: Value = h->string(name)
+            let v: Value = kept[0]
+            // Grows, then shrinks, and so on.
+            if rng->below(8) < 2 + u32(turn / 250 % 2) * 4 {
+                kept[0] = h->remove(v, key)
+                if place != null {
+                    names->remove_at(place)
+                    numbers->remove_at(place)
+                }
+            } else {
+                kept[0] = h->put(v, key, value_of(turn))
+                if place != null {
+                    numbers[place] = turn
+                } else {
+                    names->push(name.clone())
+                    numbers->push(turn)
+                }
+            }
+            let turn_to_hold: u32 = rng->below(60)
+            if turn_to_hold == 0 {
+                kept[1] = h->keep(kept[0].lent())
+                held = kept[1].show(h)
+            }
+            let clean: u32 = rng->below(40)
+            if clean == 0 {
+                h.least_garbage = 0
+                h->release(mut mark, mut kept)
+            }
+            testing::expect(kept[0].len() == names.len())
+            for i, expected in names {
+                testing::expect(h.text(h.key_at(kept[0], i)) == expected)
+                testing::expect(h.number(h.member_at(kept[0], i)) == f64(numbers[i]))
+            }
+            if turn % 10 == 0 {
+                testing::expect(kept[0].show(h) == h->show_members(names, numbers))
+                testing::expect(kept[1].show(h) == held)
+                let gone: ?Value = h.member(kept[0], "none")
+                testing::expect(gone == null)
+            }
+        }
+    }
+}
+
+test "what is longer shares the cells of what is shorter" {
+    var h = Heap.new()
+    var pairs: [2]Value = [h->string("a"), NULL]
+    let name: Value = h->string("b")
+    let array: Value = h->push(h->array([TRUE]).lent(), TRUE)
+    let object: Value = h->put(h->object(mut pairs).lent(), name, TRUE)
+    let first: Value = h->push(array.lent(), value_of(1))
+    testing::expect(first.at == array.at)
+    // The place is taken now.
+    let second: Value = h->push(array.lent(), value_of(2))
+    testing::expect(second.at != array.at)
+    let changed: Value = h->set_item(first, 0, FALSE)
+    testing::expect(changed.show(h) == "[false,true,1]" && second.show(h) == "[true,true,2]")
+    testing::expect(array.show(h) == "[true,true]")
+    let other: Value = h->string("c")
+    let longer: Value = h->put(object.lent(), other, value_of(1))
+    testing::expect(
+        h.member(object, "c") == null && longer.show(h) == """{"a":null,"b":true,"c":1}""",
+    )
+    // Past a mark `release` wouldn't know of it.
+    h->mark()
+    testing::expect(h->push(second.lent(), NULL).at != second.at)
+}
+
+test "a longer value outlives the release that gathered a shorter one" {
+    var h = Heap.new()
+    h->array(List<Value>.filled(5000, NULL))
+    h.least_garbage = 0
+    var mark: Mark = h->mark()
+    let start: usize = h.start_array()
+    let short: Value = h->push(h->array([TRUE]).lent(), TRUE)
+    let long: Value = h->push(short.lent(), h->array([h->string("deep")]))
+    h->gather(short.lent())
+    var kept: [2]Value = [h->keep(short.lent()), h->keep(long.lent())]
+    for _ in 0..<3 {
+        h->release(mut mark, mut kept)
+        h->array([h->string("other")])
+    }
+    testing::expect(kept[1].show(h) == """[true,true,["deep"]]""")
+    testing::expect(h->gathered_array(start).show(h) == "[[true,true]]")
+}
+
+test "what no value sees any more isn't kept, and the rest of a shared run is" {
+    var h = Heap.new()
+    h->array(List<Value>.filled(5000, NULL))
+    var mark: Mark = h->mark()
+    // Room for more, then a shorter and a longer value in one run, and one that is given up.
+    let short: Value = h->push(h->array([TRUE]).lent(), TRUE)
+    let long: Value = h->push(short.lent(), h->array([h->string("seen")]))
+    let text: String = "x".repeat(10_000)
+    h->push(long.lent(), h->string(text))
+    var kept: [2]Value = [h->array([short.lent()]), h->array([long.lent()])]
+    h.least_garbage = 0
+    h->release(mut mark, mut kept)
+    testing::expect(h.bytes.len() < 100)
+    testing::expect(
+        kept[0].show(h) == "[[true,true]]" && kept[1].show(h) == """[[true,true,["seen"]]]""",
+    )
+    let same: Value = h.item(kept[1], 0)
+    testing::expect(h.item(kept[0], 0).at == same.at)
+    testing::expect(h->push(same, NULL).show(h) == """[true,true,["seen"],null]""")
+}

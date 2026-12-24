@@ -1,0 +1,87 @@
+import kjq::eval
+import std
+import std::env
+import std::fs
+import std::stderr
+import std::stdout
+
+// The exit status of jq for bad usage or an unreadable file, for a filter that is refused and for
+// one that ends in an error.
+const BAD_USAGE: u8 = 2
+
+const REFUSED: u8 = 3
+
+const FAILED: u8 = 5
+
+// What `$JQ_BUILD_CONFIGURATION` says; jq has the arguments of its `configure` there.
+const CONFIGURATION: String = "kjq"
+
+fn main(args: []String, io: std::Io) u8!std::IoError {
+    let read: Options!Usage = Options.read(args)
+    if read.error != null {
+        stderr::print("${read.error.message}${HINT}", io)
+        return BAD_USAGE
+    }
+    var options: Options = own read
+    if options.wants_help {
+        try stdout::print(USAGE, io)
+        return 0
+    }
+    if options.wants_version {
+        try stdout::print("jq-1.8.2\n", io)
+        return 0
+    }
+    if options.wants_configuration {
+        try stdout::print("${CONFIGURATION}\n", io)
+        return 0
+    }
+    let is_shown: bool = fs::FileWriter.stdout(io).is_tty(io)
+    if (
+        options.filter == null
+        && !options.is_file
+        && !(is_shown && fs::FileReader.stdin(io).is_tty(io))
+    ) {
+        options.filter = "."
+    }
+    if options.filter == null {
+        stderr::print(USAGE, io)
+        return BAD_USAGE
+    }
+    if !options.is_monochrome && (options.has_colors || (is_shown && !has_text("NO_COLOR", io))) {
+        options.output.colors = read_colors(env::get("JQ_COLORS", io) ?? "", io)
+    }
+    if is_shown {
+        // Whoever watches sees each result at once.
+        options.output.is_unbuffered = true
+    }
+    var command = Command{ machine: eval::Machine.new(), options: own options }
+    if has_large_stack(io) {
+        return command->run(io)
+    }
+    // A task has a stack of 8 MiB, whatever the shell's limit is. Only then: with a second thread
+    // it takes 0.1 ms more to start, and to get memory takes longer.
+    let status: u8
+    let cpu: std::Cpu = io.cpu()
+    taskgroup (cpu) {
+        status = spawn command->run(io)
+    }
+    return status
+}
+
+// Whether the first stack is surely as large as a task's. Linux tells.
+fn has_large_stack(io: std::Io) bool {
+    let limits: String!std::IoError = eval::read_file("/proc/self/limits", io)
+    if limits.error != null {
+        return false
+    }
+    let name: String = "Max stack size"
+    for line in limits.split("\n") {
+        if line.starts_with(name) {
+            // The limit that holds, then the one it can be raised to.
+            let rest: String = line[name.len()..].trim()
+            let size: String = rest[..<(rest.index_of(" ") ?? rest.len())]
+            return size == "unlimited" || (usize.parse(size) ?? 0) >= (8 << 20)
+        }
+    }
+    return false
+}

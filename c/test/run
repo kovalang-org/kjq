@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Tests the C library: C11 and C++, the static and the shared library, dev and release, the README's examples and the
+# exported names, then under Clang's sanitizers. A development build checks
+# the heap too (tools/kova). Leaves `filter` beside the release
+# library, for c/test/jq-tests.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+warnings=(-Wall -Wextra -Werror)
+ext=so
+if [[ $(uname) == Darwin ]]; then ext=dylib; fi
+
+# The library prints nothing of its own.
+run_test() {
+  if ! "$work/test" > "$work/printed" 2>&1 || ! echo ok | cmp - "$work/printed"; then
+    cat "$work/printed"
+    exit 1
+  fi
+}
+
+for mode in dev release; do
+  flags=(build); [ $mode = dev ] || flags+=(--release)
+  tools/kova "${flags[@]}" > /dev/null
+  out=kova-out/$mode
+  for compiler in "cc -std=c11 -pedantic" "c++ -std=c++17 -x c++"; do
+    for library in "$out/libkjq.a -lm" "$out/libkjq.$ext -Wl,-rpath,$PWD/$out"; do
+      echo "$mode: $compiler, $library"
+      # shellcheck disable=SC2086 # both are lists of arguments
+      $compiler "${warnings[@]}" -I$out c/test/test.c -x none $library -pthread -o "$work/test"
+      run_test
+    done
+    $compiler "${warnings[@]}" -O2 -I$out c/test/filter.c -x none $out/libkjq.a -lm -o $out/filter
+  done
+  if [[ $ext == dylib ]]; then
+    exported=$(nm -gUj "$out/libkjq.dylib" | sed "s/^_//" | sort)
+  else
+    exported=$(nm -D --defined-only "$out/libkjq.so" | awk '{ print $3 }' | sort)
+  fi
+  declared=$(grep -o 'kjq_[a-z_]*(' $out/kjq.h | tr -d '(' | sort)
+  [ "$exported" = "$declared" ] || { echo "exports:" "$exported"; echo "header:" "$declared"; exit 1; }
+done
+
+echo "the README's examples"
+block() { sed -n "/^\`\`\`$1\$/,/^\`\`\`\$/p" c/README.md | sed '/^```/d'; }
+printf '"ann"\n"bob"\n' > "$work/expected"
+block c > "$work/example.c"
+cc -std=c11 -Wall -Wextra -Werror -Wno-unused-function -I"$out" "$work/example.c" -L"$out" -lkjq -Wl,-rpath,"$PWD/$out" -o "$work/example"
+"$work/example" | diff "$work/expected" -
+block python | sed "s/libkjq\\.so/libkjq.$ext/" > "$work/example.py"
+printf 'ann\nbob\nCannot index number with string ("age")\n' | diff - <(python3 "$work/example.py")
+
+# On macOS errno is in a thread's pthread_t, whose memory a new thread takes over from one that has ended. TSan isn't
+# told, and calls the two threads' uses of errno a race. Kova 0.2.0 saves errno in kova_stack_find, which touches
+# nothing that threads share; only reports with that function itself on top are dropped.
+if [[ $(uname) == Darwin ]]; then
+  echo 'race_top:^kova_stack_find$' > "$work/suppressions"
+  export TSAN_OPTIONS="suppressions=$work/suppressions print_suppressions=0"
+fi
+
+for sanitizer in address,undefined thread; do
+  echo "sanitizer: $sanitizer"
+  case $sanitizer in thread) flag=--sanitize=thread out=kova-out/dev-sanitize-thread ;; *) flag=--sanitize out=kova-out/dev-sanitize ;; esac
+  tools/kova build $flag > /dev/null
+  clang -std=c11 "${warnings[@]}" -g -fsanitize=$sanitizer -I$out c/test/test.c $out/libkjq.a -lm -pthread -o "$work/test"
+  run_test
+done
+echo "all pass"

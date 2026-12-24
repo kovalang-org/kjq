@@ -1,0 +1,399 @@
+// Freeing what a loop leaves behind.
+//
+// Everything made after a mark lies above it, and what a loop's earlier passes made can only be
+// reached from the few places that outlive a pass: the state of a `reduce`, the items an array
+// constructor has so far. So these are all `release` needs to know, and a value from before the
+// mark never moves: whoever holds one, up the stack, needn't be told.
+
+import kjq::kind
+import std::math
+
+/// How full a heap was.
+pub struct Mark {
+    cells: usize,
+    text: usize,
+    tables: usize,
+    gathered: usize,
+    // How many bytes above it the last release left. Each loop has its own, or an inner one that
+    // can't free what the pass around it made would put off the release of that, too.
+    survived: usize = 0,
+}
+
+/// Before everything.
+pub const START: Mark = Mark{ cells: 0, text: 0, tables: 0, gathered: 0, .. }
+
+fn (h: Heap).fullness() Mark {
+    return Mark{
+        cells: h.cells.len(),
+        text: h.bytes.len(),
+        tables: h.tables.len(),
+        gathered: h.gathered.len(),
+        ..
+    }
+}
+
+// How much garbage, in bytes, is always left alone.
+const SLACK: usize = 1 << 20
+
+pub fn (h: mut Heap)->mark() Mark {
+    h.sealed = h.cells.len()
+    return h.fullness()
+}
+
+/// Forgets every value made since the mark but those reached from `kept`, which it updates: they
+/// may move. `kept` has every value that was made or changed since the mark and is used again,
+/// except inside others of `kept`, and none that was given up: put `NULL` in its place. It does
+/// nothing while there is little to gain, unless `kept` is empty, so it can be called after every
+/// pass.
+///
+/// What was gathered stays, too, until the array is made. It is moved only once: the mark goes up
+/// past it.
+///
+/// What it leaves behind is at most twice as much as what it has to look at, and `SLACK`.
+pub fn (h: mut Heap)->release(mark: mut Mark, kept: mut []Value) {
+    if (
+        !h.is_moving()
+        && (
+            (kept.len() > 0 || h.gathered.len() > mark.gathered)
+            && h.size() < mark.size() + 2 * mark.survived + h.looked_at + h.least_garbage
+        )
+    ) {
+        return
+    }
+    let base: Mark = h.base_for(mark)
+    if kept.len() > 0 || h.gathered.len() > mark.gathered {
+        h->move_out(mut mark, base, mut kept)
+    } else {
+        h->forget(mark, base)
+    }
+    h.settled = h.size()
+    mark.survived = h.settled - mark.size()
+}
+
+/// The heap when a function was called, for `end_call`.
+pub struct Call {
+    mark: Mark = START,
+    sealed: usize = 0,
+    pub is_open: bool = false,
+}
+
+/// Before there is a call.
+pub const NO_CALL: Call = Call{ .. }
+
+/// `input` is given to the function. If it is an array that can still grow in place, it counts as
+/// made in the call: past a mark it would have to be copied to grow.
+pub fn (h: mut Heap)->begin_call(input: Value) Call {
+    var call = Call{ mark: h.fullness(), sealed: h.sealed, is_open: true }
+    let at = usize(input.at)
+    if (
+        input.kind == kind::ARRAY
+        && at > h.sealed
+        && h.is_own(input)
+        && at + h.room_of(input) == h.cells.len()
+    ) {
+        call.mark.cells = at - 1
+    }
+    h.sealed = call.mark.cells
+    return call
+}
+
+/// As `release`, for all that the call has made. What a function leaves behind would else stay as
+/// long as those that called it, however many there are.
+///
+/// Calls end inside each other, each with the result of the one before in its own. So what is left
+/// to move is no reason to: there has to be as much that is new since the last release.
+pub fn (h: mut Heap)->end_call(call: Call, kept: mut []Value) {
+    let start: usize = call.mark.size()
+    let settled: usize = math::max(start, h.settled)
+    if h.is_moving() || h.size() >= settled + (settled - start) + h.looked_at + h.least_garbage {
+        var mark: Mark = call.mark
+        h->move_out(mut mark, h.base_for(mark), mut kept)
+        h.settled = h.size()
+    }
+    h.sealed = call.sealed
+}
+
+// Where the survivors go.
+fn (h: Heap).base_for(mark: Mark) Mark {
+    if h.is_moving() {
+        return h.fullness()
+    }
+    return mark
+}
+
+fn (h: Heap).size() usize {
+    return h.fullness().size()
+}
+
+fn (mark: Mark).size() usize {
+    return mark.cells * 16 + mark.text + mark.tables * 4
+}
+
+fn (h: mut Heap)->forget(mark: Mark, base: Mark) {
+    if CHECKED {
+        h->wipe(mark, base)
+    }
+    h.cells->keep_first(base.cells)
+    h.bytes->keep_first(base.text)
+    h.tables->keep_first(base.tables)
+    h.sealed = mark.cells
+    h.releases += 1
+}
+
+// What is kept of the part above the mark, on its way to take that part's place.
+struct Survivors {
+    mark: Mark,
+    base: Mark,
+    cells: List<Value> = List<Value>.new(),
+    text: String = "",
+    tables: List<u32> = List<u32>.new(),
+    // Long texts, by where they were: two values may have the same one.
+    texts: Map<u64, Value> = Map<u64, Value>.new(),
+    // Runs from before the mark, which stay but may have got items since. Each is marked by the
+    // `at` of its header, and so is a run that has moved: there it is the new place.
+    older: List<Value> = List<Value>.new(),
+    // Parts, by where they were. They may overlap each other and the array they are of, so of cells
+    // from before the mark those are listed that have their new content.
+    parts: Map<u64, Value> = Map<u64, Value>.new(),
+    updated: Set<usize> = Set<usize>.new(),
+    // Cells from before the mark that the last of such parts have listed already: many slices of one
+    // array overlap.
+    listed: Range = Range{ from: 0, to: 0 },
+    // Before this cell lies what was gathered, below the next mark: nothing newer may come there.
+    fixed: usize = 0,
+    // Cells that a longer value has brought back after `follow` had passed them.
+    late: List<usize> = List<usize>.new(),
+    // How far `follow` has come.
+    next: usize = 0,
+    next_older: usize = 0,
+}
+
+const LONG_TEXT: u32 = 32
+
+fn (h: mut Heap)->move_out(mark: mut Mark, base: Mark, kept: mut []Value) {
+    var to = Survivors{ mark: mark, base: base, .. }
+    h.looked_at = 0
+    for i in mark.gathered..<h.gathered.len() {
+        let v: Value = h.gathered[i]
+        h.gathered[i] = to->take(mut h, v)
+    }
+    to->follow(mut h)
+    let settled = Mark{
+        cells: base.cells + to.cells.len(),
+        text: base.text + to.text.len(),
+        tables: base.tables + to.tables.len(),
+        gathered: h.gathered.len(),
+        ..
+    }
+    to.fixed = to.cells.len()
+    for v in mut kept {
+        v.* = to->take(mut h, v)
+    }
+    to->follow(mut h)
+    for v in to.older {
+        if !v.is_part {
+            h.cells[usize(v.at) - 1].at = 0
+        }
+    }
+    h->forget(mark, base)
+    h.cells->append(own to.cells)
+    h.bytes->append(to.text)
+    h.tables->append(own to.tables)
+    if settled.gathered > mark.gathered {
+        mark.* = settled
+        h.sealed = mark.cells
+    }
+}
+
+// Takes all that is in what has been taken.
+fn (to: mut Survivors)->follow(h: mut Heap) {
+    for {
+        if to.next < to.cells.len() {
+            // The headers and the cells that name a table have nothing to follow.
+            let v: Value = to.cells[to.next]
+            if v.size == 0 && v.kind != kind::STRING {
+                to.next += 1
+                continue
+            }
+            let moved: Value = to->take(mut h, v)
+            to.cells[to.next] = moved
+            to.next += 1
+        } else if to.late.len() > 0 {
+            let late: usize = to.late[to.late.len() - 1]
+            to.late->pop()
+            let v: Value = to.cells[late]
+            let moved: Value = to->take(mut h, v)
+            to.cells[late] = moved
+        } else if to.next_older < to.older.len() {
+            let v: Value = to.older[to.next_older]
+            let end: usize = usize(v.at) + h.extent(v)
+            h.looked_at += (end - usize(v.at)) * 16
+            for i in usize(v.at)..<end {
+                let item: Value = h.cells[i]
+                if !item.is_since(to.mark) {
+                    to->take(mut h, item)
+                } else if !to.updated.contains(i) {
+                    h.cells[i] = to->take(mut h, item)
+                    to.updated->add(i)
+                }
+            }
+            to.next_older += 1
+        } else {
+            return
+        }
+    }
+}
+
+// Whether what `v` names lies above the mark.
+fn (v: Value).is_since(mark: Mark) bool {
+    if v.is_container() {
+        return v.size > 0 && v.at >= u64(mark.cells)
+    }
+    return v.size > 0 && v.at + u64(v.size) > u64(mark.text)
+}
+
+// `v` as it will be when the survivors have taken their place.
+fn (to: mut Survivors)->take(h: mut Heap, v: Value) Value {
+    if v.size == 0 {
+        if v.kind == kind::STRING {
+            // Its place may be past the end soon.
+            return EMPTY_STRING
+        }
+        return v
+    }
+    if v.kind == kind::STRING || v.kind == kind::NUMBER {
+        h.check(v)
+        return to->take_text(h.bytes, v)
+    }
+    // A header has 0 here.
+    if v.at == 0 || !v.is_container() {
+        return v
+    }
+    h.check(v)
+    if v.is_part {
+        return to->take_part(h.cells, v)
+    }
+    let at = usize(v.at)
+    var header: Value = h.cells[at - 1]
+    if at < to.mark.cells {
+        if header.at == 0 {
+            h.cells[at - 1].at = 1
+            to.older->push(v)
+        }
+        return v
+    }
+    var moved: Value = v
+    if header.at != 0 {
+        let place: usize = usize(header.at) - to.base.cells
+        if !header.is_lent || to->shows(h.cells, at, place, h.extent(v)) {
+            moved.at = header.at
+            return moved
+        }
+    }
+    let room = usize(header.size)
+    if v.kind == kind::OBJECT && room > LINEAR {
+        var table: Value = h.cells[at - 2]
+        let start = usize(table.at)
+        table.at = u64(to.base.tables + to.tables.len())
+        to.tables->append(h.tables[start..<(start + table_words(usize(table.size)))])
+        to.cells->push(table)
+    }
+    // It may have moved before.
+    header.at = 0
+    to.cells->push(header)
+    moved.at = u64(to.base.cells + to.cells.len())
+    to.cells->append(h.cells[at..<(at + room)])
+    h.cells[at - 1].at = moved.at
+    if header.is_lent && room > usize(v.size) {
+        // What only longer values see may be garbage.
+        let end: usize = to.cells.len()
+        for i in (end - room + h.extent(v))..<end {
+            if !to.cells[i].is_free() {
+                to.cells[i] = UNSEEN
+            }
+        }
+    }
+    return moved
+}
+
+// Brings back what a value of `extent` cells sees of the run at `from`, now at `place`, and shorter
+// ones didn't. False if it can't: then the value needs a run of its own.
+fn (to: mut Survivors)->shows(cells: []Value, from: usize, place: usize, extent: usize) bool {
+    var i: usize = extent
+    for i > 0 {
+        i -= 1
+        let v: Value = to.cells[place + i]
+        if v.kind != kind::NULL || !v.is_lent {
+            return true
+        }
+        if place < to.fixed {
+            return false
+        }
+        to.cells[place + i] = cells[from + i]
+        if place + i < to.next {
+            to.late->push(place + i)
+        }
+    }
+    return true
+}
+
+// A part becomes a run without a header, and what it isn't a part of goes unless it is held too.
+fn (to: mut Survivors)->take_part(cells: []Value, v: Value) Value {
+    let same: ?Value = to.parts.get(v.at)
+    var moved: Value = v
+    if same != null && same.size >= v.size {
+        moved.at = same.at
+        return moved
+    }
+    if v.at < u64(to.mark.cells) {
+        to->list_part(Range{ from: usize(v.at), to: v.end() }, v)
+    } else {
+        let at = usize(v.at)
+        moved.at = u64(to.base.cells + to.cells.len())
+        to.cells->append(cells[at..<(at + usize(v.size))])
+    }
+    to.parts->put(v.at, moved)
+    return moved
+}
+
+fn (to: mut Survivors)->list_part(part: Range, v: Value) {
+    let listed: Range = to.listed
+    if part.from >= listed.from && part.to <= listed.to {
+        return
+    }
+    to.older->push(v)
+    if part.from <= listed.to && part.to >= listed.from {
+        to.listed = Range{
+            from: math::min(part.from, listed.from),
+            to: math::max(part.to, listed.to),
+        }
+    } else {
+        to.listed = part
+    }
+}
+
+// Cells of the heap.
+struct Range {
+    from: usize,
+    to: usize,
+}
+
+fn (to: mut Survivors)->take_text(all: String, v: Value) Value {
+    if v.at + u64(v.size) <= u64(to.mark.text) {
+        return v
+    }
+    var moved: Value = v
+    if v.size >= LONG_TEXT {
+        let same: ?Value = to.texts.get(v.at)
+        if same != null && same.size >= v.size {
+            moved.at = same.at
+            return moved
+        }
+    }
+    moved.at = u64(to.base.text + to.text.len())
+    to.text->append(text_in(all, v))
+    if v.size >= LONG_TEXT {
+        to.texts->put(v.at, moved)
+    }
+    return moved
+}

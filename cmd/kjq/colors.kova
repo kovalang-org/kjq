@@ -1,0 +1,36 @@
+import std
+import std::env
+import std::stderr
+
+const DEFAULT_COLORS: [8]String = ["0;90", "0;39", "0;39", "0;39", "0;32", "1;39", "1;39", "1;34"]
+
+fn has_text(name: String, io: std::Io) bool {
+    return (env::get(name, io) ?? "").len() > 0
+}
+
+// The escape sequences for what `JQ_COLORS` says, up to 8 with `:` between, and jq's for the rest.
+fn read_colors(chosen: String, io: std::Io) List<String> {
+    var codes = List<String>.new()
+    for code in chosen.split(":") {
+        for c in code.bytes() {
+            if codes.len() < 8 && c != ';' && (c < '0' || c > '9') {
+                stderr::print("Failed to set $JQ_COLORS\n", io)
+                return read_colors("", io)
+            }
+        }
+        codes->push(code.clone())
+    }
+    // An empty last one doesn't count.
+    if codes[codes.len() - 1].len() == 0 {
+        codes->pop()
+    }
+    var colors = List<String>.new()
+    for i in 0..<8 {
+        var code: String = DEFAULT_COLORS[i].clone()
+        if i < codes.len() {
+            code = codes[i].clone()
+        }
+        colors->push("\x1B[${code}m")
+    }
+    return colors
+}

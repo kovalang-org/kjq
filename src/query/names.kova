@@ -1,0 +1,376 @@
+import std
+
+// Variables, labels, parameters and functions: which definition a name means, and where its value
+// is when the filter runs.
+
+enum NameKind implements std::Equality {
+    Variable,
+    Label,
+    Parameter,
+    Function,
+}
+
+// A name in scope. It is the source from `start` to `end`.
+struct Name {
+    kind: NameKind,
+    start: usize,
+    end: usize,
+    // A slot, a parameter's index or a function.
+    id: u32,
+    // Of a function.
+    parameters: usize = 0,
+    // The index in `Parser.frames` of what it was defined in.
+    frame: usize,
+}
+
+// A function, an argument or the main filter. Whether it has a frame when it runs is known at its
+// end, so `Program.nodes` get their `levels` last.
+struct Frame {
+    parent: usize,
+    slots: u32 = 0,
+    is_real: bool = false,
+}
+
+// A node whose `levels` is to be filled in.
+struct Reference {
+    node: u32,
+    used_in: usize,
+    defined_in: usize,
+    // For a variable, its name and 1 + the index in `Parser.names` of what it means, 0 for
+    // nothing. `usize.MAX` if no pattern may change that.
+    start: usize = 0,
+    end: usize = 0,
+    name: usize = usize.MAX,
+}
+
+fn (parser: mut Parser)->new_slot() u32 {
+    let slot: u32 = parser.frames[parser.frame].slots
+    parser.frames[parser.frame].slots = slot + 1
+    return slot
+}
+
+fn (parser: mut Parser)->open_frame() {
+    parser.frames->push(Frame{ parent: parser.frame, .. })
+    parser.frame = parser.frames.len() - 1
+}
+
+// Returns how many slots the frame has.
+fn (parser: mut Parser)->close_frame(parameters: u32) u32 {
+    let slots: u32 = parser.frames[parser.frame].slots
+    parser.frames[parser.frame].is_real = slots + parameters > 0
+    parser.frame = parser.frames[parser.frame].parent
+    return slots
+}
+
+fn (parser: mut Parser)->define(kind: NameKind, start: usize, end: usize, id: u32) {
+    parser.names->push(Name{ kind: kind, start: start, end: end, id: id, frame: parser.frame, .. })
+}
+
+fn (parser: Parser).find_name(kind: NameKind, text: String, parameters: usize) ?usize {
+    for i in (0..<parser.names.len()).reversed() {
+        let name: Name = parser.names[i]
+        // A parameter is called as a function without any.
+        let is_kind: bool = (
+            name.kind == kind || (kind == NameKind.Function && name.kind == NameKind.Parameter)
+        )
+        if (
+            is_kind && name.parameters == parameters && parser.source[name.start..<name.end] == text
+        ) {
+            return i
+        }
+    }
+    return null
+}
+
+fn (parser: mut Parser)->use_name(node: u32, start: usize, end: usize) {
+    parser.program.uses->push(
+        Use{
+            node: node,
+            unit: u32(parser.program.units.len()),
+            function: parser.function,
+            start: u32(start),
+            end: u32(end),
+        },
+    )
+}
+
+// The node for `$name`, or for `break $name`, whose place in messages starts before the name.
+fn (parser: mut Parser)->variable(kind: NameKind, start: usize, token: Token) u32 {
+    let found: ?usize = parser.find_name(kind, parser.source[(token.start + 1)..<token.end], 0)
+    if found == null {
+        var text: String = parser.source[(token.start + 1)..<token.end].clone()
+        let name: usize
+        if kind == NameKind.Label {
+            text = "*label-${text}"
+            name = usize.MAX
+        } else {
+            name = 0
+        }
+        let unknown: u32 = parser->add(Node.UnknownVariable{ name: parser->add_string(own text) })
+        parser->use_name(unknown, start, token.end)
+        parser->refer(unknown, 0, token, name)
+        return unknown
+    }
+    let name: Name = parser.names[found]
+    var node: Node = Node.Variable{ levels: 0, slot: name.id }
+    if kind == NameKind.Label {
+        node = Node.Break{ levels: 0, slot: name.id }
+    }
+    let id: u32 = parser->add(node)
+    parser->refer(id, name.frame, token, found + 1)
+    return id
+}
+
+fn (parser: mut Parser)->refer(node: u32, defined_in: usize, token: Token, name: usize) {
+    parser.references->push(
+        Reference{
+            node: node,
+            used_in: parser.frame,
+            defined_in: defined_in,
+            start: token.start + 1,
+            end: token.end,
+            name: name,
+        },
+    )
+}
+
+// `arguments` is a list. `token` is the place for messages.
+fn (parser: mut Parser)->call(text: own String, token: Token, arguments: u32) u32 {
+    let count: usize = parser.program.list(arguments).len()
+    let found: ?usize = parser.find_name(NameKind.Function, text, count)
+    let id: u32
+    if found == null {
+        id = parser->add(
+            Node.UnknownFunction{ name: parser->add_string(own text), arguments: arguments },
+        )
+    } else {
+        let name: Name = parser.names[found]
+        if name.kind == NameKind.Parameter {
+            id = parser->add(Node.Parameter{ levels: 0, index: name.id })
+        } else {
+            id = parser->add(Node.Call{ function: name.id, levels: 0, arguments: arguments })
+        }
+        parser.references->push(
+            Reference{ node: id, used_in: parser.frame, defined_in: name.frame, .. },
+        )
+    }
+    parser->use_name(id, token.start, token.end)
+    return id
+}
+
+// Fills in the `levels`, now that all frames are known.
+fn (parser: mut Parser)->count_levels() {
+    for reference in parser.references {
+        var levels: u32 = 0
+        var frame: usize = reference.used_in
+        for frame != reference.defined_in {
+            levels += u32(parser.frames[frame].is_real)
+            frame = parser.frames[frame].parent
+        }
+        let node: mut Node = mut parser.program.nodes[usize(reference.node)]
+        match node {
+            Node.Variable => node.levels = levels
+            Node.Break => node.levels = levels
+            Node.Parameter => node.levels = levels
+            Node.Call => node.levels = levels
+            _ => {}
+        }
+    }
+}
+
+// Takes what the patterns read since `mark` declare into scope.
+fn (parser: mut Parser)->enter(mark: usize) {
+    for i in mark..<parser.declared.len() {
+        parser.names->push(parser.declared[i])
+    }
+    parser.declared->keep_first(mark)
+}
+
+// The slot for `$name` in a pattern that began with the name `mark` of `Parser.declared`.
+fn (parser: mut Parser)->declare(token: Token, mark: usize) u32 {
+    let start: usize = token.start + 1
+    let text: String = parser.source[start..<token.end]
+    for name in parser.declared[mark..] {
+        if parser.source[name.start..<name.end] == text {
+            parser.has_repeated = true
+            return name.id
+        }
+    }
+    let slot: u32 = parser->new_slot()
+    parser.declared->push(
+        Name{
+            kind: NameKind.Variable,
+            start: start,
+            end: token.end,
+            id: slot,
+            frame: parser.frame,
+            ..
+        },
+    )
+    return slot
+}
+
+// The patterns after `as`. Their variables stay in `Parser.declared` until `enter`.
+fn (parser: mut Parser)->patterns() u32!Failed {
+    let mark: usize = parser.declared.len()
+    let first_reference: usize = parser.references.len()
+    let first_slot: u32 = parser.frames[parser.frame].slots
+    let was_repeated: bool = parser.has_repeated
+    parser.has_repeated = false
+    let first: u32 = try parser->pattern(mark)
+    if parser.token.kind != TokenKind.Alternation {
+        if parser.has_repeated {
+            var seen = List<u32>.new()
+            parser->keep_first(first, mut seen)
+        }
+        parser.has_repeated = was_repeated
+        return first
+    }
+    let base: usize = parser.scratch.len()
+    parser.scratch->push(first)
+    for parser.token.kind == TokenKind.Alternation {
+        parser->advance()
+        let next: u32 = try parser->pattern(mark)
+        parser.scratch->push(next)
+    }
+    parser.has_repeated = was_repeated
+    parser->show_to_keys(mark, first_reference)
+    return parser->add_pattern(
+        Pattern.Alternatives{
+            items: parser->take_list(base),
+            slot: first_slot,
+            count: parser.frames[parser.frame].slots - first_slot,
+        },
+    )
+}
+
+// With `?//`, and only then, the keys in the patterns see the variables of all of them.
+fn (parser: mut Parser)->show_to_keys(mark: usize, first_reference: usize) {
+    for i in first_reference..<parser.references.len() {
+        let reference: Reference = parser.references[i]
+        // Not what a key or a pattern in it defines.
+        if reference.name > parser.names.len() {
+            continue
+        }
+        let text: String = parser.source[reference.start..<reference.end]
+        for name in parser.declared[mark..] {
+            if parser.source[name.start..<name.end] == text {
+                parser.program.nodes[usize(reference.node)] = Node.Variable{
+                    levels: 0,
+                    slot: name.id,
+                }
+                parser.references[i].defined_in = name.frame
+                parser.references[i].name = usize.MAX
+                break
+            }
+        }
+    }
+}
+
+// Where a variable is more than once in a pattern without `?//`, jq keeps the first value it
+// comes to. The others go to slots that nothing reads.
+fn (parser: mut Parser)->keep_first(id: u32, seen: mut List<u32>) {
+    let pattern: Pattern = parser.program.patterns[usize(id)]
+    match pattern {
+        Pattern.Variable => {
+            if seen.contains(pattern.slot) {
+                parser.program.patterns[usize(id)] = Pattern.Variable{ slot: parser->new_slot() }
+            } else {
+                seen->push(pattern.slot)
+            }
+        }
+        Pattern.Array => {
+            for i in (0..<parser.program.list(pattern.items).len()).reversed() {
+                parser->keep_first(parser.program.list(pattern.items)[i], mut seen)
+            }
+        }
+        Pattern.Object => {
+            for i in 0..<parser.program.list(pattern.entries).len() {
+                if i % 2 == 1 {
+                    parser->keep_first(parser.program.list(pattern.entries)[i], mut seen)
+                }
+            }
+        }
+        Pattern.Alternatives => {}
+    }
+}
+
+fn (parser: mut Parser)->pattern(mark: usize) u32!Failed {
+    let token: Token = parser.token
+    match token.kind {
+        TokenKind.Binding => {
+            parser->advance()
+            return parser->add_pattern(Pattern.Variable{ slot: parser->declare(token, mark) })
+        }
+        TokenKind.OpenBracket => {
+            try parser->nest()
+            let base: usize = parser.scratch.len()
+            for {
+                parser->advance()
+                let item: u32 = try parser->pattern(mark)
+                parser.scratch->push(item)
+                if parser.token.kind != TokenKind.Comma {
+                    break
+                }
+            }
+            try parser->expect(TokenKind.CloseBracket, "',' or ']'")
+            parser.depth -= 1
+            return parser->add_pattern(Pattern.Array{ items: parser->take_list(base) })
+        }
+        TokenKind.OpenBrace => {
+            try parser->nest()
+            let base: usize = parser.scratch.len()
+            var first: usize = usize.MAX
+            for {
+                parser->advance()
+                let start: usize = parser.token.start
+                if first == usize.MAX {
+                    first = start
+                }
+                let entry: !Failed = parser->pattern_entry(mark)
+                if entry.error != null {
+                    parser->explain_key(start, true)
+                    return entry.error
+                }
+                if parser.token.kind != TokenKind.Comma {
+                    break
+                }
+            }
+            let close: !Failed = parser->expect(TokenKind.CloseBrace, "',' or '}'")
+            if close.error != null {
+                parser->explain_key(first, true)
+                return close.error
+            }
+            parser.depth -= 1
+            return parser->add_pattern(Pattern.Object{ entries: parser->take_list(base) })
+        }
+        _ => return parser->unexpected("BINDING or '[' or '{'")
+    }
+}
+
+// Leaves a key and its pattern in `Parser.scratch`, or two of both for `$name: pattern`.
+fn (parser: mut Parser)->pattern_entry(mark: usize) !Failed {
+    let token: Token = parser.token
+    let key: ?u32 = try parser->key()
+    let key_end: usize = parser.previous_end
+    if key == null {
+        parser->advance()
+        let name: u32 = parser->name_node(token.start + 1, token.end)
+        parser.scratch->push(name)
+        let slot: u32 = parser->declare(token, mark)
+        parser.scratch->push(parser->add_pattern(Pattern.Variable{ slot: slot }))
+        if parser.token.kind != TokenKind.Colon {
+            return
+        }
+        parser.scratch->push(name)
+    } else {
+        parser.scratch->push(key)
+        if parser.token.kind != TokenKind.Colon {
+            return parser->unexpected("':'")
+        }
+    }
+    parser->advance()
+    let value: u32 = try parser->pattern(mark)
+    parser.scratch->push(value)
+    parser->check_key(key ?? NULL, token, key_end)
+}

@@ -1,0 +1,80 @@
+import kjq::kind
+import kjq::value
+import std
+import std::fs
+
+/// How results are written to standard output, and what waits there.
+pub struct Output {
+    pub style: value::Style = value::PRETTY,
+    /// As `value::Heap.write_in_colors` takes them; none if there are to be no colours.
+    pub colors: List<String> = List<String>.new(),
+    /// Strings as they are.
+    pub is_raw: bool = false,
+    pub has_newlines: bool = true,
+    pub ends_with_nul: bool = false,
+    pub is_unbuffered: bool = false,
+    /// Whether what isn't written raw comes after a record separator.
+    pub is_sequence: bool = false,
+    /// Whether the last result was other than `false` and `null`; null if there was none.
+    pub last: ?bool = null,
+    /// Whether writing failed.
+    pub is_broken: bool = false,
+    text: String = "",
+    /// For an `emit` that keeps the results: their text, and where each ends in it.
+    pub collected: String = "",
+    pub ends: List<usize> = List<usize>.new(),
+}
+
+pub fn Output.new() Output {
+    return Output{ .. }
+}
+
+// How much is held back.
+const BLOCK: usize = 1 << 16
+
+/// Writes a result: an `emit` for `start`.
+pub fn (m: mut Machine)->print(v: Value, io: std::Io) !Stop {
+    let output: mut Output = mut m.output
+    if output.is_raw && v.kind == kind::STRING && output.style.ascii_only {
+        m.heap.write(mut output.text, v, output.style)
+    } else if output.is_raw && v.kind == kind::STRING {
+        if output.ends_with_nul && m.heap.text(v).contains("\0") {
+            return m->raise("Cannot dump a string containing NUL with --raw-output0 option")
+        }
+        output.text->append(m.heap.text(v))
+    } else {
+        if output.is_sequence {
+            output.text->push(0x1E)
+        }
+        m.heap.write_in_colors(mut output.text, v, output.style, output.colors)
+    }
+    if output.has_newlines {
+        output.text->push('\n')
+    }
+    if output.ends_with_nul {
+        output.text->push(0)
+    }
+    output.last = v.is_truthy()
+    if output.is_unbuffered || output.text.len() >= BLOCK {
+        output->flush(io)
+    }
+}
+
+/// A program in C that wants each result when it is made. `emit` can call it on any stack: one at a time.
+pub struct Host implements std::AnyThread {
+    /// Takes `ctx`, 0 or the code of an error, and the text. Returns 0 to go on.
+    pub on_result: export fn(?AnyPtr, i32, String) i32,
+    pub ctx: ?AnyPtr,
+    /// What it returned last.
+    pub answer: i32 = 0,
+}
+
+pub fn (output: mut Output)->flush(io: std::Io) {
+    if output.text.len() > 0 {
+        var to: fs::FileWriter = fs::FileWriter.stdout(io)
+        if to->write(output.text, io).error != null {
+            output.is_broken = true
+        }
+        output.text->clear()
+    }
+}

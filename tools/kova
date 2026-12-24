@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Use the same release locally and in CI.
+set -eu
+here=$(cd "$(dirname "$0")/.." && pwd)
+want=$(cat "$here/kova-version")
+kova=${KOVA:-kova}
+if [[ -z ${KOVA:-} && ( -e $here/.kova || -L $here/.kova ) ]]; then
+  kova=$here/.kova/bin/kova
+fi
+found=$("$kova" version 2>/dev/null) || found='not runnable'
+if [[ $found != "kova $want "* ]]; then
+  echo "tools/kova: $kova: $found; kova-version requires Kova $want" >&2
+  exit 1
+fi
+
+# Dev tests and builds check heap use on a copy of the sources.
+case " $* " in
+  *" --release "*) ;;
+  " test "*|" build "*)
+    if [ "$PWD" -ef "$here" ]; then
+      switch=src/value/checked.kova
+      mkdir -p "$here/kova-out/dev"
+      copy=$(mktemp -d "$here/kova-out/checked.XXXXXX") || exit 1
+      trap 'rm -rf "$copy"' EXIT
+      for name in kova.toml src cmd; do
+        if [ -e "$here/$name" ]; then cp -R "$here/$name" "$copy" || exit 1; fi
+      done
+      sed 's/^const CHECKED: bool = false$/const CHECKED: bool = true/' "$here/$switch" >"$copy/$switch"
+      grep -q '^const CHECKED: bool = true$' "$copy/$switch" || { echo "tools/kova: no CHECKED in $switch" >&2; exit 1; }
+      cd "$copy" || exit 1
+      if [ "$1" = build ]; then
+        case " $* " in
+          *" --sanitize=thread "*) mode=dev-sanitize-thread ;;
+          *" --sanitize "*) mode=dev-sanitize ;;
+          *) mode=dev ;;
+        esac
+        set -- "$@" "--out-dir=$here/kova-out/$mode"
+      fi
+      "$kova" "$@"
+      exit
+    fi ;;
+esac
+exec "$kova" "$@"

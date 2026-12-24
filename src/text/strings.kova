@@ -1,0 +1,140 @@
+import std::math
+import std::utf8
+
+// jq's string functions. The strings are valid UTF-8, as every string in jq is; positions and
+// lengths count code points. What std does as jq does is not repeated here: `trim`, `trim_start` and
+// `trim_end` for `trim`, `ltrim` and `rtrim`, `ascii::lower` and `ascii::upper`, `utf8::count` for
+// `length`, `utf8::code_points` for `explode`.
+
+/// Appends `bytes` as jq makes a string of them, with U+FFFD for what isn't UTF-8. jq takes one for
+/// a sequence that is complete but stands for no character, where std's `utf8` takes one for each
+/// byte, and drops the last bytes with one if the first of them asks for more than there are.
+pub fn append_text(out: mut String, bytes: []u8) {
+    var start: usize = 0
+    for let valid = utf8::index_of_invalid(bytes[start..]) {
+        let bad: usize = start + valid
+        out->append(String.over(bytes[start..<bad]))
+        utf8::push(mut out, utf8::REPLACEMENT_CHARACTER)
+        start = bad + invalid_length(bytes[bad..])
+    }
+    out->append(String.over(bytes[start..]))
+}
+
+// How many bytes jq replaces at once at the start of `bytes`, where valid UTF-8 ends.
+fn invalid_length(bytes: []u8) usize {
+    let length: usize
+    match bytes[0] {
+        0xC2..=0xDF => length = 2
+        0xE0..=0xEF => length = 3
+        0xF0..=0xF4 => length = 4
+        _ => length = 1
+    }
+    if length > bytes.len() {
+        return bytes.len()
+    }
+    for i in 1..<length {
+        if (bytes[i] & 0xC0) != 0x80 {
+            return i
+        }
+    }
+    return length
+}
+
+/// `startswith`: true for an empty `prefix`, which std's `starts_with` refuses.
+pub fn starts_with(text: String, prefix: String) bool {
+    return prefix.len() == 0 || text.starts_with(prefix)
+}
+
+/// `endswith`: true for an empty `suffix`, which std's `ends_with` refuses.
+pub fn ends_with(text: String, suffix: String) bool {
+    return suffix.len() == 0 || text.ends_with(suffix)
+}
+
+/// `ltrimstr`.
+pub fn trim_prefix(text: String, prefix: String) String in text {
+    if prefix.len() == 0 {
+        return text
+    }
+    return text.trim_prefix(prefix)
+}
+
+/// `rtrimstr`.
+pub fn trim_suffix(text: String, suffix: String) String in text {
+    if suffix.len() == 0 {
+        return text
+    }
+    return text.trim_suffix(suffix)
+}
+
+/// `split` with one argument, and `/`: no pieces of an empty text, the code points for an empty
+/// separator.
+pub iterator split(text: String, separator: String) String in text {
+    if separator.len() > 0 {
+        if text.len() > 0 {
+            for piece in text.split(separator) {
+                yield piece
+            }
+        }
+        return
+    }
+    var at: usize = 0
+    for let char = utf8::get(text, at) {
+        let end: usize = at + char.encoded_length
+        yield text[at..<end]
+        at = end
+    }
+}
+
+/// `indices` of a string in a string: where each `part` starts, overlapping ones too; none for an
+/// empty `part`.
+pub iterator indices(text: String, part: String) usize {
+    if part.len() == 0 {
+        return
+    }
+    var at: usize = 0
+    var position: usize = 0
+    for let skipped = text[at..].index_of(part) {
+        position += utf8::count(text[at..<(at + skipped)])
+        yield position
+        // Past the first character of the match.
+        at = skip_code_points(text, at + skipped, 1)
+        position += 1
+    }
+}
+
+/// `.[start:end]`, whose places the caller has made whole and not negative. Either may lie past the
+/// end of `text`.
+pub fn slice(text: String, start: usize, end: usize) String in text {
+    if end <= start {
+        return ""
+    }
+    let first: usize = skip_code_points(text, 0, start)
+    return text[first..<skip_code_points(text, first, end - start)]
+}
+
+// Where the code point `count` after the one at `start` is, or the end of `text`.
+fn skip_code_points(text: String, start: usize, count: usize) usize {
+    var at: usize = start
+    var left: usize = count
+    for at < text.len() {
+        if (text[at] & 0xC0) != 0x80 {
+            if left == 0 {
+                return at
+            }
+            left -= 1
+        }
+        at += 1
+    }
+    return at
+}
+
+/// Appends the character for one number of `implode`, U+FFFD if it is no code point. A NaN is an
+/// error in jq, for the caller to find.
+pub fn append_code_point(out: mut String, x: f64) {
+    let whole: f64 = math::trunc(x)
+    if whole >= 0.0 && whole <= 1114111.0 {
+        utf8::push(mut out, u32(whole))
+    } else {
+        utf8::push(mut out, utf8::REPLACEMENT_CHARACTER)
+    }
+}

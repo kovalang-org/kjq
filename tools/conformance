@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Run jq's own tests on a jq-like program (needs tools/fetch-upstream.sh).
+
+The tests are every .test file of jq's tests/, each test through the command line, and jq's shell scripts shtest and
+utf8test, one test each. The results must be the values that the test expects, and the bytes, the messages and the exit
+status those of jq itself on the same test. A filter that jq refuses must be refused with exit status 3 and the message
+that the test expects.
+
+tools/known-failures lists the tests that kjq fails. It may only shrink: a test that fails and isn't listed is an error,
+and so is a listed one that passes, until --update takes it out.
+Exit status: 0 as listed, 1 not, 2 can't run.
+"""
+
+import sys
+sys.dont_write_bytecode = True
+
+import argparse
+import collections
+import json
+import multiprocessing
+import os
+import shlex
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+import oracle
+
+KNOWN = Path(__file__).resolve().parent / "known-failures"
+TESTS = oracle.TESTS.resolve()  # module diagnostics use the real path even through a symlink
+SCRIPTS = "shtest", "utf8test"  # the others only run the .test files
+SECONDS = 10
+WIDTH = 300
+
+
+def values(text):
+    """The JSON values in a text, numbers as floats."""
+    decoder = json.JSONDecoder(parse_int=float, parse_float=float)
+    found, at, text = [], 0, text.strip()
+    while at < len(text):
+        value, at = decoder.raw_decode(text, at)
+        found.append(value)
+        while at < len(text) and text[at].isspace():
+            at += 1
+    return found
+
+
+def same(a, b):
+    if type(a) is not type(b):  # True is not 1
+        return False
+    if isinstance(a, list):
+        return len(a) == len(b) and all(map(same, a, b))
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(same(a[k], b[k]) for k in a)
+    return a == b
+
+
+def check(test):
+    """None, or (kind of failure, what is wrong)."""
+    dashes = ["--"] if test.filter.startswith("-") else []
+
+    def run(command):
+        return oracle.run([*command, "-c", "-L", str(TESTS / "modules"), *dashes, test.filter], test.input.encode(),
+                          SECONDS, output=1 << 22)
+    result = run(program)
+    out, err = (text.decode("utf-8", "backslashreplace") for text in (result.out, result.err))
+    if result.failure:
+        return result.failure.split(":")[0], result.failure
+    if test.refused:
+        if result.status != oracle.REFUSED:
+            return "bad filter accepted", f"exit status {result.status}: {out}{err}"
+        # Messages name a file of a module by its path, the tests by its path in jq's directory.
+        if "\n".join(test.expected) not in err.replace(f"{TESTS.parent}/", ""):
+            return "other compile message", "\n".join(["expected", *test.expected, "found", err])
+        return None
+    if result.status == oracle.REFUSED:
+        return "filter refused", err
+    try:
+        found = values(out)
+    except ValueError:
+        return "not JSON", out + err
+    expected = [value for line in test.expected for value in values(line)]
+    if len(found) != len(expected) or not all(map(same, found, expected)):
+        kind = "error" if len(found) < len(expected) and err else "other result"
+        return kind, "\n".join(["expected", *test.expected, "found", out + err])
+    # The values forgive the order of keys, a key written twice and the last digits, and say nothing of an error after them.
+    jq = run([str(oracle.JQ)])
+    for kind, wanted, given in (("other text", jq.out, result.out), ("other exit status", jq.status, result.status),
+                                ("other message", jq.err, result.err)):
+        if wanted != given:
+            return kind, "\n".join(f"{name} {text if isinstance(text, int) else oracle.visible(text, WIDTH)}"
+                                   for name, text in (("jq:   ", wanted), ("found:", given)))
+    return None
+
+
+def check_script(name):
+    """jq's shell tests take the program from $JQ, and one of them calls the `jq` in the directory above tests/."""
+    with tempfile.TemporaryDirectory() as directory:
+        base = Path(directory)
+        shutil.copytree(oracle.TESTS, base / "tests")
+        (base / "jq").write_text(f'#!/bin/sh\nulimit -t 60\nulimit -v 4194304 2>/dev/null\nexec {shlex.join(program)} "$@"\n')
+        (base / "jq").chmod(0o755)
+        try:
+            done = subprocess.run(["sh", str(base / "tests" / name)], env={**os.environ, "JQ": str(base / "jq"), "TMPDIR": directory},
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
+        except subprocess.TimeoutExpired:
+            return "slow", "no end in 600 s"
+        if done.returncode == 0:
+            return None
+        lines = done.stdout.decode("utf-8", "backslashreplace").replace(directory, "…").strip().split("\n")
+        return "script stops", "\n".join(["it stops at the first failure; its last lines:", *lines[-12:]])
+
+
+def start_worker(arguments):
+    global program
+    program = arguments
+    oracle.start_worker()
+
+
+def job(test):
+    return check_script(test) if isinstance(test, str) else check(test)
+
+
+def label(test):
+    """How the list names a test: the line of its filter, in the pinned version of jq."""
+    return test if isinstance(test, str) else f"{test.file}:{test.line}"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("program", nargs="?", default=str(oracle.KJQ),
+                        help="the program to test, with any arguments (default: kova-out/release/kjq)")
+    parser.add_argument("--no-known", action="store_true", help="for a program that isn't kjq: leave the list alone, count all")
+    parser.add_argument("--update", action="store_true", help="take the tests that pass out of the list")
+    parser.add_argument("--show", type=int, default=10, metavar="N", help="failures to print in full (default: 10)")
+    parser.add_argument("--list", action="store_true", help="print a line for every failure, listed ones too")
+    parser.add_argument("--only", metavar="TEXT", help="only the tests whose name or filter contains TEXT, all in full")
+    parser.add_argument("--jobs", type=int, default=4, help="programs to run at once (default: 4)")
+    args = parser.parse_args()
+    command = oracle.program(args.program)
+    cases = [*oracle.tests(), *SCRIPTS]
+    if args.only:
+        cases = [test for test in cases if args.only in (test if isinstance(test, str) else f"{label(test)} {test.filter}")]
+        args.show = len(cases)
+        if not cases:
+            oracle.fail_usage(f"no test has {args.only!r} in its name or filter")
+    lines = {} if args.no_known else {line.split(maxsplit=1)[0]: line for line in KNOWN.read_text().splitlines()}
+    if strangers := lines.keys() - {label(test) for test in [*oracle.tests(), *SCRIPTS]}:
+        oracle.fail_usage(f"{KNOWN.name} names tests that don't exist: {' '.join(sorted(strangers))}")
+
+    passed, total, kinds = collections.Counter(), collections.Counter(), collections.defaultdict(collections.Counter)
+    new, fixed = [], []
+    with multiprocessing.Pool(args.jobs, start_worker, (command,)) as pool:
+        for test, problem in zip(cases, pool.imap(job, cases, chunksize=4)):
+            name = label(test)
+            group = name.split(":")[0]
+            total[group] += 1
+            if problem is None:
+                passed[group] += 1
+                if name in lines:
+                    fixed.append(name)
+                continue
+            kind, detail = problem
+            kinds[group][kind] += 1
+            text = name if isinstance(test, str) else f"{name}  {test.filter}"
+            if name not in lines:
+                new.append(name)
+            if args.list:
+                print(f"{'known ' if name in lines else ''}{kind}: {text}")
+            elif name not in lines and len(new) <= args.show or args.only:
+                print(f"FAIL {text}\n    {kind}" + ("" if isinstance(test, str) else f"; input {oracle.visible(test.input.encode(), WIDTH)}"))
+                print("\n".join(f"    {line[:WIDTH]}" for line in detail.rstrip().split("\n")))
+
+    for group in total:
+        why = ", ".join(f"{count} {kind}" for kind, count in kinds[group].most_common())
+        print(f"{group}: {passed[group]} of {total[group]} pass" + (f" ({why})" if why else ""))
+    print(f"total: {passed.total()} of {total.total()} pass" + ("" if args.no_known else f", {len(lines)} known failures"))
+    if fixed and args.update:
+        KNOWN.write_text("".join(line + "\n" for name, line in lines.items() if name not in fixed))
+        print(f"{len(fixed)} taken out of {KNOWN.name}")
+        fixed = []
+    if new and not args.no_known:
+        print(f"{len(new)} fail and aren't in {KNOWN.name}" + ("" if args.list or args.only else "; --list names all"))
+    if fixed:
+        print(f"{len(fixed)} listed in {KNOWN.name} pass; run it again with --update: {' '.join(fixed[:20])}{' …' if len(fixed) > 20 else ''}")
+    sys.exit(1 if new or fixed else 0)
+
+
+if __name__ == "__main__":
+    main()

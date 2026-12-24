@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Run jq's own tests through the C library and compare with the command kjq: the results, the messages and the status.
+
+Needs tools/fetch-upstream.sh, `tools/kova build --release cmd/kjq` and c/test/run, which builds the C program. Tests that need
+what the library leaves out (files, the environment, output of `debug` and `stderr`) are counted and not run.
+Exit status: 0 all the same, 1 not.
+"""
+
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(ROOT / "tools"))
+sys.dont_write_bytecode = True
+import oracle
+
+LEFT_OUT = re.compile(r"\b(import|include|modulemeta|debug|stderr|env|ENV|input_filename|get_search_list|"
+                      r"JQ_BUILD_CONFIGURATION)\b")
+FILTER = ROOT / "kova-out/release/filter"
+
+
+def messages(result):
+    """What the two say in their own words left out: `jq: error (at <stdin>:1): why` is `why`."""
+    text = re.sub(rb"^jq: (parse )?error( \(at [^)]*\))?( \(not a string\))?: ", b"", result.err, flags=re.M)
+    return re.sub(rb"^jq: \d+ compile errors?$", b"", text, flags=re.M).strip()
+
+
+oracle.start_worker()
+same, left_out, different = 0, 0, 0
+for test in oracle.tests():
+    if LEFT_OUT.search(test.filter):
+        left_out += 1
+        continue
+    text = test.input.encode()
+    command = oracle.run([str(oracle.KJQ), "-c", "--", test.filter], text, 10)
+    library = oracle.run([str(FILTER), test.filter], text, 10)
+    wanted, found = ((r.out, messages(r), r.status, r.failure) for r in (command, library))
+    if wanted == found:
+        same += 1
+        continue
+    different += 1
+    print(f"{test.file}:{test.line}  {test.filter}\n  command: {wanted}\n  library: {found}")
+print(f"{same} the same, {different} not, {left_out} left out")
+sys.exit(1 if different or not same else 0)

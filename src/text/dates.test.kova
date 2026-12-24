@@ -1,0 +1,129 @@
+import std::testing
+
+// The results here are jq 1.8.2's, with `LC_ALL=C TZ=UTC`.
+
+fn list(time: ?BrokenTime) String {
+    if time == null {
+        return "null"
+    }
+    var out = ""
+    for i, x in time {
+        if i > 0 {
+            out->append(" ")
+        }
+        append_number(mut out, x)
+    }
+    return out
+}
+
+fn read(text: String, format: String) String {
+    let parsed: ?ParsedTime = Zone{ .. }.strptime(text, format)
+    if parsed == null {
+        return "null"
+    }
+    return "${list(parsed.time)}|${text[parsed.end..]}"
+}
+
+fn write(time: []f64, format: String) String {
+    var out = ""
+    var z = Zone{ .. }
+    z->append_strftime(mut out, time, format, false)
+    return out
+}
+
+test "seconds to a broken down time" {
+    testing::expect(list(gmtime(0.0)) == "1970 0 1 0 0 0 4 0")
+    testing::expect(list(gmtime(-1.5)) == "1969 11 31 23 59 59.5 3 364")
+    testing::expect(list(gmtime(1425599621.25)) == "2015 2 5 23 53 41.25 4 63")
+    testing::expect(list(gmtime(951782400.0)) == "2000 1 29 0 0 0 2 59")
+    testing::expect(list(gmtime(253402300800.0)) == "10000 0 1 0 0 0 6 0")
+    testing::expect(list(gmtime(-62167219201.0)) == "-1 11 31 23 59 59 5 364")
+    for x in [1e17, 1e18, -1e300, f64.INF, f64.NAN] {
+        testing::expect(gmtime(x) == null)
+    }
+}
+
+test "a broken down time to seconds" {
+    testing::expect(mktime([2015.0, 2.0, 5.0, 23.0, 51.0, 47.9, 4.0, 63.0]) == 1425599507.0)
+    testing::expect(mktime([2024.0, 14.0, -5.0, 25.0, 61.0, 3601.0]) == 1740366061.0)
+    testing::expect(mktime([]) == -2209075200.0)
+    testing::expect(mktime([1969.0, 11.0, 31.0, 23.0, 59.0, 59.0]) == null)
+    // Clamp the year since 1900, then reject overflow in normalization.
+    testing::expect(mktime([1e300, 0.0, 1.0]) == 67768036160140800.0)
+    testing::expect(mktime([-1e300, 0.0, 1.0]) == -67768040609740800.0)
+    testing::expect(mktime([1e300, 1e300, 1e300, 1e300, 1e300, 1e300]) == null)
+    testing::expect(mktime([-1e300, -1e300, -1e300, -1e300, -1e300, -1e300]) == null)
+    testing::expect(list(gmtime(67768036160140800.0)) == "-2147481749 0 1 0 0 0 3 0")
+    testing::expect(write([1e300, 0.0, 1.0], "%Y %s") == "-2147481749 67768036160140800")
+}
+
+test "every day there and back" {
+    var weekday: f64 = 6.0
+    for day in i64(-719528)..<100000 {
+        let seconds: f64 = f64(day * 86400)
+        let time: BrokenTime = gmtime(seconds) ?? [8]f64.filled(0.0)
+        testing::expect(time[6] == weekday)
+        testing::expect((mktime(time) ?? 0.0) == seconds)
+        weekday = (weekday + 1.0) % 7.0
+    }
+}
+
+test "dates are read as jq reads them" {
+    let cases: [_][3]String = [
+        ["2015-03-05T23:51:47Z", "%Y-%m-%dT%H:%M:%SZ", "2015 2 5 23 51 47 4 63|"],
+        [
+            "Thu, 05 mar 2015 11:51:47 pm +0100",
+            "%a, %d %b %Y %I:%M:%S %p %z",
+            "2015 2 5 23 51 47 4 63|",
+        ],
+        ["2024 60", "%Y %j", "2024 1 29 0 0 0 4 59|"],
+        ["12", "%y", "2012 0 0 0 0 0 6 -1|"],
+        ["68/2/29", "%y/%m/%d", "2068 1 29 0 0 0 3 59|"],
+        ["1700000000 rest", "%s", "2023 10 14 22 13 20 2 317| rest"],
+        ["10:20", "%H:%M", "1900 0 0 10 20 0 8 367|"],
+        ["12:20 am", "%I:%M %p", "1900 0 0 0 20 0 8 367|"],
+        ["2015-03-05t10", "%Y-%m-%dT%H", "null"],
+        ["+01:30", "%z", "1900 0 0 0 0 0 8 367|"],
+        ["+01:60", "%z", "null"],
+        ["-1", "%z", "null"],
+        ["CEST 7", "%Z %-d", "1900 0 7 0 0 0 0 6|"],
+        ["10:20x", "%H:%M", "null"],
+        ["2015-02-31", "%F", "2015 1 31 0 0 0 2 61|"],
+        ["2015-13-01", "%F", "null"],
+        ["01/02/03", "%D", "2003 0 2 0 0 0 4 1|"],
+        ["", "%z", "null"],
+        ["1", "%", "null"],
+        ["1", "%Q", "null"],
+    ]
+    for c in cases {
+        testing::expect(read(c[0], c[1]) == c[2])
+    }
+}
+
+test "dates are written as jq writes them" {
+    let cases: [_][2]String = [
+        ["%a %A %b %B %c", "Thu Thursday Feb February Thu Feb 29 09:05:07 2024"],
+        ["%C %d %D %e %F %g %G %h", "20 29 02/29/24 29 2024-02-29 24 2024 Feb"],
+        ["%H %I %j %k %l %m %M %p %P", "09 09 060  9  9 02 05 AM am"],
+        ["%r %R %s %S %T %u %U %V %w %W", "09:05:07 AM 09:05 1709197507 07 09:05:07 4 08 09 4 09"],
+        ["%x %X %y %Y %z %Z %%", "02/29/24 09:05:07 24 2024 +0000 GMT %"],
+        ["%-d|%_m|%-j|%0e|%_H|%-I", "29| 2|60|29| 9|9"],
+        ["%^a|%^c|%^P|%^F", "THU|THU FEB 29 09:05:07 2024|AM|2024-02-29"],
+        ["%Q % é%é %-", "%Q % é%é %-"],
+        ["%", "%"],
+        ["", ""],
+    ]
+    let time: BrokenTime = [2024.0, 1.0, 29.0, 9.0, 5.0, 7.0, 0.0, 0.0]
+    for c in cases {
+        testing::expect(write(time, c[0]) == c[1])
+    }
+}
+
+test "ISO weeks at either end of a year" {
+    let format: String = "%G-W%V-%u %U %W %Y %C %y"
+    testing::expect(write([2021.0, 0.0, 3.0], format) == "2020-W53-7 01 00 2021 20 21")
+    testing::expect(write([2020.0, 11.0, 31.0], format) == "2020-W53-4 52 52 2020 20 20")
+    testing::expect(write([2018.0, 11.0, 31.0], format) == "2019-W01-1 52 53 2018 20 18")
+    testing::expect(write([-5.0, 0.0, 1.0], format) == "-6-W52-7 01 00 -5 -1 95")
+    testing::expect(write([12024.0, 0.0, 1.0], format) == "12024-W01-1 00 01 12024 120 24")
+}

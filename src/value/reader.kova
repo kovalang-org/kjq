@@ -1,0 +1,372 @@
+import kjq::kind
+import kjq::text
+import std
+
+/// Reads the values of a stream, however they are cut into pieces. Its buffer grows to the longest
+/// token, not to the longest value.
+///
+/// `fill` gives it bytes, `end` says there are no more, and `next` takes values out until it
+/// returns null.
+pub struct Reader {
+    parser: Parser,
+    buffer: List<u8>,
+    // The bytes that aren't read yet: `buffer[at..<end]`.
+    at: usize,
+    end: usize,
+    is_ended: bool,
+    // How much of a byte order mark the stream has started with; null once that is settled.
+    mark_read: ?usize,
+    // After an error jq drops the rest of the line.
+    is_skipping: bool,
+    // How many lines have been skipped from some place on.
+    skipped: usize,
+    // The line and column that `buffer[counted]` comes after, as jq counts them.
+    line: usize,
+    column: usize,
+    counted: usize,
+    // Whether the stream is a JSON text sequence (RFC 7464): each value comes after a `RECORD`.
+    is_sequence: bool,
+    // Whether an error in a stream is given as an event, with the path to it.
+    gives_errors: bool,
+    // In a stream: the path to the last error.
+    error_path: Value,
+}
+
+const RECORD: u8 = 0x1E
+
+const BUFFER_SIZE: usize = 1 << 16
+
+const BYTE_ORDER_MARK: String = "\u{FEFF}"
+
+/// A reader of JSON text sequences.
+pub fn Reader.for_sequence() Reader {
+    var r = Reader.new()
+    r.is_sequence = true
+    r.is_skipping = true
+    return r
+}
+
+pub fn Reader.new() Reader {
+    return Reader.with(List<u8>.filled(BUFFER_SIZE, 0), 0)
+}
+
+fn Reader.with(buffer: own List<u8>, end: usize) Reader {
+    return Reader{
+        parser: Parser{ .. },
+        buffer: own buffer,
+        at: 0,
+        end: end,
+        is_ended: false,
+        mark_read: 0,
+        is_skipping: false,
+        skipped: 0,
+        line: 1,
+        column: 0,
+        counted: 0,
+        is_sequence: false,
+        gives_errors: false,
+        error_path: EMPTY_ARRAY,
+    }
+}
+
+/// A reader of all that is in `text`. It takes no `fill`.
+pub fn Reader.over(text: String) Reader {
+    var r = Reader.with(text.bytes().clone(), text.len())
+    r.is_ended = true
+    return r
+}
+
+/// Gives values in pieces from now on: `[path, leaf]`, and `[path]` where an array or object ends.
+/// With `gives_errors` also `[message, path]`, instead of errors.
+pub fn (r: mut Reader)->stream(gives_errors: bool) {
+    r.parser.stream.is_on = true
+    r.gives_errors = gives_errors
+}
+
+/// Reads one piece of `from`. Call it when `next` returns null. False at the end of `from`; a value
+/// can go on from one file into the next.
+pub fn (r: mut Reader)->fill(from: mut std::Reader, io: std::Io) bool!std::IoError {
+    r->make_room()
+    let got: ?[]u8 = try from->read(mut r.buffer[r.end..], io)
+    if got == null {
+        return false
+    }
+    r.end += got.len()
+    return true
+}
+
+/// Says that there is nothing more to `fill` it with.
+pub fn (r: mut Reader)->finish() {
+    r.is_ended = true
+}
+
+/// The next value, or null if it needs more bytes or the stream has ended. After an error it can
+/// be called again: it goes on with the next line.
+pub fn (r: mut Reader)->next(h: mut Heap) ?Value!JsonError {
+    if !r.gives_errors {
+        return try r->read_next(mut h)
+    }
+    r.error_path = EMPTY_ARRAY
+    let v: ?Value!JsonError = r->read_next(mut h)
+    if v.error != null {
+        let message: Value = h->string(v.error.message)
+        return h->array([message, r.error_path])
+    }
+    return v
+}
+
+fn (r: mut Reader)->read_next(h: mut Heap) ?Value!JsonError {
+    if r.is_sequence {
+        return try r->next_of_sequence(mut h)
+    }
+    if r.is_skipping {
+        r->skip_line()
+        if r.is_skipping {
+            return null
+        }
+    }
+    if r.mark_read != null {
+        try r->skip_mark()
+    }
+    let v: ?Value!Fault = r.parser->next(r.buffer[..<r.end], mut r.at, r.is_ended, mut h)
+    if v.error == null {
+        return v
+    }
+    r->count(v.error.end)
+    r.at = v.error.end
+    r.is_skipping = r.at == 0 || r.buffer[r.at - 1] != '\n'
+    r->reset_parser(mut h)
+    return JsonError{ message: "${v.error.message} at line ${r.line}, column ${r.column}" }
+}
+
+// What stands before the next `RECORD` is read like a stream that ends there, only that a value cut
+// short by it is an error of its own. What comes before the first is dropped.
+fn (r: mut Reader)->next_of_sequence(h: mut Heap) ?Value!JsonError {
+    for {
+        let next: ?usize = r.buffer[r.at..<r.end].index_of(RECORD)
+        if r.is_skipping {
+            if next == null {
+                r.at = r.end
+                if !r.is_ended {
+                    return null
+                }
+                r.is_skipping = false
+                return r->sequence_error("Unfinished abandoned text at EOF", "")
+            }
+            r.at += next + 1
+            r.is_skipping = false
+            continue
+        }
+        let end: usize = r.at + (next ?? (r.end - r.at))
+        let is_last: bool = next != null || r.is_ended
+        let v: ?Value!Fault = r.parser->next(r.buffer[..<end], mut r.at, is_last, mut h)
+        if v.error != null {
+            let is_event: bool = r.parser.stream.is_on && r.parser.stream.path.len() == 0
+            r->reset_parser(mut h)
+            r.at = v.error.end
+            if next != null && v.error.message.contains("EOF") {
+                r.at = end + 1
+                // jq drops what ends in white space without a word.
+                if (
+                    !r.parser.stream.is_on
+                    && v.error.message.starts_with("Unfinished JSON")
+                    && is_space(r.buffer[end - 1])
+                ) {
+                    continue
+                }
+                // At the top the events come before anything looks for a cut.
+                let literal: ?usize = v.error.message.index_of(" literal at EOF")
+                if is_event && literal != null {
+                    return r->sequence_error("${v.error.message[..<literal]} literal", "")
+                }
+                return r->sequence_error("Truncated value", "")
+            }
+            if r.is_ended && r.at >= r.end {
+                return r->sequence_error(v.error.message, "")
+            }
+            return r->sequence_error(v.error.message, " (need RS to resync)")
+        }
+        if v != null {
+            if r.at < end || !is_last || v.kind == kind::STRING || v.is_container() {
+                return v
+            }
+            // Nothing says that a literal is complete.
+            if v.kind != kind::NUMBER {
+                if next == null {
+                    return v
+                }
+                r.at += 1
+                return r->sequence_error("Truncated value", "")
+            }
+            let message: String = "Potentially truncated top-level numeric value"
+            if next == null {
+                return r->sequence_error("${message} at EOF", "")
+            }
+            r.at += 1
+            return r->sequence_error(message, "")
+        }
+        if next == null {
+            return null
+        }
+        r.at = end + 1
+    }
+}
+
+fn (r: mut Reader)->reset_parser(h: mut Heap) {
+    if r.gives_errors {
+        r.error_path = r.parser.stream.path_value(mut h)
+    }
+    r.parser->reset()
+}
+
+fn is_space(c: u8) bool {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+fn (r: mut Reader)->sequence_error(message: String, ending: String) JsonError {
+    r->count(r.at)
+    return JsonError{ message: "${message} at line ${r.line}, column ${r.column}${ending}" }
+}
+
+// Drops a byte order mark, which counts for no column, at the start of the stream.
+fn (r: mut Reader)->skip_mark() !JsonError {
+    for r.mark_read != null && r.at < r.end {
+        if r.buffer[r.at] == BYTE_ORDER_MARK[r.mark_read] {
+            r.at += 1
+            r.mark_read += 1
+            if r.mark_read == BYTE_ORDER_MARK.len() {
+                r.mark_read = null
+            }
+        } else if r.mark_read == 0 {
+            r.mark_read = null
+        } else {
+            r.mark_read = null
+            r.at = r.end
+            r.is_ended = true
+            return JsonError{ message: "Malformed BOM" }
+        }
+    }
+    r.counted = r.at
+}
+
+// Moves what isn't read yet to the front, or doubles a buffer that is full of it.
+fn (r: mut Reader)->make_room() {
+    r->count(r.at)
+    if r.at > 0 {
+        let left: usize = r.end - r.at
+        for i in 0..<left {
+            r.buffer[i] = r.buffer[r.at + i]
+        }
+        r.at = 0
+        r.counted = 0
+        r.end = left
+    }
+    if r.end > r.buffer.len() / 2 {
+        r.buffer->append(List<u8>.filled(r.buffer.len(), 0))
+    }
+}
+
+// The skipped bytes count neither as lines nor as columns.
+fn (r: mut Reader)->skip_line() {
+    for r.at < r.end && r.is_skipping {
+        r.is_skipping = r.buffer[r.at] != '\n'
+        r.at += 1
+    }
+    r.skipped += usize(!r.is_skipping)
+    r.counted = r.at
+}
+
+// Counts the lines and columns up to `to`.
+fn (r: mut Reader)->count(to: usize) {
+    let read: String = String.over(r.buffer[r.counted..<to])
+    let last: ?usize = read.last_index_of("\n")
+    if last == null {
+        r.column += read.len()
+    } else {
+        r.line += count_lines(read)
+        r.column = read.len() - last - 1
+    }
+    r.counted = to
+}
+
+fn count_lines(read: []u8) usize {
+    let newline: u8x32 = u8x32.filled('\n')
+    var lines: usize = 0
+    var i: usize = 0
+    for i + 32 <= read.len() {
+        lines += (u8x32.load(read[i..<(i + 32)]) == newline).count()
+        i += 32
+    }
+    for c in read[i..] {
+        lines += usize(u8(c == '\n'))
+    }
+    return lines
+}
+
+/// How many lines have been read, as jq counts: all of the line the last value ended in.
+pub fn (r: mut Reader)->lines_read() usize {
+    r->count(r.at)
+    let lines: usize = r.line - 1 + r.skipped
+    if r.column == 0 {
+        return lines
+    }
+    return lines + usize(r.buffer[r.at..<r.end].index_of('\n') != null)
+}
+
+/// All values that `s` holds, in an array.
+pub fn (h: mut Heap)->read_all(s: String) Value!JsonError {
+    var parser = Parser{ .. }
+    var at: usize = 0
+    var all: Value = EMPTY_ARRAY
+    for {
+        let v: ?Value!Fault = parser->next(s, mut at, true, mut h)
+        if v.error != null {
+            return JsonError{ message: place_in(s, v.error) }
+        }
+        if v == null {
+            return all
+        }
+        all = h->push(all, v)
+    }
+}
+
+/// The one value that `s` holds, as `fromjson` reads it.
+pub fn (h: mut Heap)->read_text(s: String) Value!JsonError {
+    let json: String = text::trim_prefix(s, BYTE_ORDER_MARK)
+    var parser = Parser{ .. }
+    var at: usize = 0
+    let v: ?Value!Fault = parser->next(json, mut at, true, mut h)
+    if v.error != null {
+        return parse_error(place_in(json, v.error), s)
+    }
+    if v == null {
+        return parse_error("Expected JSON value", s)
+    }
+    let extra: ?Value!Fault = parser->next(json, mut at, true, mut h)
+    if extra.error != null {
+        return parse_error(place_in(json, extra.error), s)
+    }
+    if extra != null {
+        return parse_error("Unexpected extra JSON values", s)
+    }
+    return v
+}
+
+// jq shows the text up to its first NUL.
+fn parse_error(message: String, s: String) JsonError {
+    let shown: String = s[..<(s.index_of("\0") ?? s.len())]
+    return JsonError{ message: "${message} (while parsing '${shown}')" }
+}
+
+fn place_in(json: String, found: Fault) String {
+    let read: String = json[..<found.end]
+    let line: usize = read.count("\n") + 1
+    let last: ?usize = read.last_index_of("\n")
+    let column: usize
+    if last == null {
+        column = read.len()
+    } else {
+        column = read.len() - last - 1
+    }
+    return "${found.message} at line ${line}, column ${column}"
+}

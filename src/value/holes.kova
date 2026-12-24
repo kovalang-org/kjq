@@ -1,0 +1,178 @@
+import kjq::kind
+
+// Taking a member out of a large object without moving the others.
+//
+// It leaves a hole: two `NULL` cells where its key and value were. An object that may have holes
+// is `is_plain`. Whoever reads its members by position needn't care (`cell_of`): next to the hash
+// table lies a tree of counts, which finds the member at a position in a few steps. `settle` closes
+// the holes when a copy or more room is needed, so each hole costs its share once.
+//
+// The tree is a Fenwick tree: a count for each `BLOCK` cells of the run, the one at `n` with those
+// before it that `n`'s lowest bit covers. At 0 it has the number of all holes.
+
+const BLOCK: usize = 32
+
+// How many words the table of an object and its tree take.
+fn table_words(size: usize) usize {
+    return size + size / BLOCK + 1
+}
+
+fn (h: Heap).holes_of(v: Value) usize {
+    let table: Value = h.cells[usize(v.at) - 2]
+    return usize(h.tables[usize(table.at) + usize(table.size)])
+}
+
+// How many cells of its run `v` sees.
+fn (h: Heap).extent(v: Value) usize {
+    if v.kind == kind::OBJECT && v.is_plain {
+        return usize(v.size) + 2 * h.holes_of(v)
+    }
+    return usize(v.size)
+}
+
+// The cell of the run at which member `i` starts.
+fn (h: Heap).cell_of(v: Value, i: usize) usize {
+    if v.is_plain {
+        return h.cell_past_holes(v, i)
+    }
+    return 2 *% i
+}
+
+fn (h: Heap).cell_past_holes(v: Value, i: usize) usize {
+    if h.holes_of(v) == 0 {
+        return 2 * i
+    }
+    let table: Value = h.cells[usize(v.at) - 2]
+    let tree = usize(table.at) + usize(table.size)
+    let blocks: usize = usize(table.size) / BLOCK
+    var left: usize = i
+    var block: usize = 0
+    var step: usize = blocks
+    for step > 0 {
+        if block + step <= blocks {
+            let members: usize = step * BLOCK / 2 - usize(h.tables[tree + block + step])
+            if members <= left {
+                left -= members
+                block += step
+            }
+        }
+        step /= 2
+    }
+    var cell: usize = block * BLOCK
+    for {
+        if h.cells[usize(v.at) + cell].kind == kind::STRING {
+            if left == 0 {
+                return cell
+            }
+            left -= 1
+        }
+        cell += 2
+    }
+}
+
+/// The object without the member `key`, a string. In place if it can.
+pub fn (h: mut Heap)->remove(v: Value, key: Value) Value {
+    if h.find(v, h.text(key)) == null {
+        return v
+    }
+    var left: Value = h->with_room(v, usize(v.size))
+    // A copy has it elsewhere.
+    let found: ?usize = h.find(left, h.text(key))
+    if found == null {
+        return left
+    }
+    if left.size == 2 {
+        // Its place may be past the end soon.
+        return EMPTY_OBJECT
+    }
+    let start = usize(left.at)
+    if h.room_of(left) <= LINEAR {
+        let end: usize = left.end()
+        for i in (start + found)..<(end - 2) {
+            h.cells[i] = h.cells[i + 2]
+        }
+        h.cells[end - 2] = FREE
+        h.cells[end - 1] = FREE
+        left.size -= 2
+        return left
+    }
+    h->unindex_member(left, found)
+    h.cells[start + found] = NULL
+    h.cells[start + found + 1] = NULL
+    let table: Value = h.cells[start - 2]
+    let tree = usize(table.at) + usize(table.size)
+    let blocks: usize = usize(table.size) / BLOCK
+    h.tables[tree] += 1
+    var block: usize = found / BLOCK + 1
+    for block <= blocks {
+        h.tables[tree + block] += 1
+        block += lowest_bit(block)
+    }
+    left.size -= 2
+    left.is_plain = true
+    return left
+}
+
+fn lowest_bit(n: usize) usize {
+    return n & (~n +% 1)
+}
+
+// Takes the member at cell `i` out of the table, and moves those up that would no longer be found.
+fn (h: mut Heap)->unindex_member(v: Value, i: usize) {
+    let table: Value = h.cells[usize(v.at) - 2]
+    let start = usize(table.at)
+    let last: usize = usize(table.size) - 1
+    var free: usize = first_slot(text_in(h.bytes, h.cells[usize(v.at) + i]), last + 1)
+    for usize(h.tables[start + free]) != i + 1 {
+        free = (free + 1) & last
+    }
+    var slot: usize = free
+    for {
+        slot = (slot + 1) & last
+        let entry: u32 = h.tables[start + slot]
+        if entry == 0 {
+            break
+        }
+        let key: Value = h.cells[usize(v.at) + usize(entry) - 1]
+        let first: usize = first_slot(text_in(h.bytes, key), last + 1)
+        if ((slot -% first) & last) >= ((slot -% free) & last) {
+            h.tables[start + free] = entry
+            free = slot
+        }
+    }
+    h.tables[start + free] = 0
+}
+
+// The object with its holes closed. Nobody sees a difference, so it may be shared: then the members
+// that only others see move up, too.
+fn (h: mut Heap)->settle(v: Value) Value {
+    var settled: Value = v
+    settled.is_plain = false
+    if h.holes_of(v) == 0 {
+        return settled
+    }
+    let start = usize(v.at)
+    let end: usize = start + h.room_of(v)
+    var to: usize = start
+    var from: usize = start
+    for from < end {
+        // A hole has no key, nor has what is free.
+        if h.cells[from].kind == kind::STRING {
+            h.cells[to] = h.cells[from]
+            h.cells[to + 1] = h.cells[from + 1]
+            to += 2
+        }
+        from += 2
+    }
+    for i in to..<end {
+        h.cells[i] = FREE
+    }
+    let table: Value = h.cells[start - 2]
+    for i in 0..<table_words(usize(table.size)) {
+        h.tables[usize(table.at) + i] = 0
+    }
+    var all: Value = settled
+    all.size = u32(to - start)
+    h->index_all(all)
+    return settled
+}

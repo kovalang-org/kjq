@@ -1,0 +1,125 @@
+import kjq::query
+
+fn (count: Count).rank() u8 {
+    match count {
+        Count.Many => return 0
+        Count.ByArguments => return 1
+        Count.One => return 2
+    }
+}
+
+fn least(counts: []Count, nodes: []u32) Count {
+    var least_count: Count = Count.One
+    for node in nodes {
+        if counts[usize(node)].rank() < least_count.rank() {
+            least_count = counts[usize(node)]
+        }
+    }
+    return least_count
+}
+
+// How many results each node has. A recursive function is taken to have one until its body says
+// otherwise: if it calls itself for its result, it has one or never ends.
+fn (m: mut Machine)->count_results() {
+    m.counts = List<Count>.filled(m.program.nodes.len(), Count.One)
+    m.pattern_counts = List<Count>.filled(m.program.patterns.len(), Count.One)
+    var is_done = false
+    for !is_done {
+        is_done = true
+        for i in 0..<m.program.patterns.len() {
+            m.pattern_counts[i] = m.count_of_pattern(m.program.patterns[i])
+        }
+        for i in 0..<m.program.nodes.len() {
+            let count: Count = m.count_of(m.program.nodes[i])
+            if count != m.counts[i] {
+                m.counts[i] = count
+                is_done = false
+            }
+        }
+    }
+}
+
+fn (m: Machine).count_of_pattern(pattern: query::Pattern) Count {
+    match pattern {
+        query::Pattern.Variable => return Count.One
+        query::Pattern.Array => return least(m.pattern_counts, m.program.list(pattern.items))
+        query::Pattern.Object => {
+            var all: Count = Count.One
+            for i, item in m.program.list(pattern.entries) {
+                let count: Count
+                if i % 2 == 0 {
+                    count = m.counts[usize(item)]
+                } else {
+                    count = m.pattern_counts[usize(item)]
+                }
+                if count.rank() < all.rank() {
+                    all = count
+                }
+            }
+            return all
+        }
+        query::Pattern.Alternatives => return Count.Many
+    }
+}
+
+fn (m: Machine).count_of(node: Node) Count {
+    match node {
+        Node.Field => return m.counts[usize(node.of)]
+        Node.Index => return least(m.counts, [node.of, node.key])
+        Node.Slice => return least(m.counts, [node.of, node.from, node.to])
+        Node.Iterate, Node.Comma, Node.Foreach => return Count.Many
+        Node.Pipe => return least(m.counts, [node.left, node.right])
+        Node.Negate => return m.counts[usize(node.of)]
+        Node.Binary => return least(m.counts, [node.left, node.right])
+        Node.And => return least(m.counts, [node.left, node.right])
+        Node.Or => return least(m.counts, [node.left, node.right])
+        Node.Alternative => return least(m.counts, [node.left, node.right])
+        Node.Assign => return m.counts[usize(node.value)]
+        Node.Update => return m.counts[usize(node.value)]
+        Node.UpdateAlternative => return m.counts[usize(node.value)]
+        Node.If => return least(m.counts, [node.condition, node.then, node.otherwise])
+        Node.Try => return least(m.counts, [node.body, node.handler])
+        Node.Reduce => return m.counts[usize(m.program.folds[usize(node.fold)].initial)]
+        Node.Bind => {
+            if m.pattern_counts[usize(node.pattern)] != Count.One {
+                return Count.Many
+            }
+            return least(m.counts, [node.source, node.body])
+        }
+        Node.Label => return m.counts[usize(node.body)]
+        Node.Scope => return m.counts[usize(node.body)]
+        Node.Parameter => return Count.ByArguments
+        Node.Call => {
+            let body: u32 = m.program.functions[usize(node.function)].body
+            let count: Count = m.counts[usize(body)]
+            // Also by those of the function around it, which it may use.
+            if (
+                count == Count.ByArguments
+                && least(m.counts, m.program.list(node.arguments)) == Count.Many
+            ) {
+                return Count.Many
+            }
+            return count
+        }
+        Node.Object => return least(m.counts, m.program.list(node.entries))
+        Node.Interpolation => {
+            var all: Count = Count.One
+            for i, part in m.program.list(node.parts) {
+                if i % 2 == 1 && m.counts[usize(part)].rank() < all.rank() {
+                    all = m.counts[usize(part)]
+                }
+            }
+            return all
+        }
+        Node.Builtin => {
+            if gives_many(node.id) {
+                return Count.Many
+            }
+            if node.id == FIRST || node.id == LAST || node.id == SUB || node.id == GSUB {
+                return Count.One
+            }
+            return least(m.counts, m.program.list(node.arguments))
+        }
+        _ => return Count.One
+    }
+}

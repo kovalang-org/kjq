@@ -1,0 +1,14 @@
+# Project-specific checks, sourced by CI and the archive test.
+project_tests() {
+  tools/fetch-upstream.sh --jq-only
+  tools/conformance
+  c/test/jq-tests
+}
+
+example_output() {
+  printf '"ann"\n"bob"\n'
+}
+
+check_command() {
+  echo '{"a":42}' | "$1" '.a' | grep -Fx 42
+}

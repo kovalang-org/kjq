@@ -1,0 +1,108 @@
+import kjq::kind
+import kjq::text
+import std::math
+
+pub fn (h: mut Heap)->string(s: String) Value {
+    return h->add_text(kind::STRING, false, s)
+}
+
+/// `a` with `b` after it. Building a text piece by piece this way takes linear time.
+pub fn (h: mut Heap)->join_strings(a: Value, b: Value) Value {
+    if b.size == 0 {
+        return a
+    }
+    if a.size == 0 {
+        return b
+    }
+    h.check(a)
+    h.check(b)
+    var joined: Value = a
+    // The last text of the heap grows where it is: its old end still ends the shorter one.
+    if usize(a.at) + usize(a.size) != h.bytes.len() {
+        joined.at = u64(h.bytes.len())
+        h->repeat_text(a)
+    }
+    h->repeat_text(b)
+    joined.size += b.size
+    joined.is_plain = a.is_plain && b.is_plain
+    return joined
+}
+
+fn (h: mut Heap)->repeat_text(v: Value) {
+    h.scratch->clear()
+    h.scratch->append(text_in(h.bytes, v))
+    h.bytes->append(h.scratch)
+}
+
+/// The bytes `from..<to` of a string, which must not split a character. Copies nothing.
+pub fn (v: Value).part(from: usize, to: usize) Value {
+    var piece: Value = v
+    piece.at = v.at +% u64(from)
+    piece.size = u32.wrap(to -% from)
+    return piece
+}
+
+/// The text of a string.
+pub fn (h: Heap).text(v: Value) String in h {
+    h.check(v)
+    return text_in(h.bytes, v)
+}
+
+/// The value of a number.
+pub fn (h: Heap).number(v: Value) f64 {
+    h.check(v)
+    if v.size == 0 {
+        return f64.from_bits(v.at)
+    }
+    return text::literal_to_f64(text_in(h.bytes, v))
+}
+
+/// A number from its text, which it keeps until arithmetic needs the `f64`; null if it is none.
+pub fn (h: mut Heap)->number_from(s: String) ?Value {
+    let scanned: ?text::NumberText = text::scan_number(s)
+    if scanned == null {
+        return null
+    }
+    match scanned {
+        text::NumberText.Nan => return Value.number(f64.NAN)
+        text::NumberText.Canonical => return h->add_text(kind::NUMBER, true, s)
+        text::NumberText.Rewritten => return h->add_text(kind::NUMBER, false, s)
+    }
+}
+
+/// The number that a string is the text of, or null. Copies nothing.
+pub fn (h: Heap).number_in(v: Value) ?Value {
+    let scanned: ?text::NumberText = text::scan_number(h.text(v))
+    if scanned == null {
+        return null
+    }
+    var number: Value = v
+    number.kind = kind::NUMBER
+    match scanned {
+        text::NumberText.Nan => return Value.number(f64.NAN)
+        text::NumberText.Canonical => number.is_plain = true
+        text::NumberText.Rewritten => number.is_plain = false
+    }
+    return number
+}
+
+fn (v: Value).is_nan() bool {
+    return v.size == 0 && math::is_nan(f64.from_bits(v.at))
+}
+
+fn (h: mut Heap)->add_text(kind: u8, is_plain: bool, s: String) Value {
+    let at: usize = h.bytes.len()
+    h.bytes->append(s)
+    return Value{
+        kind: kind,
+        is_plain: is_plain,
+        is_lent: false,
+        is_part: false,
+        size: u32(s.len()),
+        at: u64(at),
+    }
+}
+
+fn text_in(all: String, v: Value) String in all {
+    return all[usize(v.at)..<v.end()]
+}

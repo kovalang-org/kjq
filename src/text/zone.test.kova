@@ -1,0 +1,62 @@
+import std::hex
+import std::testing
+
+fn (z: mut Zone)->show(time: []f64) String {
+    var out = ""
+    z->append_strftime(mut out, time, "%F %T %z %Z %s", true)
+    return out
+}
+
+test "spring gap and both readings of the repeated hour" {
+    var z: Zone = posix_zone("EST5EDT,M3.2.0,M11.1.0")
+    let repeated: [5]f64 = [2024.0, 10.0, 3.0, 1.0, 30.0]
+    testing::expect(z->show(repeated) == "2024-11-03 01:30:00 -0400 EDT 1730611800")
+    testing::expect(z->show([2024.0, 0.0, 1.0]) == "2024-01-01 00:00:00 -0500 EST 1704085200")
+    testing::expect(z->show(repeated) == "2024-11-03 01:30:00 -0500 EST 1730615400")
+    let skipped: [5]f64 = [2024.0, 2.0, 10.0, 2.0, 30.0]
+    testing::expect(z->show(skipped) == "2024-03-10 03:30:00 -0400 EDT 1710055800")
+    testing::expect(z->show(repeated) == "2024-11-03 01:30:00 -0400 EDT 1730611800")
+    testing::expect(list(z.localtime(1710053999.5)) == "2024 2 10 1 59 59.5 0 69")
+    testing::expect(list(z.localtime(1710054000.0)) == "2024 2 10 3 0 0 0 69")
+    testing::expect(list(z.localtime(-1.5)) == "1969 11 31 18 59 59.5 3 364")
+}
+
+test "negative daylight saving picks the earlier side of the spring gap" {
+    var z: Zone = posix_zone("IST-1GMT0,M10.5.0,M3.5.0/1")
+    testing::expect(
+        z->show([2024.0, 2.0, 31.0, 1.0, 30.0]) == "2024-03-31 00:30:00 +0000 GMT 1711845000",
+    )
+    testing::expect(
+        z->show([2024.0, 9.0, 27.0, 1.0, 30.0]) == "2024-10-27 01:30:00 +0000 GMT 1729992600",
+    )
+}
+
+test "%s is local even in strftime and strptime" {
+    var z: Zone = posix_zone("EST5EDT,M3.2.0,M11.1.0")
+    let parsed: ?ParsedTime = z.strptime("2540246400", "%s")
+    testing::expect(parsed != null && list(parsed.time) == "2050 5 30 20 0 0 4 180")
+    var out = ""
+    z->append_strftime(mut out, [2050.0, 6.0, 1.0], "%z %Z %s", false)
+    testing::expect(out == "+0000 GMT 2540264400")
+    testing::expect(!uses_epoch("%S %%s %F") && uses_epoch("%%%_s"))
+    testing::expect(z.strptime("9223372036854775807", "%s") == null)
+}
+
+test "64-bit TZif table, footer and damaged records" {
+    // One transition at -1, from -01 to +01. The 32-bit block is skipped.
+    let header: String = "TZif2${"\0".repeat(27)}"
+    let counts = String.from(try hex::decode("000000010000000200000008"))
+    let records = String.from(try hex::decode("01fffff1f0000000000e100004"))
+    let block: String = "${records}OLD\0NEW\0"
+    let first: String = "${header}${counts}${"\0".repeat(4)}${block}"
+    let second: String = "${header}${counts}${String.from(try hex::decode("ffffffffffffffff"))}"
+    let file: String = "${first}${second}${block}\nCET-1CEST,M3.5.0,M10.5.0/3\n"
+    let z: ?Zone = tzif(file)
+    testing::expect(z != null && z.local(-2) == -3602 && z.local(-1) == 3599)
+    testing::expect(z != null && list(z.localtime(2540246400.0)) == "2050 6 1 2 0 0 5 181")
+    for i in 0..<(first.len() + second.len() + block.len()) {
+        testing::expect(tzif(file[..<i]) == null)
+    }
+    testing::expect(tzif("${header}${String.from(try hex::decode("7fffffff"))}${counts}") == null)
+    testing::expect(tzif("${first}${second}x${block[1..]}") == null)
+}

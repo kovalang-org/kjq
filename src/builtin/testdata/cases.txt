@@ -1,0 +1,1107 @@
+_plus
+    [null,null,1.0]
+    1.0
+    [null,"a","b"]
+    "ab"
+    [null,[1],[2,[3]]]
+    [1,2,[3]]
+    [null,{"a":1,"b":2},{"b":3,"c":4}]
+    {"a":1,"b":3,"c":4}
+    [null,1,"a"]
+    error "number (1) and string (\"a\") cannot be added"
+    [null,{},[]]
+    error "object ({}) and array ([]) cannot be added"
+    [null,100000000000000000000001,1]
+    1e+23
+    [null,"ééééééééééééééééééééééééééééééééééé",[1,2,3,4,5,6,7,8,9,10,11,12,13]]
+    error "string (\"éééééééééééé...\") and array ([1,2,3,4,5,6,7,8,9,10,11,...]) cannot be added"
+    [null,"aaaaaaaaaaaaaaaaaaaaaaaaéb",{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa":1}]
+    error "string (\"aaaaaaaaaaaaaaaaaaaaaaaaéb\") and object ({\"aaaaaaaaaaaaaaaaaaaaaaa...}) cannot be added"
+_minus
+    [null,3,1.5]
+    1.5
+    [null,[1,2,1.0,[1],{"a":nan}],[1,[1]]]
+    [2,{"a":null}]
+    [null,"a","b"]
+    error "string (\"a\") and string (\"b\") cannot be subtracted"
+    [null,[nan],[nan]]
+    [null]
+_multiply
+    [null,2,3]
+    6
+    [null,"ab",2.9]
+    "abab"
+    [null,0.9,"ab"]
+    ""
+    [null,"ab",0]
+    ""
+    [null,"ab",-0.5]
+    null
+    [null,nan,"ab"]
+    null
+    [null,"ab",1e10]
+    error "Repeat string result too long"
+    [null,{"a":{"b":1,"c":{"d":1}},"e":1},{"a":{"c":{"f":2},"b":{}},"e":{"g":1}}]
+    {"a":{"b":{},"c":{"d":1,"f":2}},"e":{"g":1}}
+    [null,[],2]
+    error "array ([]) and number (2) cannot be multiplied"
+_divide
+    [null,1,3]
+    0.3333333333333333
+    [null,1,0]
+    error "number (1) and number (0) cannot be divided because the divisor is zero"
+    [null,"a,b,",","]
+    ["a","b",""]
+    [null,"","a"]
+    []
+    [null,"aé",""]
+    ["a","é"]
+    [null,{},1]
+    error "object ({}) and number (1) cannot be divided"
+_mod
+    [null,5,-2.9]
+    1
+    [null,-5,3]
+    -2
+    [null,5,0.9]
+    error "number (5) and number (0.9) cannot be divided (remainder) because the divisor is zero"
+    [null,nan,0]
+    null
+    [null,1e1000,7]
+    0
+    [null,-9223372036854775808,-1]
+    0
+    [null,5,1e1000]
+    5
+    [null,"a",1]
+    error "string (\"a\") and number (1) cannot be divided (remainder)"
+_negate
+    [1.0]
+    -1.0
+    [-1.50]
+    1.50
+    [0]
+    0
+    [-0]
+    0
+    [0.0]
+    0.0
+    [100000000000000000000000]
+    -100000000000000000000000
+    [1E-5]
+    -0.00001
+    [nan]
+    null
+    ["a"]
+    error "string (\"a\") cannot be negated"
+    [null]
+    error "null (null) cannot be negated"
+_equal
+    [null,1,1.0]
+    true
+    [null,100000000000000000000000,100000000000000000000001]
+    false
+    [null,{"a":1,"b":[2]},{"b":[2],"a":1.0}]
+    true
+    [null,{"a":1},{"b":1}]
+    false
+    [null,[nan],[nan]]
+    false
+    [null,0,-0]
+    true
+_less
+    [null,nan,nan]
+    true
+    [null,1,nan]
+    false
+    [null,{"a":2},{"b":1}]
+    true
+    [null,[1,2],[1]]
+    false
+    [null,"a","ab"]
+    true
+    [null,false,true]
+    true
+    [null,100000000000000000000000,100000000000000000000001]
+    true
+_sort_by_impl
+    [["a","b","c","d"],[[nan],[nan],[1],[nan]]]
+    ["a","b","d","c"]
+    [["a","b","c"],[[1,2],[1],[0,9]]]
+    ["c","b","a"]
+    [["a","b","c","d"],[["abcdefghij"],["abcdefghi"],["abcdefgh"],["abcdefgh\u0000"]]]
+    ["c","d","b","a"]
+    [[1,2,3,4],[[-0],[0],[-1],[-1.5]]]
+    [4,3,1,2]
+    [["a","b"],[[100000000000000000000001],[100000000000000000000000]]]
+    ["b","a"]
+    [[1],[]]
+    error "array ([1]) and array ([]) cannot be sorted, as they are not both arrays"
+    [1,2]
+    error "number (1) and number (2) cannot be sorted, as they are not both arrays"
+_group_by_impl
+    [[1,2,3,4,5],[[1],[0],[1.0],[nan],[nan]]]
+    [[4],[5],[2],[1,3]]
+    [[],[]]
+    []
+    [{},[]]
+    error "object ({}) and array ([]) cannot be sorted, as they are not both arrays"
+_unique_by_impl
+    [[1,2,3,4,5],[["b"],["a"],["b"],[null],[null]]]
+    [4,2,1]
+_min_by_impl
+    [[1,2,3],[[1],[0],[0]]]
+    2
+    [[],[]]
+    null
+    [[1],[]]
+    error "array ([1]) and array ([]) have wrong length"
+    [1,[]]
+    error "number (1) and array ([]) cannot be iterated over"
+_max_by_impl
+    [[1,2,3],[[1],[1],[0]]]
+    2
+index
+    [[1,2,3],1.7]
+    2
+    [[1,2,3],-1]
+    3
+    [[1,2,3],-1.9]
+    3
+    [[1,2,3],nan]
+    null
+    [[1,2,3],-0.5]
+    1
+    [[1,2,1,2],[1,2]]
+    [0,2]
+    [[1],[]]
+    []
+    [null,"a"]
+    null
+    [null,[1]]
+    error "Cannot index null with array ([1])"
+    [null,{"start":"a"}]
+    null
+    [{"a":1},"a"]
+    1
+    [{"a":1},0]
+    error "Cannot index object with number (0)"
+    ["abc",0]
+    error "Cannot index string with number (0)"
+    ["aébc",{"start":1,"end":-1}]
+    "éb"
+    [[1],{"start":0}]
+    error "Array/string slice indices must be integers"
+    [[1],{}]
+    error "Array/string slice indices must be integers"
+    [1,"a"]
+    error "Cannot index number with string (\"a\")"
+    [true,{"start":1,"end":2}]
+    error "Cannot index boolean with object ({\"start\":1,\"end\":2})"
+slice
+    [[1,2,3],1,null]
+    [2,3]
+    [[1,2,3],0.5,1.2]
+    [1,2]
+    [[1,2,3],1.2,1.1]
+    [2]
+    [[1,2,3],2.7,1.5]
+    []
+    [[1,2,3],nan,nan]
+    [1,2,3]
+    [[1,2,3],-9,-2]
+    [1]
+    ["aé😀b",-3,-1]
+    "é😀"
+    ["abc",9,10]
+    ""
+    [[1],"a",1]
+    error "Array/string slice indices must be integers"
+    [null,1,2]
+    null
+    [5,1,2]
+    error "Cannot index number with object ({\"start\":1,\"end\":2})"
+type/0
+    [nan]
+    "number"
+    [false]
+    "boolean"
+not/0
+    [null]
+    true
+    [0]
+    false
+length/0
+    [null]
+    0
+    [-1.50]
+    1.50
+    [-0.0]
+    0.0
+    ["aé😀"]
+    3
+    [{"a":1}]
+    1
+    [true]
+    error "boolean (true) has no length"
+    [1E1000]
+    1E+1000
+utf8bytelength/0
+    ["aé"]
+    3
+    [[1]]
+    error "array ([1]) only strings have UTF-8 byte length"
+keys/0
+    [{"b":1,"a":2,"é":3,"":4}]
+    ["","a","b","é"]
+    [[5,6]]
+    [0,1]
+    [null]
+    error "null (null) has no keys"
+keys_unsorted/0
+    [{"b":1,"a":2}]
+    ["b","a"]
+    ["a"]
+    error "string (\"a\") has no keys"
+has/1
+    [[1],0.9]
+    true
+    [[],-0.5]
+    false
+    [[1],-0.5]
+    true
+    [[1],-1]
+    false
+    [[1],nan]
+    false
+    [{"a":null},"a"]
+    true
+    [null,[]]
+    false
+    [{},0]
+    error "Cannot check whether object has a number key"
+    [[],"a"]
+    error "Cannot check whether array has a string key"
+    ["a",0]
+    error "Cannot check whether string has a number key"
+in/1
+    ["a",{"a":1}]
+    true
+contains/1
+    ["foobar","bar"]
+    true
+    ["a\u0000b","b"]
+    true
+    ["a",""]
+    true
+    [["foobar","baz"],["bar"]]
+    true
+    [{"a":[1,{"b":2,"c":3}],"d":1},{"a":[{"c":3}]}]
+    true
+    [{"a":1},{"b":1}]
+    false
+    [[[1,2],[3]],[[3],[2]]]
+    true
+    [[],[]]
+    true
+    [[],[1]]
+    false
+    [[1],[]]
+    true
+    [true,false]
+    error "boolean (true) and boolean (false) cannot have their containment checked"
+    [1,1.0]
+    true
+    [nan,nan]
+    false
+    [{},[]]
+    error "object ({}) and array ([]) cannot have their containment checked"
+    [[{"a":[1,2]},{"a":[3]}],[{"a":[1]},{"a":[2,3]}]]
+    false
+inside/1
+    ["bar","foobar"]
+    true
+add/0
+    [[]]
+    null
+    [[null,1,2.5]]
+    3.5
+    [["a","b","a"]]
+    "aba"
+    [{"a":[1],"b":[2]}]
+    [1,2]
+    [[{"a":1},{"a":2,"b":3}]]
+    {"a":2,"b":3}
+    [["a",1]]
+    error "string (\"a\") and number (1) cannot be added"
+    [null]
+    error "Cannot iterate over null (null)"
+any/0
+    [[null,false,0]]
+    true
+    [[]]
+    false
+    [{"a":true}]
+    true
+    [1]
+    error "Cannot iterate over number (1)"
+all/0
+    [[1,null]]
+    false
+    [[]]
+    true
+    ["a"]
+    error "Cannot iterate over string (\"a\")"
+flatten/0
+    [[1,[2,[3,[[]]],{"a":[4]}]]]
+    [1,2,3,{"a":[4]}]
+    [{"a":[1],"b":2}]
+    [1,2]
+    [5]
+    error "Cannot iterate over number (5)"
+flatten/1
+    [[1,[2,[3]]],1]
+    [1,2,[3]]
+    [[1,[2,[3]]],0]
+    [1,[2,[3]]]
+    [[1,[[[2]]]],0.5]
+    [1,2]
+    [[],-1]
+    error "flatten depth must not be negative"
+    [[],null]
+    error "flatten depth must not be negative"
+    [[1],"a"]
+    [1]
+    [[[1]],"a"]
+    error "string (\"a\") and number (1) cannot be subtracted"
+    [[[1]],nan]
+    error "flatten depth must not be negative"
+reverse/0
+    [[1,2,3]]
+    [3,2,1]
+    [""]
+    []
+    ["abc"]
+    error "Cannot index string with number (2)"
+    [null]
+    []
+    [0]
+    []
+    [-2]
+    error "Cannot index number with number (1)"
+    [0.5]
+    error "Cannot index number with number (-0.5)"
+    [nan]
+    error "Cannot index number with number (null)"
+    [{}]
+    []
+    [{"a":1}]
+    error "Cannot index object with number (0)"
+    [true]
+    error "boolean (true) has no length"
+transpose/0
+    [[[1],[2,3]]]
+    [[1,2],[null,3]]
+    [[]]
+    []
+    [[[1,2],null]]
+    [[1,null],[2,null]]
+    [[{},[]]]
+    []
+    [[{"a":1}]]
+    error "Cannot index object with number (0)"
+    [[1]]
+    error "Cannot index number with number (0)"
+    [["a"]]
+    error "Cannot index string with number (0)"
+    [[true]]
+    error "boolean (true) has no length"
+    [{"a":[1],"b":[2]}]
+    [[1,2]]
+    [1]
+    error "Cannot iterate over number (1)"
+    [[nan]]
+    error "Cannot index number with number (0)"
+    [[nan,1]]
+    error "Cannot index number with number (0)"
+    [[{},nan]]
+    []
+    [[nan,{}]]
+    []
+to_entries/0
+    [{"b":1,"a":[2]}]
+    [{"key":"b","value":1},{"key":"a","value":[2]}]
+    [[5]]
+    [{"key":0,"value":5}]
+    [null]
+    error "null (null) has no keys"
+from_entries/0
+    [[{"key":"a","value":1},{"k":1,"name":"b"},{"Name":"c","Value":2},{"key":false,"Key":"d","value":null,"Value":3},{"key":"a","value":4}]]
+    {"a":4,"b":null,"c":2,"d":null}
+    [{"x":{"key":"a"}}]
+    {"a":null}
+    [[{"key":1}]]
+    error "Cannot use number (1) as object key"
+    [[null]]
+    error "Cannot use null (null) as object key"
+    [[{"key":false}]]
+    error "Cannot use null (null) as object key"
+    [[1]]
+    error "Cannot index number with string (\"key\")"
+    [[[]]]
+    error "Cannot index array with string (\"key\")"
+    [1]
+    error "Cannot iterate over number (1)"
+tojson/0
+    [1.0]
+    "1.0"
+    [nan]
+    "null"
+    ["a\u007f\u0000é"]
+    "\"a\\u007f\\u0000é\""
+    [{"b":[1E1000]}]
+    "{\"b\":[1E+1000]}"
+tostring/0
+    ["a"]
+    "a"
+    [[1,"a"]]
+    "[1,\"a\"]"
+fromjson/0
+    ["[1,2.50,nan]"]
+    [1,2.50,null]
+    ["1 2"]
+    error "Unexpected extra JSON values (while parsing '1 2')"
+    [""]
+    error "Expected JSON value (while parsing '')"
+    ["{\"a\":"]
+    error "Unfinished JSON term at EOF at line 1, column 5 (while parsing '{\"a\":')"
+    ["{'a':1}"]
+    error "Invalid string literal; expected \", but got ' at line 1, column 5 (while parsing '{'a':1}')"
+    [1]
+    error "number (1) only strings can be parsed"
+tonumber/0
+    ["1.50"]
+    1.50
+    ["0x1"]
+    error "string (\"0x1\") cannot be parsed as a number"
+    [" 1"]
+    error "string (\" 1\") cannot be parsed as a number"
+    ["1 "]
+    error "string (\"1 \") cannot be parsed as a number"
+    ["nan"]
+    null
+    ["-5e2"]
+    -5E+2
+    [""]
+    error "string (\"\") cannot be parsed as a number"
+    ["1\u0000"]
+    error "string (\"1\\u0000\") cannot be parsed as a number"
+    [null]
+    error "null (null) cannot be parsed as a number"
+    [1.0]
+    1.0
+toboolean/0
+    ["true"]
+    true
+    ["false"]
+    false
+    [true]
+    true
+    ["True"]
+    error "string (\"True\") cannot be parsed as a boolean"
+    [1]
+    error "number (1) cannot be parsed as a boolean"
+    [null]
+    error "null (null) cannot be parsed as a boolean"
+error/0
+    [{"a":1}]
+    error {"a":1}
+    [null]
+    error null
+error/1
+    [1,"x"]
+    error "x"
+abs/0
+    [-1.50]
+    1.50
+    [-0]
+    -0
+    [nan]
+    null
+    ["a"]
+    "a"
+    [null]
+    error "null (null) cannot be negated"
+infinite/0
+    [1]
+    1.7976931348623157e+308
+isfinite/0
+    [nan]
+    true
+    [1e1000]
+    false
+    ["a"]
+    false
+isnormal/0
+    [0]
+    false
+    [5e-324]
+    false
+    [1]
+    true
+    [1e1000]
+    false
+    [null]
+    false
+isinfinite/0
+    [-1e1000]
+    true
+isnan/0
+    [nan]
+    true
+    [1]
+    false
+sort/0
+    [[nan,1,null,nan,"b",[],{"b":1},{"a":2},true,false,"a",[0],-1]]
+    [null,false,true,null,null,-1,1,"a","b",[],[0],{"a":2},{"b":1}]
+    [{"a":1}]
+    error "object ({\"a\":1}) cannot be sorted, as it is not an array"
+unique/0
+    [[3,1,3.0,"a",nan,nan,"a"]]
+    [null,null,1,3,"a"]
+    [1]
+    error "number (1) cannot be sorted, as it is not an array"
+min/0
+    [[3,nan,1]]
+    null
+    [[]]
+    null
+    [1]
+    error "number (1) and number (1) cannot be iterated over"
+    ["abc"]
+    error "string (\"abc\") and string (\"abc\") cannot be iterated over"
+max/0
+    [[3,nan]]
+    3
+    [{}]
+    error "object ({}) and object ({}) cannot be iterated over"
+bsearch/1
+    [[1,2,3],2]
+    1
+    [[1,2,3],0]
+    -1
+    [[1,2,3],2.5]
+    -3
+    [[],1]
+    -1
+    [{},1]
+    error "object ({}) cannot be searched from"
+getpath/1
+    [{"a":[1,{"b":2}]},["a",1,"b"]]
+    2
+    [null,["a",0,{"start":1,"end":2}]]
+    null
+    [{"a":1},["a","b"]]
+    error "Cannot index number with string (\"b\")"
+    [1,"a"]
+    error "Path must be specified as an array"
+    [1,[]]
+    1
+setpath/2
+    [null,["a",1,"b"],1]
+    {"a":[null,{"b":1}]}
+    [[1,2],[-1],9]
+    [1,9]
+    [[1],[-2,"a"],9]
+    error "Out of bounds negative array index"
+    [[1],[-2],9]
+    error "Out of bounds negative array index"
+    [[1,2,3,4],[{"start":1,"end":3}],["x"]]
+    [1,"x",4]
+    [[1,2],[{"start":1,"end":1}],["x","y","z"]]
+    [1,"x","y","z",2]
+    [[1,2,3],[{"start":1,"end":null},0],9]
+    [1,9,3]
+    [[1],[{"start":0,"end":1}],5]
+    error "A slice of an array can only be assigned another array"
+    ["ab",[{"start":0,"end":1}],"x"]
+    error "Cannot update string slices"
+    [[1],[nan],1]
+    error "Cannot set array element at NaN index"
+    [[1],[[1]],2]
+    error "Cannot update field at array index of array"
+    [[1],[600000000],1]
+    error "Array index too large"
+    [1,["a"],1]
+    error "Cannot index number with string (\"a\")"
+    [{"a":1},[0],1]
+    error "Cannot index object with number (0)"
+    [1,1,1]
+    error "Path must be specified as an array"
+    [5,[],{"a":1}]
+    {"a":1}
+    [null,[{"start":1,"end":2}],[1,2]]
+    [1,2]
+    [{"a":{"b":[1,2]},"c":1},["a","b",0],"x"]
+    {"a":{"b":["x",2]},"c":1}
+delpaths/1
+    [{"a":1,"b":2,"c":3},[["a"],["c"],["zz"]]]
+    {"b":2}
+    [{"a":1},[["a"],[1]]]
+    error "Cannot delete number field of object"
+    [{"a":1},[["a"]]]
+    {}
+    [{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"k10":10,"k11":11,"k12":12,"k13":13,"k14":14,"k15":15,"k16":16,"k17":17,"k18":18,"k19":19},[["k3"],["k19"],["k0"]]]
+    {"k1":1,"k2":2,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"k10":10,"k11":11,"k12":12,"k13":13,"k14":14,"k15":15,"k16":16,"k17":17,"k18":18}
+    [{"a":[1,2,{"b":1,"c":2}]},[["a",2,"b"],["a",0]]]
+    {"a":[2,{"c":2}]}
+    [[1],[["b"],[[1],{}]]]
+    error "Array/string slice indices must be integers"
+    [[0,1,2,3,4,5],[[0],[-1],[{"start":1,"end":3}],[2]]]
+    [3,4]
+    [{"a":{"b":1,"c":2},"d":[1,[2,3]]},[["a","b"],["d",1,0],["x","y"]]]
+    {"a":{"c":2},"d":[1,[3]]}
+    [{"a":1},[["a","b"]]]
+    error "Cannot delete fields from number"
+    [1,[]]
+    1
+    [1,[[]]]
+    null
+    [1,[1]]
+    error "Path must be specified as array, not number"
+    [1,1]
+    error "Paths must be specified as an array"
+    [[1],[["a"]]]
+    error "Cannot delete string element of array"
+    [{"a":1},[[0]]]
+    error "Cannot delete number field of object"
+    ["a",[[0]]]
+    error "Cannot delete fields from string"
+    [[1,2],[[-0.5]]]
+    [1,2]
+    [[1,2],[[-1.5]]]
+    [1]
+    [{"a":1},[["a"],["a","b"]]]
+    {}
+startswith/1
+    ["abc","ab"]
+    true
+    ["a",""]
+    true
+    ["a",1]
+    error "startswith() requires string inputs"
+endswith/1
+    ["abc","bc"]
+    true
+    ["a","ba"]
+    false
+    [1,"a"]
+    error "endswith() requires string inputs"
+ltrimstr/1
+    ["abcab","ab"]
+    "cab"
+    ["ab","x"]
+    "ab"
+    [1,"a"]
+    error "startswith() requires string inputs"
+rtrimstr/1
+    ["abcab","ab"]
+    "abc"
+    ["ab","ab"]
+    ""
+trimstr/1
+    ["abcab","ab"]
+    "c"
+    ["aba","ab"]
+    "a"
+    ["ab",null]
+    error "startswith() requires string inputs"
+trim/0
+    [" \t\u00a0é \n"]
+    "é"
+    ["  "]
+    ""
+    [1]
+    error "trim input must be a string"
+ltrim/0
+    ["  a "]
+    "a "
+rtrim/0
+    ["  a "]
+    "  a"
+split/1
+    ["a, b, ",", "]
+    ["a","b",""]
+    ["","a"]
+    []
+    ["aé",""]
+    ["a","é"]
+    [1,"a"]
+    error "split input and separator must be strings"
+join/1
+    [["a",1.0,null,true,false,"b"],","]
+    "a,1.0,,true,false,b"
+    [[],","]
+    ""
+    [["a"],1]
+    "a"
+    [["a","b"],1]
+    error "string (\"a\") and number (1) cannot be added"
+    [["a","b"],null]
+    "ab"
+    [["a",[1]],"-"]
+    error "string (\"a-\") and array ([1]) cannot be added"
+    [[{}],"-"]
+    error "string (\"\") and object ({}) cannot be added"
+    [{"x":"a","y":"b"},"-"]
+    "a-b"
+    [1,"-"]
+    error "Cannot iterate over number (1)"
+explode/0
+    ["aé😀"]
+    [97,233,128512]
+    [1]
+    error "explode input must be a string"
+implode/0
+    [[97,233,128512]]
+    "aé😀"
+    [[55296,1114112,-1,97.9]]
+    "���a"
+    [["a"]]
+    error "string (\"a\") can't be imploded, unicode codepoint needs to be numeric"
+    [[nan]]
+    error "number (null) can't be imploded, unicode codepoint needs to be numeric"
+    [1]
+    error "implode input must be an array"
+ascii_downcase/0
+    ["ABCé É"]
+    "abcé É"
+    [1]
+    error "explode input must be a string"
+ascii_upcase/0
+    ["abcé É"]
+    "ABCé É"
+indices/1
+    ["a,b, cd, efg",", "]
+    [3,7]
+    ["éaéa","a"]
+    [1,3]
+    ["aaa","aa"]
+    [0,1]
+    ["a",""]
+    []
+    [[0,1,2,1,3,1],1]
+    [1,3,5]
+    [[0,1,2,1,2],[1,2]]
+    [1,3]
+    [[[1]],[1]]
+    []
+    [null,1]
+    null
+    ["abc",{"start":1,"end":2}]
+    "b"
+    [{"a":[5]},"a"]
+    [5]
+    ["a",1]
+    error "Cannot index string with number (1)"
+index/1
+    ["abcb","b"]
+    1
+    ["a","x"]
+    null
+    [null,"a"]
+    null
+    [{"a":1},"a"]
+    error "Cannot index number with number (0)"
+rindex/1
+    ["abcb","b"]
+    3
+    ["a","x"]
+    null
+    [null,"a"]
+    null
+    [{"a":1},"a"]
+    error "Cannot index number with object ({\"start\":-1,\"end\":null})"
+format/1
+    [1,"text"]
+    "1"
+    [1,"nope"]
+    error "nope is not a valid format"
+    [1,2]
+    error "number (2) is not a valid format"
+@csv
+    [[1,"a\"b",null,true,nan,1.50]]
+    "1,\"a\"\"b\",,true,,1.50"
+    [[[1]]]
+    error "array ([1]) is not valid in a csv row"
+    [1]
+    error "number (1) cannot be csv-formatted, only array"
+@tsv
+    [["a\tb\\\n\r",null,false]]
+    "a\\tb\\\\\\n\\r\t\tfalse"
+    ["a"]
+    error "string (\"a\") cannot be tsv-formatted, only array"
+@html
+    ["<&'\">"]
+    "&lt;&amp;&apos;&quot;&gt;"
+    [["<"]]
+    "[&quot;&lt;&quot;]"
+@uri
+    ["aé -_.~/"]
+    "a%C3%A9%20-_.~%2F"
+@urid
+    ["%C3%A9+%41"]
+    "é+A"
+    ["%C3"]
+    error "string (\"%C3\") is not a valid uri encoding"
+    ["%4"]
+    error "string (\"%4\") is not a valid uri encoding"
+@sh
+    ["it's"]
+    "'it'\\''s'"
+    [[1,null,nan,"a b"]]
+    "1 null null 'a b'"
+    [[[1]]]
+    error "array ([1]) can not be escaped for shell"
+    [{}]
+    error "object ({}) can not be escaped for shell"
+@base64
+    ["aé"]
+    "YcOp"
+    [[1]]
+    "WzFd"
+@base64d
+    ["YWI="]
+    "ab"
+    ["YWJj"]
+    "abc"
+    ["Y"]
+    error "string (\"Y\") trailing base64 byte found"
+    ["!!"]
+    error "string (\"!!\") is not valid base64 data"
+    ["//8="]
+    "��"
+gmtime/0
+    [1425599621.678]
+    [2015,2,5,23,53,41.67799997329712,4,63]
+    [-1]
+    [1969,11,31,23,59,59,3,364]
+    ["a"]
+    error "gmtime() requires numeric inputs"
+    [1e1000]
+    error "error converting number of seconds since epoch to datetime"
+mktime/0
+    [[2.5]]
+    -62072611200
+    [[2015,2,5,23,51,47,4,63]]
+    1425599507
+    [[1969,11,31,23,59,59]]
+    error "invalid gmtime representation"
+    [[1969,11,31,23,59,58]]
+    error "mktime not supported on this platform"
+    [[2015]]
+    1419984000
+    [["a"]]
+    error "mktime requires parsed datetime inputs"
+    [1]
+    error "mktime requires array inputs"
+strftime/1
+    [1425599621,"%A, %B %d, %Y"]
+    "Thursday, March 05, 2015"
+    [[2015,2,5,23,51,47,4,63],"%Y-%m-%dT%H:%M:%SZ"]
+    "2015-03-05T23:51:47Z"
+    [["a"],"%Y"]
+    error "strftime/1 requires parsed datetime inputs"
+    [1,2]
+    error "strftime/1 requires a string format"
+    ["a","%Y"]
+    error "strftime/1 requires parsed datetime inputs"
+strptime/1
+    ["2015-03-05T23:51:47Z","%Y-%m-%dT%H:%M:%SZ"]
+    [2015,2,5,23,51,47,4,63]
+    ["10:20 rest","%H:%M"]
+    [1900,0,0,10,20,0,8,367," rest"]
+    ["a","%Y"]
+    error "date \"a\" does not match format \"%Y\""
+    [1,"%Y"]
+    error "strptime/1 requires string inputs and arguments"
+todate/0
+    [1425599621.9]
+    "2015-03-05T23:53:41Z"
+    ["a"]
+    error "strftime/1 requires parsed datetime inputs"
+fromdate/0
+    ["2015-03-05T23:51:47Z"]
+    1425599507
+    ["x"]
+    error "date \"x\" does not match format \"%Y-%m-%dT%H:%M:%SZ\""
+frexp/0
+    [8]
+    [0.5,4]
+    [0]
+    [0,0]
+    [5e-324]
+    [0.5,-1073]
+    [1e1000]
+    [1.7976931348623157e+308,0]
+    [nan]
+    [null,0]
+    [-3.5]
+    [-0.875,2]
+modf/0
+    [3.25]
+    [0.25,3]
+    [-3.25]
+    [-0.25,-3]
+    [-1e1000]
+    [-0,-1.7976931348623157e+308]
+    [nan]
+    [null,null]
+lgamma_r/0
+    [-0.5]
+    [1.2655121234846454,-1]
+    [0.5]
+    [0.5723649429247001,1]
+    [-1.5]
+    [0.8600470153764809,1]
+    ["a"]
+    error "string (\"a\") number required"
+significand/0
+    [10]
+    1.25
+    [0]
+    0
+    [5e-324]
+    1
+logb/0
+    [0]
+    -1.7976931348623157e+308
+    [10]
+    3
+    [0.1]
+    -4
+round/0
+    [2.5]
+    3
+    [-2.5]
+    -3
+nearbyint/0
+    [2.5]
+    2
+    [3.5]
+    4
+fabs/0
+    [-1.0]
+    1
+    ["a"]
+    error "string (\"a\") number required"
+gamma/0
+    [1]
+    0
+    [0]
+    1.7976931348623157e+308
+    [-1]
+    1.7976931348623157e+308
+    [5]
+    3.1780538303479458
+tgamma/0
+    [5]
+    24
+    [0]
+    1.7976931348623157e+308
+    [-1]
+    null
+    [200]
+    1.7976931348623157e+308
+pow/2
+    [null,2,10]
+    1024
+    [null,"a",1]
+    error "string (\"a\") number required"
+    [null,1,[]]
+    error "array ([]) number required"
+fmin/2
+    [null,nan,1]
+    1
+    [null,1,2]
+    1
+fmax/2
+    [null,1,nan]
+    1
+    [null,1,2]
+    2
+fdim/2
+    [null,3,1]
+    2
+    [null,1,3]
+    0
+    [null,nan,1]
+    null
+drem/2
+    [null,5,3]
+    -1
+    [null,-5,2]
+    -1
+    [null,1,0]
+    null
+    [null,1e1000,1]
+    null
+    [null,3,2]
+    -1
+ldexp/2
+    [null,1,10]
+    1024
+    [null,1,-1074]
+    5e-324
+    [null,3,-1075]
+    1e-323
+    [null,1,1e10]
+    0
+    [null,1,nan]
+    0
+    [null,1.9,2.9]
+    7.6
+scalbln/2
+    [null,1.5,3.9]
+    12
+    [null,1.5,1e10]
+    1.7976931348623157e+308
+    [null,1.5,1e300]
+    0
+scalb/2
+    [null,1,1e300]
+    1.7976931348623157e+308
+    [null,1,0.5]
+    null
+    [null,1,3]
+    8
+    [null,1,1e1000]
+    1.7976931348623157e+308
+nextafter/2
+    [null,0,1]
+    5e-324
+    [null,1,2]
+    1.0000000000000002
+    [null,-1,0]
+    -0.9999999999999999
+    [null,1,1]
+    1
+    [null,1,nan]
+    null
+fma/3
+    [null,2,3,4]
+    10
+    [null,1,2,"a"]
+    error "string (\"a\") number required"
+yn/2
+    [null,0,0]
+    -1.7976931348623157e+308
+    [null,2,-1]
+    null
+jn/2
+    [null,nan,1]
+    null
+    [null,2,0]
+    0
+    [null,3,nan]
+    null

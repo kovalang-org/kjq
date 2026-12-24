@@ -1,0 +1,371 @@
+import kjq::kind
+import kjq::value
+import std::math
+import std::utf8
+
+fn type_of(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    return h->string(v.type_name())
+}
+
+fn is_falsy(_: value::Heap, v: value::Value) bool {
+    return !v.is_truthy()
+}
+
+pub fn length_of(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    match v.kind {
+        NULL_KIND => return value::Value.number(0.0)
+        FALSE_KIND, TRUE_KIND => return type_error(mut h, v, "has no length")
+        NUMBER_KIND => {
+            if v.len() > 0 {
+                return unsigned(h, v)
+            }
+            let size = value::Value.number(math::abs(h.number(v)))
+            if v.is_written() {
+                return size.written()
+            }
+            return size
+        }
+        STRING_KIND => return value::Value.number(f64(utf8::count(h.text(v))))
+        _ => return value::Value.number(f64(v.len()))
+    }
+}
+
+fn byte_length(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    if v.kind != kind::STRING {
+        return type_error(mut h, v, "only strings have UTF-8 byte length")
+    }
+    return value::Value.number(f64(v.len()))
+}
+
+fn sorted_keys(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    if v.kind != kind::OBJECT {
+        return try keys_in_order(mut h, v)
+    }
+    return h->keys_in(v, h.sorted_members(v))
+}
+
+fn keys_in_order(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    if v.kind == kind::OBJECT {
+        return h->keys_in(v, h.members(v))
+    }
+    if v.kind != kind::ARRAY {
+        return type_error(mut h, v, "has no keys")
+    }
+    var numbers = List<value::Value>.new()
+    for i in 0..<v.len() {
+        numbers->push(value::Value.number(f64(i)))
+    }
+    return h->array(numbers)
+}
+
+fn is_container(v: value::Value) bool {
+    return v.kind == kind::ARRAY || v.kind == kind::OBJECT
+}
+
+fn check_iterable(h: mut value::Heap, v: value::Value) !Raised {
+    if !is_container(v) {
+        return not_iterable(mut h, v)
+    }
+}
+
+// What `.[]` gives as number `i`.
+fn child(h: value::Heap, v: value::Value, i: usize) value::Value {
+    if v.kind == kind::OBJECT {
+        return h.member_at(v, i)
+    }
+    return h.item(v, i)
+}
+
+fn is_in(h: mut value::Heap, v: value::Value, container: value::Value) value::Value!Raised {
+    return try has(mut h, container, v)
+}
+
+fn is_inside(h: mut value::Heap, v: value::Value, container: value::Value) value::Value!Raised {
+    return try contains(mut h, container, v)
+}
+
+// `add`
+fn add_all(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    try check_iterable(mut h, v)
+    var total: value::Value = value::NULL
+    for i in 0..<v.len() {
+        total = try add(mut h, total, child(h, v, i))
+    }
+    return total
+}
+
+fn any_true(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    return try has_child(mut h, v, true)
+}
+
+fn all_true(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    let found: value::Value = try has_child(mut h, v, false)
+    return value::Value.boolean(!found.is_truthy())
+}
+
+fn has_child(h: mut value::Heap, v: value::Value, is_truthy: bool) value::Value!Raised {
+    try check_iterable(mut h, v)
+    for i in 0..<v.len() {
+        if child(h, v, i).is_truthy() == is_truthy {
+            return value::TRUE
+        }
+    }
+    return value::FALSE
+}
+
+fn flatten(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    return try flatten_to(mut h, v, value::Value.number(f64.INF))
+}
+
+// An array being flattened.
+struct Nested {
+    v: value::Value,
+    next: usize,
+}
+
+fn flatten_to(h: mut value::Heap, v: value::Value, depth: value::Value) value::Value!Raised {
+    if try compare(mut h, depth, value::Value.number(0.0)) < 0 {
+        return raise(mut h, "flatten depth must not be negative")
+    }
+    try check_iterable(mut h, v)
+    var flat = List<value::Value>.new()
+    var open = List<Nested>.from([Nested{ v: v, next: 0 }])
+    for open.len() > 0 {
+        let top: mut Nested = mut open[open.len() - 1]
+        if top.next == top.v.len() {
+            open->pop()
+            continue
+        }
+        let item: value::Value = child(h, top.v, top.next)
+        top.next += 1
+        if item.kind != kind::ARRAY {
+            flat->push(item)
+            continue
+        }
+        if depth.kind != kind::NUMBER {
+            return pair_error(mut h, depth, value::Value.number(1.0), "cannot be subtracted")
+        }
+        if h.number(depth) == f64(open.len() - 1) {
+            flat->push(item)
+        } else {
+            open->push(Nested{ v: item, next: 0 })
+        }
+    }
+    return h->array(flat)
+}
+
+fn reverse(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    if v.kind != kind::ARRAY {
+        // As jq's `[.[length - 1 - range(0; length)]]`: an error for all that isn't empty.
+        let size: value::Value = try length_of(mut h, v)
+        if h.number(size) <= 0.0 {
+            return value::EMPTY_ARRAY
+        }
+        return try index(mut h, v, value::Value.number(h.number(size) - 1.0))
+    }
+    var items = List<value::Value>.new()
+    items->reserve(v.len())
+    for i in (0..<v.len()).reversed() {
+        items->push(h.item(v, i))
+    }
+    return h->array(items)
+}
+
+fn transpose(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    try check_iterable(mut h, v)
+    var width: f64 = 0.0
+    for i in 0..<v.len() {
+        let size: value::Value = try length_of(mut h, child(h, v, i))
+        // jq's `max`, to which NaN is below every number.
+        if i == 0 || (!(h.number(size) <= width) && !math::is_nan(h.number(size))) {
+            width = h.number(size)
+        }
+    }
+    var columns = List<value::Value>.new()
+    var column = List<value::Value>.new()
+    // A NaN is the length of a number, so indexing fails on the first turn.
+    for !(f64(columns.len()) >= width) {
+        column->clear()
+        let at: value::Value = value::Value.number(f64(columns.len()))
+        for i in 0..<v.len() {
+            column->push(try index(mut h, child(h, v, i), at))
+        }
+        columns->push(h->array(column))
+    }
+    return h->array(columns)
+}
+
+fn to_entries(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    if !is_container(v) {
+        return type_error(mut h, v, "has no keys")
+    }
+    let key: value::Value = h->string("key")
+    let name: value::Value = h->string("value")
+    var entries = List<value::Value>.new()
+    entries->reserve(v.len())
+    if v.kind == kind::OBJECT {
+        for cell in h.members(v) {
+            let at = usize(cell)
+            var pairs: [4]value::Value = [key, h.key_in(v, at), name, h.member_in(v, at)]
+            entries->push(h->object(mut pairs))
+        }
+        return h->array(entries)
+    }
+    for i in 0..<v.len() {
+        var pairs: [4]value::Value = [key, value::Value.number(f64(i)), name, h.item(v, i)]
+        entries->push(h->object(mut pairs))
+    }
+    return h->array(entries)
+}
+
+fn from_entries(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    try check_iterable(mut h, v)
+    var pairs = List<value::Value>.new()
+    for i in 0..<v.len() {
+        let entry: value::Value = child(h, v, i)
+        if entry.kind != kind::OBJECT && entry.kind != kind::NULL {
+            let name: value::Value = h->string("key")
+            return index(mut h, entry, name).error ?? Raised{ value: value::NULL }
+        }
+        var key: value::Value = value::NULL
+        for name in ["key", "Key", "name", "Name"] {
+            key = h.member(entry, name) ?? value::NULL
+            if key.is_truthy() {
+                break
+            }
+        }
+        if key.kind != kind::STRING {
+            return complaint(mut h, "Cannot use %v as object key", [key], "")
+        }
+        pairs->push(key)
+        let item: ?value::Value = h.member(entry, "value")
+        pairs->push(item ?? (h.member(entry, "Value") ?? value::NULL))
+    }
+    return h->object(mut pairs)
+}
+
+fn to_json(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    return h->json(v)
+}
+
+/// `tostring`, and what a string's `\( )` makes of a value.
+pub fn to_string(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    if v.kind == kind::STRING {
+        return v
+    }
+    return try to_json(mut h, v)
+}
+
+fn from_json(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    if v.kind != kind::STRING {
+        return type_error(mut h, v, "only strings can be parsed")
+    }
+    let source: String = h.text(v).clone()
+    let read: value::Value!value::JsonError = h->read_text(source)
+    if read.error != null {
+        return raise(mut h, "${read.error}")
+    }
+    return read
+}
+
+fn to_number(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    if v.kind == kind::NUMBER {
+        return v
+    }
+    if v.kind == kind::STRING {
+        let number: ?value::Value = h.number_in(v)
+        if number != null {
+            return number
+        }
+    }
+    return type_error(mut h, v, "cannot be parsed as a number")
+}
+
+fn to_boolean(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    match v.kind {
+        FALSE_KIND, TRUE_KIND => return v
+        STRING_KIND => {
+            if h.text(v) == "true" {
+                return value::TRUE
+            }
+            if h.text(v) == "false" {
+                return value::FALSE
+            }
+        }
+        _ => {}
+    }
+    return type_error(mut h, v, "cannot be parsed as a boolean")
+}
+
+fn error_of_input(_: mut value::Heap, v: value::Value) value::Value!Raised {
+    return Raised{ value: v }
+}
+
+fn error_of(_: mut value::Heap, _: value::Value, message: value::Value) value::Value!Raised {
+    return Raised{ value: message }
+}
+
+fn absolute(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    if try compare(mut h, v, value::Value.number(0.0)) < 0 {
+        return try negate(mut h, v)
+    }
+    return v
+}
+
+fn infinite(_: mut value::Heap, _: value::Value) value::Value!Raised {
+    return value::Value.number(f64.INF)
+}
+
+fn nan(_: mut value::Heap, _: value::Value) value::Value!Raised {
+    return value::Value.number(f64.NAN)
+}
+
+fn have_literals(_: mut value::Heap, _: value::Value) value::Value!Raised {
+    return value::TRUE
+}
+
+fn is_infinite(h: value::Heap, v: value::Value) bool {
+    return v.kind == kind::NUMBER && math::is_inf(h.number(v))
+}
+
+fn is_nan(h: value::Heap, v: value::Value) bool {
+    return v.kind == kind::NUMBER && math::is_nan(h.number(v))
+}
+
+// As jq defines it: a NaN is finite.
+fn is_finite(h: value::Heap, v: value::Value) bool {
+    return v.kind == kind::NUMBER && !math::is_inf(h.number(v))
+}
+
+fn is_normal(h: value::Heap, v: value::Value) bool {
+    if v.kind != kind::NUMBER {
+        return false
+    }
+    let size: f64 = math::abs(h.number(v))
+    return size >= 2.2250738585072014e-308 && size <= f64.MAX
+}
+
+fn number_pair(h: mut value::Heap, x: f64, y: f64) value::Value {
+    return h->array([value::Value.number(x), value::Value.number(y)])
+}
+
+fn frexp(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    let x: Split = split_number(try number_in(mut h, v))
+    return number_pair(mut h, x.part, x.power)
+}
+
+fn modf(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    let x: f64 = try number_in(mut h, v)
+    let rest: f64
+    if math::is_inf(x) {
+        rest = 0.0
+    } else {
+        rest = x - math::trunc(x)
+    }
+    return number_pair(mut h, math::copysign(rest, x), math::trunc(x))
+}
+
+fn lgamma_r(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    let x: f64 = try number_in(mut h, v)
+    return number_pair(mut h, lgamma(x), gamma_sign(x))
+}

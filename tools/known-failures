@@ -1,0 +1,2 @@
+onig.test:128  gsub("(?=u)"; "u")
+shtest

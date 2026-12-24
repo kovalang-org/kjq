@@ -1,0 +1,195 @@
+import kjq::builtin
+import kjq::kind
+import kjq::value
+import std
+import std::stderr
+import std::time
+
+// The built-ins with one result that need more than their arguments, which are in `kept` from
+// `base` on.
+fn (m: mut Machine)->call_native(
+    id: u32,
+    base: usize,
+    input: Value,
+    tracks: bool,
+    io: std::Io,
+) Value!Stop {
+    let argument: Value
+    if m.kept.len() > base {
+        argument = m.kept[base]
+    } else {
+        argument = NULL
+    }
+    if id >= REGEX_FUNCTIONS {
+        let flags: ?Value
+        if m.kept.len() > base + 1 {
+            flags = m.kept[base + 1]
+        } else {
+            flags = null
+        }
+        let function: builtin::RegexFunction = m.searches[usize(id - REGEX_FUNCTIONS)]
+        return try m->search(function, input, argument, flags)
+    }
+    match id {
+        GETPATH => return try m->get_path(input, argument, tracks)
+        INPUT => {
+            let v: ?Value = try m->next_input(io)
+            if v == null {
+                return m->raise("break")
+            }
+            return v
+        }
+        DEBUG => {
+            if m.is_embedded {
+                return input
+            }
+            var style: value::Style = m.output.style
+            style.is_compact = true
+            let name: Value = m.heap->string("DEBUG:")
+            let message: Value = m.heap->array([name, input.lent()])
+            var line = ""
+            m.heap.write_in_colors(mut line, message, style, m.output.colors)
+            stderr::print("${line}\n", io)
+            return input
+        }
+        STDERR => {
+            if !m.is_embedded {
+                stderr::print(m.shown(input), io)
+            }
+            return input
+        }
+        INPUT_FILENAME => {
+            if m.inputs.name == null {
+                return NULL
+            }
+            return m.heap->string(m.inputs.name)
+        }
+        INPUT_LINE_NUMBER => return Value.number(f64(m.inputs->lines_read()))
+        NOW => {
+            let now: std::Timestamp = time::now(io)
+            return Value.number(f64(now.unix_seconds()) + f64(now.subsecond() / 1us) / 1e6)
+        }
+        HALT => {
+            m.halted = Halt{ .. }
+            return Stop.Halted
+        }
+        HALT_ERROR => {
+            if argument.kind != kind::NUMBER {
+                return m->raise(
+                    "${builtin::described(m.heap, input)} halt_error/1: number required",
+                )
+            }
+            let number: f64 = m.heap.number(argument)
+            // What doesn't fit C's `int` becomes its least.
+            let status: i32
+            if number > -2147483649.0 && number < 2147483648.0 {
+                status = i32(number)
+            } else {
+                status = i32.MIN
+            }
+            m.halted = Halt{ status: status, message: input }
+            return Stop.Halted
+        }
+        BUILTINS => {
+            let start: usize = m.kept.len()
+            for name in NAMES.split(" ") {
+                m.kept->push(m.heap->string(name))
+            }
+            return m.heap->array(m.kept[start..])
+        }
+        SEARCH_LIST => {
+            let start: usize = m.kept.len()
+            for path in m.library_paths {
+                m.kept->push(m.heap->string(path))
+            }
+            return m.heap->array(m.kept[start..])
+        }
+        PROGRAM_ORIGIN => return m.heap->string(m.program_origin)
+        JQ_ORIGIN => return m.heap->string(m.jq_origin)
+        MODULE_META => return try m->module_meta(input, io)
+        _ => {}
+    }
+    let result: Value!builtin::Raised
+    match id {
+        LOCALTIME => result = m.clock->localtime(mut m.heap, input, m.is_embedded, io)
+        STRFTIME, STRFLOCALTIME => {
+            result = m.clock->format_time(
+                mut m.heap,
+                input,
+                argument,
+                id == STRFLOCALTIME,
+                m.is_embedded,
+                io,
+            )
+        }
+        STRPTIME => result = m.clock->parse_time(mut m.heap, input, argument, m.is_embedded, io)
+        SORT_BY => result = builtin::sort_by(mut m.heap, input, argument)
+        GROUP_BY => result = builtin::group_by(mut m.heap, input, argument)
+        UNIQUE_BY => result = builtin::unique_by(mut m.heap, input, argument)
+        MIN_BY => result = builtin::min_by(mut m.heap, input, argument)
+        MAX_BY => result = builtin::max_by(mut m.heap, input, argument)
+        _ => panic("unknown built-in")
+    }
+    if result.error != null {
+        return m->fail(result.error)
+    }
+    return result
+}
+
+fn (m: mut Machine)->search(
+    function: builtin::RegexFunction,
+    input: Value,
+    pattern: Value,
+    flags: ?Value,
+) Value!Stop {
+    let found: Value!builtin::Raised = m.regexes->call(function, mut m.heap, input, pattern, flags)
+    if found.error != null {
+        return m->fail(found.error)
+    }
+    return found
+}
+
+// `sub` and `gsub`: the results in an array. Those of the replacement, too, are arrays, one for each
+// match.
+fn (m: mut Machine)->substitute(
+    function: builtin::RegexFunction,
+    arguments: u32,
+    frame: u32,
+    input: Value,
+    io: std::Io,
+) Value!Stop {
+    let pattern: Value = try m->one(m.program.list(arguments)[0], frame, input.lent(), false, io)
+    let flags: Value = try m->one(m.program.list(arguments)[1], frame, input.lent(), false, io)
+    let replacement: u32 = m.program.list(arguments)[2]
+    let base: usize = m.kept.len()
+    m.kept->push(m.heap->keep(try m->search(function, input.lent(), pattern, flags)))
+    var made = builtin::Replaced.new()
+    var mark: value::Mark = m.heap->mark()
+    for i in 0..<(m.kept[base].len() / 2) {
+        let captures: Value = m.heap.item(m.kept[base], 2 * i + 1)
+        let results: Value = try m->collect(replacement, frame, captures.lent(), io)
+        var list = List<Value>.new()
+        for j in 0..<results.len() {
+            list->push(m.heap.item(results, j))
+        }
+        let gap: Value = m.heap.item(m.kept[base], 2 * i)
+        let added: !builtin::Raised = made->add(mut m.heap, gap, list)
+        if added.error != null {
+            return m->fail(added.error)
+        }
+        m.heap->release(mut mark, mut m.kept)
+    }
+    let rest: Value = m.heap.item(m.kept[base], m.kept[base].len() - 1)
+    m.kept->keep_first(base)
+    return made.finish(mut m.heap, input, rest)
+}
+
+/// A string as it is, anything else as JSON on one line.
+pub fn (m: Machine).shown(v: Value) String {
+    if v.kind == kind::STRING {
+        return m.heap.text(v).clone()
+    }
+    var out = ""
+    m.heap.write(mut out, v, value::COMPACT)
+    return out
+}

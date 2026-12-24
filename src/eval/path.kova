@@ -1,0 +1,573 @@
+import kjq::builtin
+import kjq::kind
+import kjq::query
+import kjq::value
+import std
+
+fn (m: mut Machine)->check_path(v: Value) !Stop {
+    if !v.is_same(m.at) {
+        let shown: String = builtin::brief(m.heap, v)
+        return m->raise("Invalid path expression with result ${shown}")
+    }
+}
+
+// `path(f)` for an `f` that has one result at most.
+fn (m: mut Machine)->path_of(f: u32, frame: u32, input: Value, io: std::Io) Value!Stop {
+    let trail: Trail = m.trail()
+    m.at = input.lent()
+    let end: Value!Stop = m->one(f, frame, input.lent(), true, io)
+    if end.error != null {
+        m->go_back(trail)
+        return end.error
+    }
+    try m->check_path(end)
+    let path: Value = m.heap->array(m.path[trail.length..])
+    m->go_back(trail)
+    return path
+}
+
+fn (m: mut Machine)->paths_of(f: u32, frame: u32, input: Value, next: u32, io: std::Io) !Stop {
+    let trail: Trail = m.trail()
+    m.at = input.lent()
+    let rest = Rest{ step: Step.Path{ from: u32(trail.length) }, next: next, input: trail.at, .. }
+    let ended: !Stop = m->run_with(f, frame, input.lent(), true, rest, io)
+    m->go_back(trail)
+    if ended.error != null {
+        return ended.error
+    }
+}
+
+// Goes on with the path that starts at `from`; `at` is where that started.
+fn (m: mut Machine)->end_path(from: usize, at: Value, end: Value, next: u32, io: std::Io) !Stop {
+    try m->check_path(end)
+    let end_at: Value = m.at
+    let path: Value = m.heap->array(m.path[from..])
+    // What comes next may be part of a path itself, which goes on from there.
+    m->go_back(Trail{ length: from, at: at })
+    try m->emit(next, path.lent(), io)
+    for i in 0..<path.len() {
+        m.path->push(m.heap.item(path, i))
+    }
+    m.at = end_at
+}
+
+// `getpath(p)`, which is a path itself.
+fn (m: mut Machine)->get_path(v: Value, path: Value, tracks: bool) Value!Stop {
+    if tracks {
+        try m->check_path(v)
+    }
+    let found: Value!builtin::Raised = builtin::get_path(mut m.heap, v, path)
+    if found.error != null {
+        return m->fail(found.error)
+    }
+    if tracks {
+        for i in 0..<path.len() {
+            m.path->push(m.heap.item(path, i))
+        }
+        m.at = found.lent()
+        return found.lent()
+    }
+    return found
+}
+
+struct Level {
+    container: Value,
+    next: usize,
+}
+
+// `..`: the value, then all in it, each before what is in it.
+fn (m: mut Machine)->recurse(v: Value, tracks: bool, next: u32, io: std::Io) !Stop {
+    let trail: Trail = m.trail()
+    if tracks && !v.is_same(m.at) {
+        try m->emit(next, v, io)
+        return try m->each(v, true, true, next, io)
+    }
+    var mark: value::Mark = m.heap->mark()
+    try m->emit(next, v.lent(), io)
+    var open = List<Level>.from([Level{ container: v, next: 0 }])
+    for open.len() > 0 {
+        let depth: usize = open.len() - 1
+        let level: Level = open[depth]
+        if (
+            (level.container.kind != kind::ARRAY && level.container.kind != kind::OBJECT)
+            || level.next == level.container.len()
+        ) {
+            open->pop()
+            continue
+        }
+        open[depth].next += 1
+        let item: Value = m.child(level.container, level.next)
+        if tracks {
+            m.path->keep_first(trail.length + depth)
+            m->go_to(m.child_key(level.container, level.next), item)
+        }
+        try m->emit(next, item, io)
+        m.heap->release(mut mark, mut m.kept)
+        open->push(Level{ container: item, next: 0 })
+    }
+    if tracks {
+        m->go_back(trail)
+    }
+}
+
+fn is_open(v: Value) bool {
+    return v.is_container() && v.len() > 0
+}
+
+// `tostream`: `[path, leaf]` for each value with nothing in it, and `[path]` of the last item where
+// an array or object ends.
+fn (m: mut Machine)->stream(v: Value, next: u32, io: std::Io) !Stop {
+    if !is_open(v) {
+        try m->emit(next, m.heap->array([value::EMPTY_ARRAY, v]), io)
+        return
+    }
+    var mark: value::Mark = m.heap->mark()
+    // The path of the last event, then the steps to where it is.
+    let last: usize = m.kept.len()
+    m.kept->push(NULL)
+    let base: usize = m.kept.len()
+    var open = List<Level>.from([Level{ container: v.lent(), next: 0 }])
+    for open.len() > 0 {
+        let depth: usize = open.len()
+        let level: Level = open[depth - 1]
+        if level.next == level.container.len() {
+            open->pop()
+            m.kept->keep_first(base + depth)
+            // It begins as the last one does.
+            m.kept[last] = m.heap->slice(m.kept[last].lent(), 0, depth)
+            try m->emit(next, m.heap->array([m.kept[last].lent()]), io)
+        } else {
+            open[depth - 1].next += 1
+            m.kept->keep_first(base + depth - 1)
+            m.kept->push(m.child_key(level.container, level.next))
+            let item: Value = m.child(level.container, level.next)
+            if is_open(item) {
+                open->push(Level{ container: item, next: 0 })
+                continue
+            }
+            m.kept[last] = m.heap->array(m.kept[base..])
+            try m->emit(next, m.heap->array([m.kept[last].lent(), item]), io)
+        }
+        m.heap->release(mut mark, mut m.kept)
+    }
+    m.kept->keep_first(last)
+}
+
+// `fromstream(f)`: each value whose events, as `tostream` gives them, are among the results of `f`.
+fn (m: mut Machine)->from_stream(
+    events: u32,
+    frame: u32,
+    input: Value,
+    tracks: bool,
+    next: u32,
+    io: std::Io,
+) !Stop {
+    // What has come of the current value.
+    let state: usize = m.kept.len()
+    m.kept->push(NULL)
+    let rest = Rest{ step: Step.Event{ place: u32(state) }, next: next, tracks: tracks, .. }
+    try m->run_with(events, frame, input, false, rest, io)
+    m.kept->keep_first(state)
+}
+
+fn (m: mut Machine)->take_event(
+    state: usize,
+    event: Value,
+    tracks: bool,
+    next: u32,
+    io: std::Io,
+) !Stop {
+    if !(try m->add_event(state, event)) {
+        return
+    }
+    let whole: Value = m.kept[state]
+    m.kept[state] = NULL
+    if tracks {
+        // For jq it comes from an object of its own, which is no path.
+        let x: Value = m.heap->string("x")
+        let e: Value = m.heap->string("e")
+        var members: [4]Value = [x, whole, e, value::TRUE]
+        let holder: Value = m.heap->object(mut members)
+        try m->look(holder, x, true, false)
+    }
+    try m->emit(next, whole, io)
+}
+
+fn (m: mut Machine)->length(v: Value) f64!Stop {
+    let length: Value!builtin::Raised = builtin::length_of(mut m.heap, v)
+    if length.error != null {
+        return m->fail(length.error)
+    }
+    return m.heap.number(length)
+}
+
+// Whether the value is complete.
+fn (m: mut Machine)->add_event(state: usize, event: Value) bool!Stop {
+    let count: f64 = try m->length(event)
+    let path: Value = try m->look(event, Value.number(0.0), false, false)
+    let steps: f64 = try m->length(path)
+    if count != 2.0 {
+        return steps == 1.0
+    }
+    let whole: Value = m.kept[state]
+    m.kept[state] = NULL
+    let changed: Value!builtin::Raised
+    if path.kind == kind::NULL {
+        changed = m.heap.item(event, 1).lent()
+    } else if path.kind == kind::ARRAY {
+        changed = builtin::set_path(mut m.heap, whole, path, m.heap.item(event, 1).lent())
+    } else {
+        let start: Value = m.heap->array([m.heap->string("x")])
+        changed = builtin::add(mut m.heap, start, path)
+    }
+    if changed.error != null {
+        return m->fail(changed.error)
+    }
+    m.kept[state] = m.heap->keep(changed)
+    return steps == 0.0
+}
+
+// What an assignment does with the value at each path.
+enum Change {
+    // `=`
+    Set {
+        value: Value,
+    },
+    // `|=`
+    Apply {
+        filter: u32,
+    },
+    // `+=` and the like.
+    Operate {
+        operator: query::Operator,
+        value: Value,
+    },
+    // `//=`
+    Default {
+        value: Value,
+    },
+}
+
+// The input with the change made at each path of `f`.
+fn (m: mut Machine)->edit(
+    f: u32,
+    change: Change,
+    frame: u32,
+    input: Value,
+    tracks: bool,
+    io: std::Io,
+) Value!Stop {
+    let trail: Trail = m.trail()
+    // The value so far, and an array of the paths to be deleted at the end.
+    let state: usize = m.kept.len()
+    let is_single: bool = m.is_single(f, frame)
+    m.kept->push(NULL)
+    m.kept->push(value::EMPTY_ARRAY)
+    m.at = input.lent()
+    if is_single {
+        let end: Value!Stop = m->one(f, frame, input.lent(), true, io)
+        if end.error != null {
+            if end.error != Stop.None {
+                return end.error
+            }
+            m.kept[state] = input
+        } else {
+            try m->check_path(end)
+            // Nothing looks at the input any more, so it may be changed where it is.
+            m.kept[state] = input
+            try m->change_at(trail.length, state, change, frame, io)
+        }
+    } else if m.is_all_items(f) && input.is_container() {
+        m.kept[state] = input
+        try m->edit_items(trail.length, state, change, frame, io)
+    } else {
+        try m->edit_all(f, trail, state, change, frame, input, io)
+    }
+    m->go_back(trail)
+    let changed: Value = m.kept[state]
+    let doomed: Value = m.kept[state + 1]
+    m.kept->keep_first(state)
+    if tracks {
+        match change {
+            Change.Set => {}
+            // What jq defines these by looks into a value of its own here, which is an error at once.
+            _ => try m->look(m.heap->array([changed, doomed]), Value.number(0.0), true, false)
+        }
+    }
+    if doomed.len() == 0 {
+        return changed
+    }
+    let left: Value!builtin::Raised = builtin::delete_paths(mut m.heap, changed, doomed)
+    if left.error != null {
+        return m->fail(left.error)
+    }
+    return left
+}
+
+fn (m: Machine).is_all_items(f: u32) bool {
+    let node: Node = m.program.nodes[usize(f)]
+    match node {
+        Node.Iterate => return node.of == query::IDENTITY
+        _ => return false
+    }
+}
+
+// As `edit_all` for `.[]`, whose paths needn't be found first: no change moves an item.
+fn (m: mut Machine)->edit_items(
+    from: usize,
+    state: usize,
+    change: Change,
+    frame: u32,
+    io: std::Io,
+) !Stop {
+    var mark: value::Mark = m.heap->mark()
+    for i in 0..<m.kept[state].len() {
+        m.path->keep_first(from)
+        m.path->push(m.child_key(m.kept[state], i))
+        try m->change_at(from, state, change, frame, io)
+        m.heap->release(mut mark, mut m.kept)
+    }
+}
+
+// What `edit_all` finds paths for. `from` is where they start in `Machine.path`; `state` and `paths`
+// are places in `Machine.kept`, and after `paths` stands whether changes have been made.
+struct Edit {
+    from: usize,
+    state: usize,
+    paths: usize,
+    change: Change,
+    // How many paths are gathered before the changes are made.
+    most: usize,
+}
+
+// How many paths are found before the changes at them are made.
+const MANY_PATHS: usize = 1000
+
+// Up to `MANY_PATHS` paths are all found first, and then the input itself is changed. Of more, the
+// changes are made in between, to a copy, while the search goes on in the input as it was. If a
+// filter that makes the change could read or print, each path has its turn, as in jq.
+fn (m: mut Machine)->edit_all(
+    f: u32,
+    trail: Trail,
+    state: usize,
+    change: Change,
+    frame: u32,
+    input: Value,
+    io: std::Io,
+) !Stop {
+    var most: usize = MANY_PATHS
+    match change {
+        Change.Apply => {
+            if m.reads_or_prints {
+                most = 1
+            }
+        }
+        _ => {}
+    }
+    let paths: usize = m.kept.len()
+    m.kept->push(value::EMPTY_ARRAY)
+    // Whether changes have been made.
+    let is_begun: usize = m.kept.len()
+    m.kept->push(value::FALSE)
+    let edit: usize = m.edits.len()
+    m.edits->push(
+        Edit{ from: trail.length, state: state, paths: paths, change: change, most: most },
+    )
+    let rest = Rest{
+        step: Step.Edit{ edit: u32(edit) },
+        next: 0,
+        frame: frame,
+        input: input.lent(),
+        ..
+    }
+    let ended: !Stop = m->run_with(f, frame, input.lent(), true, rest, io)
+    m.edits->keep_first(edit)
+    if ended.error != null && ended.error != Stop.Raised {
+        return ended.error
+    }
+    // `raised` may still have an error from before, long released.
+    let raised: Value
+    if ended.error != null {
+        raised = m.raised
+    } else {
+        raised = NULL
+    }
+    m.kept->push(raised)
+    if !m.kept[is_begun].is_truthy() {
+        if ended.error == null {
+            m.kept[state] = input
+        } else {
+            // The error may be the input or a part of it.
+            m.kept[state] = m.heap->keep(input.lent())
+        }
+    }
+    try m->change_each(paths, trail.length, state, change, frame, io)
+    if ended.error != null {
+        // The changes before it may have failed first, as in jq.
+        m.raised = m.kept[is_begun + 1]
+        return ended.error
+    }
+    m.kept->keep_first(paths)
+}
+
+fn (m: mut Machine)->edit_found(
+    id: usize,
+    end: Value,
+    frame: u32,
+    input: Value,
+    io: std::Io,
+) !Stop {
+    let edit: Edit = m.edits[id]
+    try m->check_path(end)
+    let path: Value = m.heap->array(m.path[edit.from..])
+    let list: Value = m.kept[edit.paths]
+    m.kept[edit.paths] = NULL
+    m.kept[edit.paths] = m.heap->push(list, path)
+    if m.kept[edit.paths].len() == edit.most {
+        if !m.kept[edit.paths + 1].is_truthy() {
+            m.kept[edit.paths + 1] = value::TRUE
+            m.kept[edit.state] = m.heap->keep(input)
+        }
+        // This leaves `path` as it is: the last is the one just found.
+        let at: Value = m.at
+        try m->change_each(edit.paths, edit.from, edit.state, edit.change, frame, io)
+        m.at = at
+    }
+}
+
+// Makes the change at each path in `kept[paths]`, and empties that.
+fn (m: mut Machine)->change_each(
+    paths: usize,
+    from: usize,
+    state: usize,
+    change: Change,
+    frame: u32,
+    io: std::Io,
+) !Stop {
+    let list: usize = m.kept.len()
+    m.kept->push(m.kept[paths])
+    m.kept[paths] = value::EMPTY_ARRAY
+    var mark: value::Mark = m.heap->mark()
+    for i in 0..<m.kept[list].len() {
+        m.path->keep_first(from)
+        let path: Value = m.heap.item(m.kept[list], i)
+        for j in 0..<path.len() {
+            m.path->push(m.heap.item(path, j))
+        }
+        try m->change_at(from, state, change, frame, io)
+        m.heap->release(mut mark, mut m.kept)
+    }
+    m.kept->keep_first(list)
+}
+
+// Makes the change to `kept[state]` at the path that starts at `from` in `path`.
+fn (m: mut Machine)->change_at(
+    from: usize,
+    state: usize,
+    change: Change,
+    frame: u32,
+    io: std::Io,
+) !Stop {
+    let end: usize = m.path.len()
+    let base: usize = m.kept.len()
+    var v: Value = m.kept[state]
+    m.kept[state] = NULL
+    // The first step to a place that can be read, but not set.
+    var refused: ?usize = null
+    // The way down: each container without the next, so that all can be changed where they are.
+    for i in from..<end {
+        var next: Value!builtin::Raised = builtin::take(mut m.heap, v, m.path[i])
+        if next.error != null {
+            // An error of the change comes before that of setting its result.
+            refused = refused ?? i
+            next = builtin::index(mut m.heap, v.lent(), m.path[i])
+        }
+        if next.error != null {
+            return m->fail(next.error)
+        }
+        m.kept->push(v)
+        v = next
+    }
+    var is_empty = false
+    match change {
+        Change.Set => v = change.value.lent()
+        Change.Operate => v = try m->operate(change.operator, v, change.value.lent())
+        Change.Default => {
+            if !v.is_truthy() {
+                v = change.value.lent()
+            }
+        }
+        Change.Apply => {
+            let old: Value = m.heap->keep(v.lent())
+            let new: Value!Stop = m->first(change.filter, frame, old.lent(), false, io)
+            if new.error == null {
+                v = new
+            } else if new.error == Stop.None {
+                is_empty = true
+                v = old
+                let path: Value = m.heap->array(m.path[from..<end])
+                m.kept[state + 1] = m.heap->push(m.kept[state + 1], path)
+            } else {
+                return new.error
+            }
+        }
+    }
+    if refused != null && !is_empty {
+        let ended: Value!builtin::Raised = builtin::take(
+            mut m.heap,
+            m.kept[base + refused - from],
+            m.path[refused],
+        )
+        if ended.error != null {
+            return m->fail(ended.error)
+        }
+    }
+    for i in (from..<end).reversed() {
+        let container: Value = m.kept[base + i - from]
+        if is_empty && (v.kind == kind::NULL || !container.is_container()) {
+            // Nothing was taken out of it, or null, which stays in its place.
+            v = container
+            continue
+        }
+        let changed: Value!builtin::Raised = builtin::set(mut m.heap, container, m.path[i], v)
+        if changed.error != null {
+            return m->fail(changed.error)
+        }
+        v = changed
+    }
+    m.kept->keep_first(base)
+    m.kept[state] = m.heap->keep(v)
+}
+
+// An assignment for one of the results of its value.
+fn (m: mut Machine)->edit_with(
+    id: u32,
+    result: Value,
+    frame: u32,
+    input: Value,
+    tracks: bool,
+    next: u32,
+    io: std::Io,
+) !Stop {
+    let v: Value = m.heap->keep(result)
+    let path: u32
+    let change: Change
+    let node: Node = m.program.nodes[usize(id)]
+    match node {
+        Node.Assign => {
+            path = node.path
+            change = Change.Set{ value: v }
+        }
+        Node.Update => {
+            path = node.path
+            change = Change.Operate{ operator: node.operator, value: v }
+        }
+        Node.UpdateAlternative => {
+            path = node.path
+            change = Change.Default{ value: v }
+        }
+        _ => panic("not an assignment")
+    }
+    let edited: Value = try m->edit(path, change, frame, input, tracks, io)
+    try m->emit(next, edited, io)
+}

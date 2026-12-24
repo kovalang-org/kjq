@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Measure jq-like programs on real filters and inputs, relative to jq (needs tools/fetch-upstream.sh --measure).
+
+Runs each filter of tools/filters on its inputs: first to compare the output with jq's and count instructions (where Linux's
+`perf` can), then --runs times for processor time, user and system, the programs taking turns. The totals are geometric
+means of the ratios to jq. Instructions hardly change on a busy machine; compare processor times only from one machine.
+
+To add a filter: put it in tools/filters and add its line to FILTERS.
+
+  tools/measure                                  jq, bjq if it is built, and kova-out/release/kjq
+  tools/measure --filter pretty,field --runs 0   only instructions of two filters
+  tools/measure old=/tmp/kjq new=kova-out/release/kjq
+A program that fails on a filter, or doesn't write what jq does, has no figures for it.
+Exit status: 0, 1 if that happened, 2 can't run.
+"""
+
+import sys
+sys.dont_write_bytecode = True
+
+import argparse
+import hashlib
+import math
+import os
+import resource
+import shutil
+import statistics
+import subprocess
+import tempfile
+from pathlib import Path
+import oracle
+
+FILTERS = {  # tools/filters/NAME.jq: options and inputs, files of upstream/inputs
+    "pretty": "glaciers.geojson strings.json",
+    "field": "-r events.ndjson",
+    "select": "-r events.ndjson",
+    "construct": "openapi.json",
+    "group": "-s events.ndjson",
+    "numbers": "-c glaciers.geojson",
+    "refs": "-r openapi.json",
+    "walk": "-c openapi.json",
+    "strings": "-r strings.json",
+    "json": "events.ndjson",
+    "regex": "-r events.ndjson",
+    "program": "-n -r events.ndjson",
+    "join": "-c openapi.json",
+}
+STARTS = 50  # runs of `-n 1` for the time of one start
+SECONDS = 300
+FOLDER = Path(__file__).resolve().parent / "filters"
+INPUTS = oracle.UPSTREAM / "inputs"
+
+
+def command(program, name):
+    options = [word for word in FILTERS[name].split() if word.startswith("-")]
+    inputs = [str(INPUTS / word) for word in FILTERS[name].split() if not word.startswith("-")]
+    return [*program, *options, "-f", str(FOLDER / f"{name}.jq"), *inputs]
+
+
+def compared(arguments, perf):
+    """(digest of the output or None, billions of instructions or None, why it failed)."""
+    with tempfile.TemporaryDirectory() as directory:
+        counts, output = Path(directory) / "counts", Path(directory) / "output"
+        if perf:
+            arguments = [perf, "stat", "-x", ",", "-e", "instructions:u", "-o", str(counts), "--", *arguments]
+        with output.open("wb") as file:
+            done = subprocess.run(arguments, stdin=subprocess.DEVNULL, stdout=file, stderr=subprocess.PIPE,
+                                  env=oracle.ENVIRONMENT)
+        if done.returncode or done.stderr:  # perf ends with 0 when the program is killed, and names the signal here
+            return None, None, f"exit status {done.returncode}: {oracle.visible(done.stderr, 200)}"
+        count = None
+        if perf:
+            # A line for each kind of core.
+            fields = [line.split(",")[0] for line in counts.read_text().split("\n")]
+            count = sum(int(field) for field in fields if field.isdigit()) / 1e9 or None
+        with output.open("rb") as file:
+            return hashlib.file_digest(file, "sha256").digest(), count, ""
+
+
+def processor_seconds(arguments):
+    nothing = [(os.POSIX_SPAWN_OPEN, n, os.devnull, os.O_RDWR, 0) for n in range(3)]
+    pid = os.posix_spawn(arguments[0], arguments, oracle.ENVIRONMENT, file_actions=nothing)
+    _, status, used = os.wait4(pid, 0)
+    return None if status else used.ru_utime + used.ru_stime
+
+
+def table(title, names, cells, digits):
+    """A Markdown table: a row for each filter, each cell with its ratio to jq's; then the geometric means."""
+    print(f"\n| {title} | " + " | ".join(names) + " |\n|---|" + "--:|" * len(names))
+    ratios = {name: [] for name in names}
+    for row, values in cells.items():
+        shown = []
+        for name in names:
+            value = values.get(name)
+            if value is None:
+                shown.append("–")
+                continue
+            ratio = value / values["jq"] if values.get("jq") else None
+            if ratio:
+                ratios[name].append(ratio)
+            shown.append(f"{value:.{digits}f}" + (f" ({ratio:.2f})" if ratio and name != "jq" else ""))
+        print(f"| {row} | " + " | ".join(shown) + " |")
+    whole = {name: math.exp(statistics.fmean(map(math.log, found))) for name, found in ratios.items() if len(found) == len(cells)}
+    print("| **relative to jq** | " + " | ".join(f"**{whole[name]:.3f}**" if name in whole else "–" for name in names) + " |")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("programs", nargs="*", metavar="[NAME=]PROGRAM", help="programs to measure beside jq")
+    parser.add_argument("--jq", default=str(oracle.JQ), help="the program to compare with (default: the one tools/fetch-upstream.sh builds)")
+    parser.add_argument("--filter", metavar="NAMES", help="only these, with commas between")
+    parser.add_argument("--runs", type=int, default=3, help="timed runs, of which the median counts (default: 3)")
+    parser.add_argument("--cpu", type=int, help="run on this processor alone (Linux)")
+    args = parser.parse_args()
+    chosen = args.filter.split(",") if args.filter else list(FILTERS)
+    if unknown := set(chosen) - FILTERS.keys():
+        oracle.fail_usage(f"no filter {', '.join(sorted(unknown))}; there are {', '.join(FILTERS)}")
+    if missing := {word for name in chosen for word in FILTERS[name].split() if not word.startswith("-") and not (INPUTS / word).exists()}:
+        oracle.fail_usage(f"no {', '.join(sorted(missing))} in upstream/inputs; run tools/fetch-upstream.sh --measure")
+    programs = {"jq": oracle.program(args.jq)}
+    bjq = oracle.UPSTREAM / "bjq/bjq"
+    for text in args.programs or [*([str(bjq)] if bjq.exists() else []), str(oracle.KJQ)]:
+        name, equals, path = text.partition("=")
+        name, path = (name, path) if equals else (Path(oracle.shlex.split(text)[0]).name, text)
+        if name in programs:
+            oracle.fail_usage(f"two programs called {name}; name them: NAME=PROGRAM")
+        programs[name] = oracle.program(path)
+    if args.cpu is not None:
+        os.sched_setaffinity(0, {args.cpu})
+    resource.setrlimit(resource.RLIMIT_CPU, (SECONDS, resource.getrlimit(resource.RLIMIT_CPU)[1]))  # inherited
+    perf = shutil.which("perf")
+    if perf and compared([*programs["jq"], "-n", "1"], perf)[1] is None:
+        perf = None
+    if not perf:
+        print("no `perf` that counts instructions here: processor time only")
+
+    problems, instructions, digests = [], {}, {}
+    for name in chosen:
+        instructions[name] = {}
+        for label, program in programs.items():
+            digest, count, why = compared(command(program, name), perf)
+            digests[label] = digest
+            if digest is None or digest != digests["jq"]:
+                problems.append(f"{label} on {name}: {why or 'not the output of jq'}")
+            else:  # the cost of a wrong answer says nothing
+                instructions[name][label] = count
+    if perf:
+        table("instructions, G", programs, instructions, 3)
+
+    if args.runs > 0:
+        load = os.getloadavg()[0]
+        runs = {name: {label: [] for label in programs} for name in [*chosen, "one start, ms"]}
+        for turn in range(args.runs):
+            for name in chosen:
+                # In turns and in both directions, so that a busy minute hits all of them.
+                for label in list(programs)[::-1 if turn % 2 else 1]:
+                    if label in instructions[name]:
+                        runs[name][label].append(processor_seconds(command(programs[label], name)))
+            for label, program in programs.items():
+                times = [processor_seconds([*program, "-n", "1"]) for _ in range(STARTS)]
+                runs["one start, ms"][label].append(None if None in times else 1000 * statistics.fmean(times))
+        medians = {name: {label: None if not values or None in values else statistics.median(values) for label, values in row.items()}
+                   for name, row in runs.items()}
+        problems += [f"{label} on {name}: failed in a timed run" for name, row in runs.items() for label, values in row.items() if None in values]
+        starts = medians.pop("one start, ms")
+        table("processor time, s", programs, medians, 3)
+        print("| one start (`-n 1`), ms | " + " | ".join(f"{starts[label]:.2f}" if starts[label] else "–" for label in programs) + " |")
+        print(f"\nmedian of {args.runs}; load {load:.1f} before, {os.getloadavg()[0]:.1f} after")
+    if problems:
+        print("\nNOT AS JQ:\n  " + "\n  ".join(problems))
+    sys.exit(1 if problems else 0)
+
+
+if __name__ == "__main__":
+    main()

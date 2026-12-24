@@ -1,0 +1,425 @@
+import std
+import std::ascii
+import std::math
+
+// Numbers as text. jq reads a number into decNumber, at any size, and keeps it so until arithmetic
+// needs an `f64`: here such a literal stays the text it was, and these functions say what that means.
+
+/// What `scan_number` made of a text that is a number.
+pub enum NumberText implements std::Equality {
+    /// `nan` in any case: jq's `nan`, no literal.
+    Nan,
+    /// jq prints the literal as it is written.
+    Canonical,
+    /// jq prints the literal in another way, that of `append_literal`: `1e3` is `1E+3`.
+    Rewritten,
+}
+
+/// Whether jq takes `text`, all of it, for a number, in a filter, in JSON or in `tonumber`. That is
+/// more than JSON allows: `+1`, `.5`, `5.`, `007`, `Infinity` and `nan` are numbers too.
+pub fn scan_number(text: String) ?NumberText {
+    if text.len() > 0 && plain_number_end(text, 0) == text.len() {
+        return NumberText.Canonical
+    }
+    let d: ?Decimal = Decimal.scan(text)
+    if d == null {
+        return null
+    }
+    match d.kind {
+        DecimalKind.Nan => return NumberText.Nan
+        DecimalKind.Infinite => return NumberText.Rewritten
+        DecimalKind.Finite => {
+            if d.is_canonical {
+                return NumberText.Canonical
+            }
+            return NumberText.Rewritten
+        }
+    }
+}
+
+/// Where a number ends that starts at `from` and is written as most are, which jq prints as it is: digits,
+/// perhaps with a `-` before and a fraction after them, without zeros that say nothing. `from` if there is
+/// none.
+pub fn plain_number_end(text: []u8, from: usize) usize {
+    let first: usize = from + usize(u8(from < text.len() && text[from] == '-'))
+    var end: usize = first
+    for end < text.len() && text[end] -% '0' < 10 {
+        end += 1
+    }
+    if end == first || (text[first] == '0' && end > first + 1) {
+        return from
+    }
+    if end == text.len() || text[end] != '.' {
+        return end
+    }
+    let point: usize = end
+    end += 1
+    for end < text.len() && text[end] -% '0' < 10 {
+        end += 1
+    }
+    // Many zeros after `0.` are written another way.
+    if end == point + 1 || (text[first] == '0' && text[point + 1] == '0') {
+        return from
+    }
+    return end
+}
+
+/// Appends a literal that `scan_number` takes, as jq prints it.
+pub fn append_literal(out: mut String, text: String) {
+    let d: Decimal = Decimal.of(text)
+    match d.kind {
+        DecimalKind.Nan => {
+            out->append("null")
+            return
+        }
+        DecimalKind.Infinite => {
+            append_number(mut out, d.infinity())
+            return
+        }
+        DecimalKind.Finite => {}
+    }
+    if d.is_canonical {
+        out->append(text)
+        return
+    }
+    if d.negative {
+        out->append("-")
+    }
+    // How many digits go before the point.
+    var whole: i64 = i64(d.digits) + d.exponent
+    let scientific: bool = d.exponent > 0 || whole < -5
+    if scientific {
+        whole = 1
+    } else if whole <= 0 {
+        out->append("0.")
+        for _ in whole..<0 {
+            out->append("0")
+        }
+    }
+    var written: i64 = 0
+    for b in text[d.first..=d.last].bytes() {
+        if b == '.' {
+            continue
+        }
+        if written == whole && written > 0 {
+            out->append(".")
+        }
+        out->push(b)
+        written += 1
+    }
+    if scientific {
+        let power: i64 = d.power()
+        if power < 0 {
+            out->append("E${power}")
+        } else {
+            out->append("E+${power}")
+        }
+    }
+}
+
+/// The `f64` jq computes with for a literal that `scan_number` takes.
+pub fn literal_to_f64(text: String) f64 {
+    // Up to 17 digits: the nearest `f64`. A short text has no more, whatever else is in it.
+    if text.len() <= 17 {
+        let x: ?f64 = f64.parse(text)
+        if x != null {
+            return x
+        }
+    }
+    let d: Decimal = Decimal.of(text)
+    match d.kind {
+        DecimalKind.Nan => return f64.NAN
+        DecimalKind.Infinite => return d.infinity()
+        DecimalKind.Finite => {}
+    }
+    if d.digits <= 17 {
+        let x: ?f64 = f64.parse(text)
+        if x != null {
+            return x
+        }
+    }
+    // jq rounds to 17 digits first, which can end in another `f64` than rounding once.
+    var digits: u64 = 0
+    var count: usize = 0
+    var rounding: u8 = '0'
+    var exact = true
+    for b in text[d.first..=d.last].bytes() {
+        if b == '.' {
+            continue
+        }
+        if count < 17 {
+            digits = digits * 10 + u64(b - '0')
+        } else if count == 17 {
+            rounding = b
+        } else if b != '0' {
+            exact = false
+            break
+        }
+        count += 1
+    }
+    if rounding > '5' || (rounding == '5' && (!exact || digits % 2 == 1)) {
+        digits += 1
+    }
+    var exponent: i64 = d.exponent
+    if d.digits > 17 {
+        exponent += i64(d.digits - 17)
+    }
+    let size: f64 = f64.parse("${digits}e${exponent}") ?? f64.INF
+    if d.negative {
+        return -size
+    }
+    return size
+}
+
+/// Compares two literals that `scan_number` takes, neither of them `nan`, by every digit they have:
+/// below 0 if `a` is less than `b`, 0 if they are equal.
+pub fn compare_literals(a: String, b: String) i32 {
+    let x: Decimal = Decimal.of(a)
+    let y: Decimal = Decimal.of(b)
+    let sign: i32 = x.sign(a)
+    let other_sign: i32 = y.sign(b)
+    if sign != other_sign {
+        return sign - other_sign
+    }
+    if sign == 0 {
+        return 0
+    }
+    if x.power() != y.power() {
+        if x.power() < y.power() {
+            return -sign
+        }
+        return sign
+    }
+    var i: usize = x.first
+    var j: usize = y.first
+    for i <= x.last || j <= y.last {
+        let digit: u8 = digit_at(a, mut i, x.last)
+        let other: u8 = digit_at(b, mut j, y.last)
+        if digit != other {
+            if digit < other {
+                return -sign
+            }
+            return sign
+        }
+    }
+    return 0
+}
+
+/// Appends a computed number as jq prints it: the fewest digits that read back as `x`, `null` for a
+/// NaN, the largest `f64` for an infinity.
+pub fn append_number(out: mut String, x: f64) {
+    let size: f64 = math::abs(x)
+    if size < 9007199254740992.0 && size != 0.0 && math::trunc(x) == x {
+        out->append("${i64(x)}")
+        return
+    }
+    if size == 0.0 || (size >= 1e-4 && size < 1e16) {
+        out->append("${x:no_dot_zero}")
+        return
+    }
+    if math::is_nan(x) {
+        out->append("null")
+        return
+    }
+    if x < 0.0 {
+        out->append("-")
+    }
+    let text = "${math::min(size, f64.MAX):e}"
+    let e: usize = text.index_of("e") ?? text.len()
+    let exponent: i64 = i64.parse(text[(e + 1)..]) ?? 0
+    let digits: String = text[..<e].replace_all(".", "")
+    let zeros: i64 = exponent + 1 - i64(digits.len())
+    if size < 1.0 || zeros > 15 {
+        out->append(text[..<e])
+        out->append("e${exponent:+03}")
+        return
+    }
+    out->append(digits)
+    for _ in 0..<zeros {
+        out->append("0")
+    }
+}
+
+enum DecimalKind implements std::Equality {
+    Nan,
+    Infinite,
+    Finite,
+}
+
+// decNumber's limits as jq sets them: the largest power of ten a number may have, past which it is
+// infinite, and the smallest its last digit may have. jq rounds what lies below the smallest; here
+// the number moves up to it.
+const MAX_POWER: i64 = 999999999
+const MIN_EXPONENT: i64 = -1147483646
+
+// The parts of a number's text. The number is its digits, read as an integer, times ten to the
+// `exponent`.
+struct Decimal {
+    kind: DecimalKind,
+    negative: bool,
+    // The first digit that isn't a leading zero, or the last zero of a zero, and the last digit. A
+    // point may lie between them.
+    first: usize = 0,
+    last: usize = 0,
+    // How many digits there are from `first` to `last`.
+    digits: usize = 0,
+    exponent: i64 = 0,
+    is_canonical: bool = false,
+}
+
+fn Decimal.of(text: String) Decimal {
+    return Decimal.scan(text) ?? Decimal{ kind: DecimalKind.Nan, negative: false, .. }
+}
+
+fn Decimal.scan(text: String) ?Decimal {
+    let len: usize = text.len()
+    let has_sign: bool = len > 0 && (text[0] == '-' || text[0] == '+')
+    let negative: bool = has_sign && text[0] == '-'
+    var first = usize(u8(has_sign))
+    let whole: usize = skip_digits(text, first) - first
+    var end: usize = first + whole
+    let fraction: usize
+    let has_point: bool = end < len && text[end] == '.'
+    if has_point {
+        fraction = skip_digits(text, end + 1) - end - 1
+        end += 1 + fraction
+    } else {
+        fraction = 0
+    }
+    var digits: usize = whole + fraction
+    if digits == 0 {
+        if has_point {
+            return null
+        }
+        return Decimal.scan_word(text[first..], negative)
+    }
+    var last: usize = end - 1
+    if has_point && fraction == 0 {
+        last -= 1
+    }
+    var exponent: i64 = 0
+    let has_exponent: bool = end < len
+    if has_exponent {
+        let written: ?i64 = scan_exponent(text[end..])
+        if written == null {
+            return null
+        }
+        exponent = written
+    }
+    exponent = math::max(exponent - i64(fraction), MIN_EXPONENT)
+    var is_canonical: bool = (
+        !has_exponent
+        && (negative || !has_sign)
+        && whole > 0
+        && (whole == 1 || text[first] != '0')
+        && (fraction > 0 || !has_point)
+    )
+    for first < last && (text[first] == '0' || text[first] == '.') {
+        if text[first] == '0' {
+            digits -= 1
+        }
+        first += 1
+    }
+    is_canonical = is_canonical && i64(digits) + exponent >= -5
+    if exponent + i64(digits) - 1 > MAX_POWER {
+        if text[first] != '0' {
+            return Decimal.infinite(negative)
+        }
+        exponent = MAX_POWER
+    }
+    return Decimal{
+        kind: DecimalKind.Finite,
+        negative: negative,
+        first: first,
+        last: last,
+        digits: digits,
+        exponent: exponent,
+        is_canonical: is_canonical,
+    }
+}
+
+// `text` is what follows the sign of a number without digits.
+fn Decimal.scan_word(text: String, negative: bool) ?Decimal {
+    if ascii::equal_ignore_case(text, "inf") || ascii::equal_ignore_case(text, "infinity") {
+        return Decimal.infinite(negative)
+    }
+    if ascii::equal_ignore_case(text, "nan") {
+        return Decimal{ kind: DecimalKind.Nan, negative: negative, .. }
+    }
+    return null
+}
+
+// Above every finite number in its power of ten, with no digits to compare.
+fn Decimal.infinite(negative: bool) Decimal {
+    return Decimal{
+        kind: DecimalKind.Infinite,
+        negative: negative,
+        first: 1,
+        exponent: MAX_POWER + 2,
+        ..
+    }
+}
+
+// The power of ten of the first digit.
+fn (d: Decimal).power() i64 {
+    return d.exponent + i64(d.digits) - 1
+}
+
+fn (d: Decimal).infinity() f64 {
+    if d.negative {
+        return -f64.INF
+    }
+    return f64.INF
+}
+
+// -1, 0 or 1. `text` is the one `d` was read from.
+fn (d: Decimal).sign(text: String) i32 {
+    if d.kind == DecimalKind.Finite && text[d.first] == '0' {
+        return 0
+    }
+    if d.negative {
+        return -1
+    }
+    return 1
+}
+
+// The digit at `at`, or after it if a point is there, or a zero past `last`. Moves `at` past it.
+fn digit_at(text: String, at: mut usize, last: usize) u8 {
+    if at > last {
+        return '0'
+    }
+    if text[at] == '.' {
+        at.* += 1
+    }
+    at.* += 1
+    return text[at - 1]
+}
+
+// Where the run of digits at `start` ends.
+fn skip_digits(text: String, start: usize) usize {
+    var at: usize = start
+    for at < text.len() && ascii::is_digit(text[at]) {
+        at += 1
+    }
+    return at
+}
+
+// The exponent that `text` is, with its `e`. One far past the limits comes back as one past them.
+fn scan_exponent(text: String) ?i64 {
+    if text[0] != 'e' && text[0] != 'E' {
+        return null
+    }
+    let has_sign: bool = text.len() > 1 && (text[1] == '-' || text[1] == '+')
+    let start: usize = 1 + usize(u8(has_sign))
+    if start == text.len() || skip_digits(text, start) != text.len() {
+        return null
+    }
+    var size: i64 = 0
+    for b in text[start..].bytes() {
+        size = math::min(size * 10 + i64(b - '0'), 2 * MAX_POWER)
+    }
+    if has_sign && text[1] == '-' {
+        return -size
+    }
+    return size
+}

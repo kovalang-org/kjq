@@ -1,0 +1,304 @@
+import std::testing
+
+fn parse(source: String) Program!Refused {
+    var program = Program.new()
+    try program->parse("<top-level>", source, Part.Main)
+    return program
+}
+
+fn printed(source: String) String!Refused {
+    let program: Program = try parse(source)
+    return program.print()
+}
+
+// The last message, which is the one that jq's tests compare.
+fn last_message(source: String) String {
+    let program: Program!Refused = parse(source)
+    if program.error != null {
+        return program.error.messages[program.error.messages.len() - 1].clone()
+    }
+    let checked: !Refused = program.check()
+    if checked.error != null {
+        return checked.error.messages[checked.error.messages.len() - 1].clone()
+    }
+    return "accepted"
+}
+
+fn expect_refused(source: String, message: String) {
+    testing::expect(last_message(source) == message)
+}
+
+fn expect_tree(source: String, tree: String) {
+    let text: String!Refused = printed(source)
+    if text.error != null {
+        panic("${source}: ${text.error.messages[0]}")
+    }
+    testing::expect(text == tree)
+    let again: String!Refused = printed(text)
+    testing::expect(again.error == null && again == tree)
+}
+
+test "what jq's tests refuse" {
+    expect_refused(
+        "\"u\\vw\"",
+        "jq: error: Invalid escape at line 1, column 4 (while parsing '\"\\v\"') at <top-level>, line 1, column 3:\n    \"u\\vw\"\n      ^^",
+    )
+    expect_refused(
+        "{(0):1}",
+        "jq: error: Cannot use number (0) as object key at <top-level>, line 1, column 3:\n    {(0):1}\n      ^",
+    )
+    expect_refused(
+        "{1+2:3}",
+        "jq: error: May need parentheses around object key expression at <top-level>, line 1, column 2:\n    {1+2:3}\n     ^^^",
+    )
+    expect_refused(
+        "{non_const:., (0):1}",
+        "jq: error: Cannot use number (0) as object key at <top-level>, line 1, column 16:\n    {non_const:., (0):1}\n                   ^",
+    )
+    expect_refused(
+        ". as $foo | break $foo",
+        "jq: error: $*label-foo is not defined at <top-level>, line 1, column 13:\n    . as $foo | break $foo\n                ^^^^^^^^^^",
+    )
+    expect_refused(
+        ". as [] | null",
+        "jq: error: syntax error, unexpected ']', expecting BINDING or '[' or '{' at <top-level>, line 1, column 7:\n    . as [] | null\n          ^",
+    )
+    expect_refused(
+        ". as {} | null",
+        "jq: error: syntax error, unexpected '}' at <top-level>, line 1, column 7:\n    . as {} | null\n          ^",
+    )
+    expect_refused(
+        ". as $foo | [$foo, $bar]",
+        "jq: error: $bar is not defined at <top-level>, line 1, column 20:\n    . as $foo | [$foo, $bar]\n                       ^^^^",
+    )
+    expect_refused(
+        ". as {(true):$foo} | $foo",
+        "jq: error: Cannot use boolean (true) as object key at <top-level>, line 1, column 8:\n    . as {(true):$foo} | $foo\n           ^^^^",
+    )
+    expect_refused(
+        "module (.+1); 0",
+        "jq: error: Module metadata must be constant at <top-level>, line 1, column 8:\n    module (.+1); 0\n           ^^^^^",
+    )
+    expect_refused(
+        "module []; 0",
+        "jq: error: Module metadata must be an object at <top-level>, line 1, column 8:\n    module []; 0\n           ^^",
+    )
+    expect_refused(
+        "include \"a\" (.+1); 0",
+        "jq: error: Module metadata must be constant at <top-level>, line 1, column 13:\n    include \"a\" (.+1); 0\n                ^^^^^",
+    )
+    expect_refused(
+        "include \"a\" []; 0",
+        "jq: error: Module metadata must be an object at <top-level>, line 1, column 13:\n    include \"a\" []; 0\n                ^^",
+    )
+    expect_refused(
+        "include \"\\ \"; 0",
+        "jq: error: Invalid escape at line 1, column 4 (while parsing '\"\\ \"') at <top-level>, line 1, column 10:\n    include \"\\ \"; 0\n             ^^",
+    )
+    expect_refused(
+        "include \"\\(a)\"; 0",
+        "jq: error: Import path must be constant at <top-level>, line 1, column 9:\n    include \"\\(a)\"; 0\n            ^^^^^^",
+    )
+    expect_refused(
+        "%::wat",
+        "jq: error: syntax error, unexpected '%', expecting end of file at <top-level>, line 1, column 1:\n    %::wat\n    ^",
+    )
+    expect_refused(
+        "{",
+        "jq: error: syntax error, unexpected end of file at <top-level>, line 1, column 1:\n    {\n    ^",
+    )
+    expect_refused(
+        "}",
+        "jq: error: syntax error, unexpected INVALID_CHARACTER, expecting end of file at <top-level>, line 1, column 1:\n    }\n    ^",
+    )
+}
+
+test "what else jq refuses" {
+    for source in [
+        "1 ?// 2",
+        "1 < 2 < 3",
+        ". = 1 = 2",
+        "1, as $x | 2",
+        "1 + def f: 2; f",
+        "{a: 1, b: 2, c}, {,}",
+        "{a: 1, 2}",
+        "{$__loc__: 1}",
+        "{a: . as $x | 1}",
+        ".a.[1:2]",
+        ". as [$a $b] | 1",
+        "def and: 1; .",
+        "def f(): 1; .",
+        "if 1 then 2",
+        "reduce 1 as $x ($x; .)",
+        "1 as {$a, ($a): $b} | 1",
+        "label $x | def f: break $y; f",
+        "module {a: -1}; .",
+        "$__loc__ | $$$x",
+        "(1]",
+        "\"\\(1\"",
+        "\"\\ud800x\"",
+        "import 1 as a; .",
+        "",
+        "def f: 1; # no filter",
+    ] {
+        testing::expect(last_message(source) != "accepted")
+    }
+}
+
+test "an error is explained by what it is in" {
+    let program: Program!Refused = parse("[1, .foo | {a: if . then (2) else 3}]")
+    testing::expect(program.error != null)
+    if program.error != null {
+        let messages: String = program.error.messages.join("\n")
+        testing::expect(messages == """
+            jq: error: syntax error, unexpected '}', expecting end or '|' or ',' at <top-level>, line 1, column 36:
+                [1, .foo | {a: if . then (2) else 3}]
+                                                   ^
+            jq: error: Possibly unterminated 'if' statement at <top-level>, line 1, column 16:
+                [1, .foo | {a: if . then (2) else 3}]
+                               ^^^^^^^^^^^^^^^^^^^^^
+            """)
+    }
+}
+
+test "how operators bind" {
+    expect_tree("1 + 2 * 3 - 4", "((1 + (2 * 3)) - 4)")
+    expect_tree("1 // 2 // 3 = 4 or 5 and 6 == 7", "(1 // (2 // (3 = (4 or (5 and (6 == 7))))))")
+    expect_tree("1, 2 | 3, 4 | 5", "((1, 2) | ((3, 4) | 5))")
+    expect_tree("1, . as $x | 2, $x | 3", "(1, (. as $v0_0 | ((2, $v0_0) | 3)))")
+    expect_tree("1 + . as $x | 2", "((1 + .) as $v0_0 | 2)")
+    expect_tree("1, def f: 2; f, 3 | 4", "(1, (((def f0: 2; f0), 3) | 4))")
+    expect_tree("try 1 + try .a catch 2 // 3", "(((try (1)) + (try (.[\"a\"]) catch (2))) // 3)")
+    expect_tree("-.a - -1", "((-.[\"a\"]) - (-1))")
+    expect_tree(".a.b?[1].[2][:3]?.\"c\\(4)\"", """.["a"]["b"]?[1][2][null:3]?[@text "c\\(4)"]""")
+    expect_tree(".[]?.a??", "(try (.[]?[\"a\"]?))")
+    expect_tree(
+        "{a, $__loc__, \"b\\(1)\", @json \"c\": 1 | 2, if: 3,}",
+        """{("a"): (.["a"]), ("__loc__"): ({("file"): ("<top-level>"), ("line"): (1)}), @text "b\\(1)", ("c"): ((1 | 2)), ("if"): (3)}""",
+    )
+    expect_tree("if 1 then 2 elif 3 then 4 end", "if 1 then 2 else if 3 then 4 else . end end")
+}
+
+test "tokens" {
+    expect_tree("# a \\\n still \\\\\n 1 # end", "1")
+    expect_tree("[.5, 1., 1e3, 1.5E-3, 007]", "[(.5, 1., 1e3, 1.5E-3, 007)]")
+    expect_tree("\"a\\n\\u00e9\\ud83d\\ude00\\udc00\\\\\"", "\"a\né😀\u{FFFD}\\\\\"")
+    expect_tree("\"\xFF\"", "\"\u{FFFD}\"")
+    expect_tree(".and.or, a::b::c", "(.[\"and\"][\"or\"], a::b::c)")
+    expect_tree("\"(\\(\"\\(1)\"))\"", "@text \"(\\(@text \"\\(1)\"))\"")
+}
+
+test "names" {
+    // An argument has a frame of its own only if it binds something.
+    expect_tree(
+        ". as $a | def f(g; $h): g + $h + $a + h; f($a; . as $b | $a + $b)",
+        "(. as $v0_0 | (def f0(p1_0; p1_1): (p1_1 as $v1_0 | (((p1_0 + $v1_0) + $v0_0) + p1_1)); f0($v0_0; (. as $v2_0 | ($v0_0 + $v2_0)))))",
+    )
+    expect_tree(
+        "def f(x): def g: x | f(g); g; f(1)",
+        "(def f0(p1_0): (def f1: (p1_0 | f0(f1)); f1); f0(1))",
+    )
+    expect_tree(
+        "label $a | (1 as $a | break $a), map(break $a)",
+        "(label $v0_0 | ((1 as $v0_1 | (break $v0_0)), map((break $v0_0))))",
+    )
+    expect_tree("def recurse: 1; ..", "(def f0: 1; f0)")
+    expect_tree(
+        "reduce .[] as [$a, $b] (0; $a) | foreach . as $c ($d; $c)",
+        "((reduce .[] as [$v0_0, $v0_1] (0; $v0_0)) | (foreach . as $v0_3 ($d; $v0_3; .)))",
+    )
+}
+
+test "a variable that is in a pattern twice" {
+    let last: String = try printed(". as [$a, $a] | $a")
+    testing::expect(last == "(. as [$v0_1, $v0_0] | $v0_0)")
+    let first: String = try printed(". as {b: $a, $a} | $a")
+    testing::expect(first == "(. as {(\"b\"): $v0_0, (\"a\"): $v0_1} | $v0_0)")
+    expect_tree(". as [$a, $a] ?// $a | $a", "(. as [$v0_0, $v0_0] ?// $v0_0 | $v0_0)")
+}
+
+test "keys see the pattern's variables only beside others" {
+    expect_tree(
+        "1 as $a | . as {($a): $b, $a} | $a",
+        "(1 as $v0_0 | (. as {($v0_0): $v0_1, (\"a\"): $v0_2} | $v0_2))",
+    )
+    expect_tree(
+        "1 as $a | . as {($a | 2 as $a | $a): $b} ?// $a | $a",
+        "(1 as $v0_0 | (. as {(($v0_3 | (2 as $v0_1 | $v0_1))): $v0_2} ?// $v0_3 | $v0_3))",
+    )
+    // A pattern in a key comes before the one around it, and no pattern declares a label.
+    expect_tree(
+        ". as {(. as {($a): $b} ?// $a | $a): $c} ?// $a | $a",
+        "(. as {((. as {($v0_1): $v0_0} ?// $v0_1 | $v0_1)): $v0_2} ?// $v0_3 | $v0_3)",
+    )
+    testing::expect(last_message(". as {(break $a): $b} ?// $a | 1") != "accepted")
+}
+
+test "unknown names count only where they can run" {
+    testing::expect(last_message("def f: nothing; def g: f; .") == "accepted")
+    expect_refused(
+        "def f: nothing;\ndef g: f; g",
+        "jq: error: nothing/0 is not defined at <top-level>, line 1, column 8:\n    def f: nothing;\n           ^^^^^^^",
+    )
+    expect_refused(
+        "other(nothing)",
+        "jq: error: other/1 is not defined at <top-level>, line 1, column 1:\n    other(nothing)\n    ^^^^^",
+    )
+}
+
+test "libraries" {
+    var program = Program.new()
+    try program->parse(
+        "<top-level>",
+        "import \"m\" as m; import \"d\" as $d; include \"n\" {search: \"./\"}; m::a + $d + $d::d + a",
+        Part.Main,
+    )
+    try program->parse("m.jq", "module {a: 1}; def a: 1; def a: b; def b(f): 3;", Part.Library)
+    try program->parse("n.jq", "def b: 4; def a: b;", Part.Library)
+    let main: Unit = program.units[0].clone()
+    testing::expect(program.strings[usize(main.imports[0].path)] == "m")
+    testing::expect(main.imports[1].is_data && main.imports[2].alias == null)
+    testing::expect(main.imports[0].metadata == NULL && main.imports[2].metadata != NULL)
+    program->link(0, 2, 2)
+    program->link(0, 1, 7)
+    program->link(0, 0, 1)
+    testing::expect(
+        program.print() == "((((def f0: b; f0) + <7>) + <7>) + (def f1: (def f2: 4; f2); f1))",
+    )
+    let checked: !Refused = program.check()
+    testing::expect(checked.error != null)
+    if checked.error != null {
+        testing::expect(
+            checked.error.messages[0]
+            == "jq: error: b/0 is not defined at m.jq, line 1, column 33:\n    module {a: 1}; def a: 1; def a: b; def b(f): 3;\n                                    ^",
+        )
+    }
+    let wrong: !Refused = program->parse("w.jq", "def a: 1; a", Part.Library)
+    testing::expect(wrong.error != null)
+}
+
+test "nesting has a limit and chains have none" {
+    for shape in [
+        ["(", ")"],
+        ["[1, ", "]"],
+        ["{a: ", "}"],
+        ["f(", ")"],
+        ["-", ""],
+        ["try ", ""],
+        ["if 1 then ", " end"],
+        ["(def f(g): 1; ", ")"],
+        ["def f: ", "; 1"],
+        [".[", "]"],
+    ] {
+        let fits: Program!Refused = parse("${shape[0].repeat(900)}1${shape[1].repeat(900)}")
+        testing::expect(fits.error == null)
+        let deep: Program!Refused = parse("${shape[0].repeat(9000)}1${shape[1].repeat(9000)}")
+        testing::expect(deep.error != null)
+    }
+    for link in [" + 1", " // 1", " | 2", ", 1", ".a", "[0]", "?", " as $x | 1", " | def f: 1; 1"] {
+        let long: Program!Refused = parse("(1)${link.repeat(5000)}")
+        testing::expect(long.error == null)
+    }
+    let branches: Program!Refused = parse("if 1 then 2 ${"elif 3 then 4 ".repeat(5000)}end")
+    testing::expect(branches.error == null)
+}

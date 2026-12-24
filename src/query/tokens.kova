@@ -1,0 +1,379 @@
+import std
+import std::ascii
+import std::utf8
+
+// jq's tokens (lexer.l), found one at a time as the parser asks for them. The inside of a string
+// is read by `Parser->string`.
+
+enum TokenKind implements std::Equality {
+    End,
+    // Any byte that starts no token, and a bracket that doesn't close the last one open.
+    Invalid,
+    Ident,
+    Field,
+    Binding,
+    Literal,
+    Format,
+    Quote,
+    InterpolationEnd,
+    Dot,
+    Recurse,
+    Question,
+    Alternation,
+    Semicolon,
+    Comma,
+    Colon,
+    Pipe,
+    Dollar,
+    OpenParen,
+    CloseParen,
+    OpenBracket,
+    CloseBracket,
+    OpenBrace,
+    CloseBrace,
+    // Operators.
+    Assign,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Less,
+    Greater,
+    LessEqual,
+    GreaterEqual,
+    Equal,
+    NotEqual,
+    DefinedOr,
+    SetPipe,
+    SetPlus,
+    SetMinus,
+    SetStar,
+    SetSlash,
+    SetPercent,
+    SetDefinedOr,
+    // Words.
+    And,
+    Or,
+    As,
+    Import,
+    Include,
+    Module,
+    Def,
+    If,
+    Then,
+    Else,
+    Elif,
+    EndWord,
+    Reduce,
+    Foreach,
+    Try,
+    Catch,
+    Label,
+    Break,
+    Location,
+}
+
+struct Token {
+    kind: TokenKind,
+    start: usize,
+    end: usize,
+}
+
+fn is_word_start(b: u8) bool {
+    return ascii::is_letter(b) || b == '_'
+}
+
+fn is_word_part(b: u8) bool {
+    return is_word_start(b) || ascii::is_digit(b)
+}
+
+fn is_space(b: u8) bool {
+    return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+fn skip_digits(source: String, from: usize) usize {
+    var at: usize = from
+    for at < source.len() && ascii::is_digit(source[at]) {
+        at += 1
+    }
+    return at
+}
+
+fn skip_word(source: String, from: usize) usize {
+    var at: usize = from
+    for at < source.len() && is_word_part(source[at]) {
+        at += 1
+    }
+    return at
+}
+
+// The end of a name with its modules, `a::b::c`.
+fn skip_name(source: String, from: usize) usize {
+    var at: usize = skip_word(source, from)
+    for source[at..].starts_with("::") && at + 2 < source.len() && is_word_start(source[at + 2]) {
+        at = skip_word(source, at + 2)
+    }
+    return at
+}
+
+fn skip_number(source: String, from: usize) usize {
+    var at: usize = skip_digits(source, from)
+    if at < source.len() && source[at] == '.' {
+        at = skip_digits(source, at + 1)
+    }
+    if at < source.len() && (source[at] == 'e' || source[at] == 'E') {
+        var digits: usize = at + 1
+        if digits < source.len() && (source[digits] == '+' || source[digits] == '-') {
+            digits += 1
+        }
+        let end: usize = skip_digits(source, digits)
+        if end > digits {
+            return end
+        }
+    }
+    return at
+}
+
+fn word_kind(word: String) TokenKind {
+    match word {
+        "and" => return TokenKind.And
+        "or" => return TokenKind.Or
+        "as" => return TokenKind.As
+        "import" => return TokenKind.Import
+        "include" => return TokenKind.Include
+        "module" => return TokenKind.Module
+        "def" => return TokenKind.Def
+        "if" => return TokenKind.If
+        "then" => return TokenKind.Then
+        "else" => return TokenKind.Else
+        "elif" => return TokenKind.Elif
+        "end" => return TokenKind.EndWord
+        "reduce" => return TokenKind.Reduce
+        "foreach" => return TokenKind.Foreach
+        "try" => return TokenKind.Try
+        "catch" => return TokenKind.Catch
+        "label" => return TokenKind.Label
+        "break" => return TokenKind.Break
+        _ => return TokenKind.Ident
+    }
+}
+
+// The token of one to three other characters at the start of `rest`, with its length as `end`.
+fn symbol(rest: String) Token {
+    var kind = TokenKind.Invalid
+    var length: usize = 1
+    let next: u8 = rest.get(1) ?? 0
+    match rest[0] {
+        '.' => {
+            kind = TokenKind.Dot
+            if next == '.' {
+                kind = TokenKind.Recurse
+                length = 2
+            }
+        }
+        '?' => {
+            kind = TokenKind.Question
+            if rest.starts_with("?//") {
+                kind = TokenKind.Alternation
+                length = 3
+            }
+        }
+        ';' => kind = TokenKind.Semicolon
+        ',' => kind = TokenKind.Comma
+        ':' => kind = TokenKind.Colon
+        '$' => kind = TokenKind.Dollar
+        '|' => kind = TokenKind.Pipe
+        '=' => kind = TokenKind.Assign
+        '+' => kind = TokenKind.Plus
+        '-' => kind = TokenKind.Minus
+        '*' => kind = TokenKind.Star
+        '/' => kind = TokenKind.Slash
+        '%' => kind = TokenKind.Percent
+        '<' => kind = TokenKind.Less
+        '>' => kind = TokenKind.Greater
+        _ => {}
+    }
+    if next == '=' {
+        length = 2
+        match rest[0] {
+            '=' => kind = TokenKind.Equal
+            '!' => kind = TokenKind.NotEqual
+            '<' => kind = TokenKind.LessEqual
+            '>' => kind = TokenKind.GreaterEqual
+            '|' => kind = TokenKind.SetPipe
+            '+' => kind = TokenKind.SetPlus
+            '-' => kind = TokenKind.SetMinus
+            '*' => kind = TokenKind.SetStar
+            '/' => kind = TokenKind.SetSlash
+            '%' => kind = TokenKind.SetPercent
+            _ => length = 1
+        }
+    } else if rest.starts_with("//") {
+        kind = TokenKind.DefinedOr
+        length = 2
+        if rest.starts_with("//=") {
+            kind = TokenKind.SetDefinedOr
+            length = 3
+        }
+    }
+    return Token{ kind: kind, start: 0, end: length }
+}
+
+// Moves past spaces and comments, leaving `Parser.last` at the last of what flex would match.
+fn (parser: mut Parser)->skip_space() {
+    var at: usize = parser.at
+    var last: usize = parser.last
+    let source: String = parser.source
+    for at < source.len() {
+        if source[at] == '#' {
+            last = at
+            at += 1
+            // A comment goes on after a line that ends in an odd number of backslashes.
+            for at < source.len() && source[at] != '\n' {
+                last = at
+                at += 1
+                if source[last] == '\\' {
+                    if source[at..].starts_with("\\") || source[at..].starts_with("\n") {
+                        at += 1
+                    } else if source[at..].starts_with("\r\n") {
+                        at += 2
+                    }
+                }
+            }
+        } else if is_space(source[at]) {
+            last = at
+            for at < source.len() && is_space(source[at]) {
+                at += 1
+            }
+        } else {
+            break
+        }
+    }
+    parser.at = at
+    parser.last = last
+}
+
+fn (parser: mut Parser)->advance() {
+    parser.previous_end = parser.token.end
+    parser->skip_space()
+    let start: usize = parser.at
+    if start == parser.source.len() {
+        // jq's end has the place of the last thing read.
+        parser.token = Token{ kind: TokenKind.End, start: parser.last, end: start }
+        return
+    }
+    let source: String = parser.source
+    let first: u8 = source[start]
+    let next: u8 = source.get(start + 1) ?? 0
+    var kind = TokenKind.Invalid
+    var end: usize = start + 1
+    if is_word_start(first) {
+        end = skip_name(source, start)
+        kind = word_kind(source[start..<end])
+    } else if first == '.' && is_word_start(next) {
+        kind = TokenKind.Field
+        end = skip_word(source, start + 1)
+    } else if first == '$' && is_word_start(next) {
+        kind = TokenKind.Binding
+        end = skip_name(source, start + 1)
+        if source[start..<end] == "$__loc__" {
+            kind = TokenKind.Location
+        }
+    } else if ascii::is_digit(first) || (first == '.' && ascii::is_digit(next)) {
+        kind = TokenKind.Literal
+        end = skip_number(source, start)
+    } else if first == '@' && is_word_part(next) {
+        kind = TokenKind.Format
+        end = skip_word(source, start + 1)
+    } else {
+        match first {
+            '"' => kind = TokenKind.Quote
+            '(', '[', '{', ')', ']', '}' => kind = parser.brackets->bracket(first)
+            _ => {
+                let found: Token = symbol(source[start..])
+                kind = found.kind
+                end = start + found.end
+            }
+        }
+    }
+    parser.token = Token{ kind: kind, start: start, end: end }
+    parser.last = start
+    parser.at = end
+}
+
+// The brackets that are open. In jq it is the lexer that pairs them.
+struct Brackets {
+    open: List<TokenKind> = List<TokenKind>.new(),
+}
+
+fn (brackets: mut Brackets)->bracket(byte: u8) TokenKind {
+    let closing: TokenKind
+    match byte {
+        '(' => {
+            brackets.open->push(TokenKind.CloseParen)
+            return TokenKind.OpenParen
+        }
+        '[' => {
+            brackets.open->push(TokenKind.CloseBracket)
+            return TokenKind.OpenBracket
+        }
+        '{' => {
+            brackets.open->push(TokenKind.CloseBrace)
+            return TokenKind.OpenBrace
+        }
+        ')' => closing = TokenKind.CloseParen
+        ']' => closing = TokenKind.CloseBracket
+        _ => closing = TokenKind.CloseBrace
+    }
+    let expected: ?TokenKind = brackets.open.get_last()
+    if expected == closing || (expected == TokenKind.InterpolationEnd && byte == ')') {
+        brackets.open->pop()
+        return expected ?? closing
+    }
+    return TokenKind.Invalid
+}
+
+// Appends what the escapes in `run`, nothing but escapes, stand for. Returns what is wrong if one
+// is no escape of JSON, else null.
+fn decode_escapes(run: String, out: mut String) ?String {
+    var at: usize = 0
+    for at < run.len() {
+        let b: u8 = run[at + 1]
+        at += 2
+        match b {
+            '"', '\\', '/' => out->push(b)
+            'b' => out->append("\x08")
+            'f' => out->append("\x0C")
+            'n' => out->append("\n")
+            'r' => out->append("\r")
+            't' => out->append("\t")
+            'u' => {
+                if at + 4 > run.len() {
+                    return r"Invalid \uXXXX escape"
+                }
+                var code_point: u32 = u32.parse_hex(run[at..<(at + 4)]) ?? u32.MAX
+                if code_point == u32.MAX {
+                    return r"Invalid characters in \uXXXX escape"
+                }
+                at += 4
+                if 0xD800 <= code_point && code_point <= 0xDBFF {
+                    let low: u32
+                    if at + 6 <= run.len() && run[at + 1] == 'u' {
+                        low = u32.parse_hex(run[(at + 2)..<(at + 6)]) ?? 0
+                    } else {
+                        low = 0
+                    }
+                    if low < 0xDC00 || low > 0xDFFF {
+                        return r"Invalid \uXXXX\uXXXX surrogate pair escape"
+                    }
+                    at += 6
+                    code_point = 0x10000 + ((code_point - 0xD800) << 10) + (low - 0xDC00)
+                }
+                utf8::push(mut out, code_point)
+            }
+            _ => return "Invalid escape"
+        }
+    }
+    return null
+}

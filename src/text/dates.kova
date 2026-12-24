@@ -1,0 +1,620 @@
+import std::ascii
+import std::math
+
+// jq's dates, on the proleptic Gregorian calendar, with the names of the C locale. jq leaves
+// them to the C library; `PORTING.md` lists what of glibc's is left out here.
+
+/// A moment as jq takes it apart: the year, the month from 0, the day of the month from 1, hours,
+/// minutes, seconds, the day of the week from Sunday, 0, and the day of the year from 0.
+pub type BrokenTime = [8]f64
+
+// The same in whole numbers, which may lie outside their ranges.
+type Fields = [8]i64
+
+const YEAR: usize = 0
+const MONTH: usize = 1
+const DAY: usize = 2
+const HOUR: usize = 3
+const MINUTE: usize = 4
+const SECOND: usize = 5
+const WEEKDAY: usize = 6
+const YEARDAY: usize = 7
+
+const WEEKDAYS: [7]String = [
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+]
+const MONTHS: [12]String = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+]
+
+/// `gmtime`; null if `seconds` is a NaN or its year doesn't fit C's `int`, an error in jq.
+pub fn gmtime(seconds: f64) ?BrokenTime {
+    return Zone{ .. }.localtime(seconds)
+}
+
+// tm_year is a signed int counting years since 1900.
+fn fits_calendar(seconds: i64) bool {
+    return seconds >= -67768040609740800 && seconds < 67768036191676800
+}
+
+// Check for room to add any TZif offset before narrowing to a C calendar.
+fn (z: Zone).calendar(seconds: i64) ?Fields {
+    if seconds < -68000000000000000 || seconds > 68000000000000000 {
+        return null
+    }
+    let whole: i64 = z.local(seconds)
+    if !fits_calendar(whole) {
+        return null
+    }
+    return fields_at(whole)
+}
+
+pub fn (z: Zone).localtime(seconds: f64) ?BrokenTime {
+    if !(seconds >= -6.8e16 && seconds <= 6.8e16) {
+        return null
+    }
+    let fields: ?Fields = z.calendar(i64(seconds))
+    if fields == null {
+        return null
+    }
+    var broken: BrokenTime = broken_time(fields)
+    // Whole seconds round toward zero and the fraction toward the past, so one of them is a second
+    // off before 1970; so it is in jq.
+    broken[SECOND] += seconds - math::floor(seconds)
+    return broken
+}
+
+/// `mktime`; null for the second before 1970 or if the normalized year overflows.
+/// `time` is what the array holds, 8 numbers or fewer, none a NaN; fractions are dropped.
+pub fn mktime(time: []f64) ?f64 {
+    let seconds: i64 = seconds_of(time)
+    if seconds == -1 || !fits_calendar(seconds) {
+        return null
+    }
+    return f64(seconds)
+}
+
+// jq adds 1900 to tm_year in a signed 32-bit int.
+fn display_year(year: i64) i64 {
+    if year > i64(i32.MAX) {
+        return year - 4294967296
+    }
+    return year
+}
+
+fn broken_time(fields: Fields) BrokenTime {
+    var broken = [8]f64.filled(0.0)
+    for i, n in fields {
+        broken[i] = f64(n)
+    }
+    broken[YEAR] = f64(display_year(fields[YEAR]))
+    return broken
+}
+
+// The seconds from 1970 to a jq array, each number cut to a whole one that C's `int` holds.
+fn seconds_of(time: []f64) i64 {
+    var t = [8]i64.filled(0)
+    for i in 0..<math::min(time.len(), 8) {
+        var n: f64 = time[i]
+        if i == YEAR {
+            n -= 1900.0
+        }
+        t[i] = i64(math::clamp(n, f64(i32.MIN), f64(i32.MAX)))
+    }
+    t[YEAR] += 1900
+    let days: i64 = days_before(t[YEAR], t[MONTH]) + t[DAY] - 1
+    return days * 86400 + t[HOUR] * 3600 + t[MINUTE] * 60 + t[SECOND]
+}
+
+fn fields_at(seconds: i64) Fields {
+    let days: i64 = floor_div(seconds, 86400)
+    let second: i64 = seconds - days * 86400
+    // Years from March, in eras of 400 years, so that a leap day is the last of its year.
+    let shifted: i64 = days + 719468
+    let era: i64 = floor_div(shifted, 146097)
+    let day_of_era: i64 = shifted - era * 146097
+    let year_of_era: i64 = (
+        (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365
+    )
+    let from_march: i64 = day_of_era - (year_of_era * 365 + year_of_era / 4 - year_of_era / 100)
+    let month: i64 = (from_march * 5 + 2) / 153
+    let year: i64 = year_of_era + era * 400 + i64(u8(month > 9))
+    return [
+        year,
+        (month + 2) % 12,
+        from_march - (month * 153 + 2) / 5 + 1,
+        second / 3600,
+        second / 60 % 60,
+        second % 60,
+        weekday_of(days),
+        days - days_before(year, 0),
+    ]
+}
+
+// The days from 1970 to the start of a month, which may be outside 0 to 11.
+fn days_before(year: i64, month: i64) i64 {
+    // Months from March of year 0.
+    let months: i64 = year * 12 + month - 2
+    let y: i64 = floor_div(months, 12)
+    return (
+        y * 365
+        + floor_div(y, 4)
+        - floor_div(y, 100)
+        + floor_div(y, 400)
+        + ((months - y * 12) * 153 + 2) / 5
+        - 719468
+    )
+}
+
+fn weekday_of(days: i64) i64 {
+    // 1970 began on a Thursday.
+    return days + 4 - floor_div(days + 4, 7) * 7
+}
+
+// `b` is positive.
+fn floor_div(a: i64, b: i64) i64 {
+    let quotient: i64 = a / b
+    if a % b < 0 {
+        return quotient - 1
+    }
+    return quotient
+}
+
+// The format that a letter standing for several fields is short for.
+fn expansion(letter: u8) ?String {
+    match letter {
+        'c' => return "%a %b %e %H:%M:%S %Y"
+        'D', 'x' => return "%m/%d/%y"
+        'F' => return "%Y-%m-%d"
+        'r' => return "%I:%M:%S %p"
+        'R' => return "%H:%M"
+        'T', 'X' => return "%H:%M:%S"
+        _ => return null
+    }
+}
+
+fn is_flag(b: u8) bool {
+    return b == '-' || b == '_' || b == '0' || b == '^'
+}
+
+/// Only %s needs the local zone in strftime and strptime. Skip literal %%.
+pub fn uses_epoch(format: String) bool {
+    var i: usize = 0
+    for i < format.len() {
+        if format[i] == '%' {
+            i += 1
+            for i < format.len() && is_flag(format[i]) {
+                i += 1
+            }
+            if format.get(i) == 's' {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+struct DisplayTime {
+    wall: i64,
+    epoch: i64,
+    east: i64 = 0,
+    name: String = "GMT",
+}
+
+pub fn (z: mut Zone)->append_strftime(out: mut String, time: []f64, format: String, local: bool) {
+    let wall: i64 = seconds_of(time)
+    var d = DisplayTime{ wall: wall, epoch: wall, .. }
+    if local && !z.is_empty() {
+        d.epoch = z->epoch(wall, false)
+        let offset: Offset = z.offsets[z.index(d.epoch)]
+        d.name = offset.name.clone()
+        d.east = offset.east
+        d.wall = d.epoch + d.east
+        // %s calls mktime again on the normalized fields, so after a gap
+        // the next ambiguous time sees the offset on the chosen side.
+        if d.wall != wall && uses_epoch(format) {
+            z.guess = d.east
+        }
+    } else if !z.is_empty() && uses_epoch(format) {
+        d.epoch = z->epoch(wall, true)
+    }
+    append_fields(mut out, d, format)
+}
+
+fn append_fields(out: mut String, d: DisplayTime, format: String) {
+    let t: Fields = fields_at(d.wall)
+    var i: usize = 0
+    let limit: usize = out.len() + format.len() + 100
+    for i < format.len() && out.len() < limit {
+        let start: usize = i
+        i += 1
+        if format[start] != '%' {
+            out->push(format[start])
+            continue
+        }
+        var pad: u8 = 0
+        var upper = false
+        for i < format.len() && is_flag(format[i]) {
+            if format[i] == '^' {
+                upper = true
+            } else {
+                pad = format[i]
+            }
+            i += 1
+        }
+        let before: usize = out.len()
+        if i == format.len() || !append_field(mut out, d, t, format[i], pad) {
+            out->append(format[start..<i])
+            continue
+        }
+        i += 1
+        if upper {
+            let text: String = ascii::upper(out[before..])
+            out->keep_first(before)
+            out->append(text)
+        }
+    }
+}
+
+// Returns false if `letter` is no field. `pad` is the last of the flags `-`, `_` and `0`, or 0.
+fn append_field(out: mut String, d: DisplayTime, t: Fields, letter: u8, pad: u8) bool {
+    let format: ?String = expansion(letter)
+    if format != null {
+        append_fields(mut out, d, format)
+        return true
+    }
+    if letter == 'Z' {
+        out->append(d.name)
+        return true
+    }
+    if letter == 'z' {
+        var minutes: i64 = d.east / 60
+        if d.east < 0 {
+            out->push('-')
+            minutes = -minutes
+        } else {
+            out->push('+')
+        }
+        out->append("${minutes / 60:02}${minutes % 60:02}")
+        return true
+    }
+    let text: ?String = text_field(t, letter)
+    if text != null {
+        out->append(text)
+        return true
+    }
+    let n: ?i64 = d.number_field(t, letter)
+    if n == null {
+        return false
+    }
+    var width: usize = 2
+    match letter {
+        'C', 'G', 'Y', 's', 'u', 'w' => width = 1
+        'j' => width = 3
+        _ => {}
+    }
+    if pad == '-' {
+        out->append("${n}")
+    } else if pad == '_' || (pad == 0 && (letter == 'e' || letter == 'k' || letter == 'l')) {
+        out->append("${n:>width$}")
+    } else {
+        out->append("${n:0width$}")
+    }
+    return true
+}
+
+fn text_field(t: Fields, letter: u8) ?String {
+    match letter {
+        '%' => return "%"
+        'n' => return "\n"
+        't' => return "\t"
+        'a' => return WEEKDAYS[usize(t[WEEKDAY])][..<3].clone()
+        'A' => return WEEKDAYS[usize(t[WEEKDAY])].clone()
+        'b', 'h' => return MONTHS[usize(t[MONTH])][..<3].clone()
+        'B' => return MONTHS[usize(t[MONTH])].clone()
+        'p' => return ["AM", "PM"][usize(t[HOUR] / 12)].clone()
+        'P' => return ["am", "pm"][usize(t[HOUR] / 12)].clone()
+        _ => return null
+    }
+}
+
+fn (d: DisplayTime).number_field(t: Fields, letter: u8) ?i64 {
+    match letter {
+        's' => return d.epoch
+        'Y' => return display_year(t[YEAR])
+        'C' => return floor_div(display_year(t[YEAR]), 100)
+        'y' => return t[YEAR] - floor_div(t[YEAR], 100) * 100
+        'm' => return t[MONTH] + 1
+        'd', 'e' => return t[DAY]
+        'H', 'k' => return t[HOUR]
+        'I', 'l' => return (t[HOUR] + 11) % 12 + 1
+        'M' => return t[MINUTE]
+        'S' => return t[SECOND]
+        'j' => return t[YEARDAY] + 1
+        'u' => return (t[WEEKDAY] + 6) % 7 + 1
+        'w' => return t[WEEKDAY]
+        'U' => return (t[YEARDAY] - t[WEEKDAY] + 7) / 7
+        'W' => return (t[YEARDAY] - (t[WEEKDAY] + 6) % 7 + 7) / 7
+        'G', 'g', 'V' => {
+            // A week of ISO 8601 starts on Monday and counts for the year its Thursday is in.
+            let thursday: Fields = fields_at(d.wall + (3 - (t[WEEKDAY] + 6) % 7) * 86400)
+            match letter {
+                'G' => return display_year(thursday[YEAR])
+                'g' => {
+                    let year: i64 = display_year(thursday[YEAR])
+                    return year - floor_div(year, 100) * 100
+                }
+                _ => return thursday[YEARDAY] / 7 + 1
+            }
+        }
+        _ => return null
+    }
+}
+
+/// What `strptime` read.
+pub struct ParsedTime {
+    pub time: BrokenTime,
+    /// Where it stopped. If that isn't the end of the text, a space is there, and jq adds the rest
+    /// of the text to the array as a ninth item.
+    pub end: usize,
+}
+
+/// `strptime`; null if jq says that the date "does not match format". The day of the week is 8 and
+/// that of the year 367 where the format says too little for them. `%s` gives local fields.
+pub fn (z: Zone).strptime(text: String, format: String) ?ParsedTime {
+    var reader = TimeReader{ time: [1900, 0, 0, 0, 0, 0, 8, 367], given: [8]bool.filled(false), .. }
+    if !reader->read(text, format, z) {
+        return null
+    }
+    if reader.at < text.len() && !ascii::is_space(text[reader.at]) {
+        return null
+    }
+    reader->finish()
+    return ParsedTime{ time: broken_time(reader.time), end: reader.at }
+}
+
+struct TimeReader {
+    time: Fields,
+    // Which of the fields the text gave.
+    given: [8]bool,
+    at: usize = 0,
+    has_hour_of_12: bool = false,
+    is_afternoon: bool = false,
+}
+
+fn (r: mut TimeReader)->read(text: String, format: String, z: Zone) bool {
+    var i: usize = 0
+    for i < format.len() {
+        let b: u8 = format[i]
+        i += 1
+        if ascii::is_space(b) {
+            r->skip_spaces(text)
+            continue
+        }
+        if b != '%' {
+            if text.get(r.at) != b {
+                return false
+            }
+            r.at += 1
+            continue
+        }
+        // They mean something to `strftime` alone.
+        for i < format.len() && is_flag(format[i]) {
+            i += 1
+        }
+        if i == format.len() || !r->read_field(text, format[i], z) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn (r: mut TimeReader)->read_field(text: String, letter: u8, z: Zone) bool {
+    let format: ?String = expansion(letter)
+    if format != null {
+        return r->read(text, format, z)
+    }
+    match letter {
+        '%' => return r->word(text, "%")
+        'n', 't' => {
+            r->skip_spaces(text)
+            return true
+        }
+        'a', 'A' => return r->name(text, WEEKDAYS, WEEKDAY)
+        'b', 'B', 'h' => return r->name(text, MONTHS, MONTH)
+        'Y' => return r->number(text, YEAR, 0, 9999, 4)
+        'y' => {
+            if !r->number(text, YEAR, 0, 99, 2) {
+                return false
+            }
+            if r.time[YEAR] < 69 {
+                r.time[YEAR] += 100
+            }
+            r.time[YEAR] += 1900
+            return true
+        }
+        'm' => {
+            if !r->number(text, MONTH, 1, 12, 2) {
+                return false
+            }
+            r.time[MONTH] -= 1
+            return true
+        }
+        'd', 'e' => return r->number(text, DAY, 1, 31, 2)
+        'j' => {
+            if !r->number(text, YEARDAY, 1, 366, 3) {
+                return false
+            }
+            r.time[YEARDAY] -= 1
+            return true
+        }
+        'H', 'k' => {
+            r.has_hour_of_12 = false
+            return r->number(text, HOUR, 0, 23, 2)
+        }
+        'I', 'l' => {
+            if !r->number(text, HOUR, 1, 12, 2) {
+                return false
+            }
+            r.time[HOUR] %= 12
+            r.has_hour_of_12 = true
+            return true
+        }
+        'p' => {
+            r.is_afternoon = r->word(text, "PM")
+            return r.is_afternoon || r->word(text, "AM")
+        }
+        'M' => return r->number(text, MINUTE, 0, 59, 2)
+        'S' => return r->number(text, SECOND, 0, 61, 2)
+        'u', 'w' => {
+            let first = i64(u8(letter == 'u'))
+            if !r->number(text, WEEKDAY, first, first + 6, 1) {
+                return false
+            }
+            r.time[WEEKDAY] %= 7
+            return true
+        }
+        'Z' => {
+            r->skip_spaces(text)
+            for r.at < text.len() && !ascii::is_space(text[r.at]) {
+                r.at += 1
+            }
+            return true
+        }
+        'z' => return r->zone(text)
+        's' => {
+            let start: usize = r.at
+            r.at = skip_digits(text, start)
+            let seconds: ?i64 = i64.parse(text[start..<r.at])
+            if seconds == null {
+                return false
+            }
+            let fields: ?Fields = z.calendar(seconds)
+            if fields == null {
+                return false
+            }
+            r.time = fields
+            return true
+        }
+        _ => return false
+    }
+}
+
+fn (r: mut TimeReader)->skip_spaces(text: String) {
+    for r.at < text.len() && ascii::is_space(text[r.at]) {
+        r.at += 1
+    }
+}
+
+// Reads a number of up to `digits` digits into `field`, and no digit that would put it over `most`.
+fn (r: mut TimeReader)->number(
+    text: String,
+    field: usize,
+    least: i64,
+    most: i64,
+    digits: usize,
+) bool {
+    r->skip_spaces(text)
+    let start: usize = r.at
+    var n: i64 = 0
+    for (
+        r.at < text.len() && r.at < start + digits && ascii::is_digit(text[r.at]) && n * 10 <= most
+    ) {
+        n = n * 10 + i64(text[r.at] - '0')
+        r.at += 1
+    }
+    r.time[field] = n
+    r.given[field] = true
+    return r.at > start && n >= least && n <= most
+}
+
+// Reads `word` in any case.
+fn (r: mut TimeReader)->word(text: String, word: String) bool {
+    let end: usize = r.at + word.len()
+    if end > text.len() || !ascii::equal_ignore_case(text[r.at..<end], word) {
+        return false
+    }
+    r.at = end
+    return true
+}
+
+// Reads one of `names`, whole or its first three letters, into `field`.
+fn (r: mut TimeReader)->name(text: String, names: []String, field: usize) bool {
+    for i, name in names {
+        if r->word(text, name) || r->word(text, name[..<3]) {
+            r.time[field] = i64(i)
+            r.given[field] = true
+            return true
+        }
+    }
+    return false
+}
+
+// `Z`, or a sign with `hh`, `hhmm` or `hh:mm`. jq has no use for it.
+fn (r: mut TimeReader)->zone(text: String) bool {
+    r->skip_spaces(text)
+    let sign: ?u8 = text.get(r.at)
+    if sign != 'Z' && sign != '+' && sign != '-' {
+        return false
+    }
+    r.at += 1
+    if sign == 'Z' {
+        return true
+    }
+    let hours: usize = r.at
+    r.at = math::min(skip_digits(text, hours), hours + 4)
+    if r.at == hours + 4 {
+        return text[hours + 2] < '6'
+    }
+    if r.at != hours + 2 {
+        return false
+    }
+    if r.at + 1 < text.len() && text[r.at] == ':' && ascii::is_digit(text[r.at + 1]) {
+        let minutes: usize = r.at + 1
+        r.at = math::min(skip_digits(text, minutes), minutes + 2)
+        return r.at == minutes + 2 && text[minutes] < '6'
+    }
+    return true
+}
+
+// Works out the fields that the text didn't give from those it did.
+fn (r: mut TimeReader)->finish() {
+    let t: mut Fields = mut r.time
+    if r.has_hour_of_12 && r.is_afternoon {
+        t[HOUR] += 12
+    }
+    if !r.given[YEAR] && !r.given[MONTH] && !r.given[DAY] {
+        return
+    }
+    if !r.given[WEEKDAY] {
+        if r.given[YEARDAY] && !(r.given[MONTH] && r.given[DAY]) {
+            let date: Fields = fields_at((days_before(t[YEAR], 0) + t[YEARDAY]) * 86400)
+            t[YEAR] = date[YEAR]
+            t[MONTH] = date[MONTH]
+            t[DAY] = date[DAY]
+        }
+        t[WEEKDAY] = weekday_of(days_before(t[YEAR], t[MONTH]) + t[DAY] - 1)
+    }
+    if !r.given[YEARDAY] {
+        t[YEARDAY] = days_before(t[YEAR], t[MONTH]) + t[DAY] - 1 - days_before(t[YEAR], 0)
+    }
+}

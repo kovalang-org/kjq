@@ -1,0 +1,247 @@
+import kjq::eval
+import kjq::kind
+import kjq::query
+import kjq::value
+import std
+import std::env
+import std::fs
+import std::path
+import std::math
+import std::stderr
+
+struct Command {
+    machine: eval::Machine,
+    options: Options,
+}
+
+fn (command: mut Command)->run(io: std::Io) u8 {
+    let m: mut eval::Machine = mut command.machine
+    let options: Options = command.options
+    var names = List<String>.new()
+    var globals = List<value::Value>.new()
+    let arguments: !Usage = read_arguments(mut m, options, mut names, mut globals, io)
+    if arguments.error != null {
+        stderr::print(arguments.error.message, io)
+        return BAD_USAGE
+    }
+    var source: String = (options.filter ?? "").clone()
+    m.jq_origin = path::dirname(options.command).clone()
+    m.program_origin = real(".", io)
+    if options.is_file {
+        m.program_origin = real(path::dirname(source), io)
+        let text: String!std::IoError = eval::read_file(source, io)
+        if text.error != null {
+            stderr::print("jq: Could not open ${source}: ${eval::reason(text.error)}\n", io)
+            return BAD_USAGE
+        }
+        source = own text
+    }
+    if options.library_paths == null {
+        for place in ["~/.jq", "$ORIGIN/../lib/jq", "$ORIGIN/../lib"] {
+            m.library_paths->push(place.clone())
+        }
+    } else {
+        for place in options.library_paths {
+            m.library_paths->push(real(place, io))
+        }
+    }
+    let loaded: !query::Refused = m->load(source, names, globals, io)
+    if loaded.error != null {
+        for message in loaded.error.messages {
+            stderr::print("${message}\n", io)
+        }
+        let count: usize = loaded.error.messages.len()
+        let ending: String
+        if count == 1 {
+            ending = ""
+        } else {
+            ending = "s"
+        }
+        stderr::print("jq: ${count} compile error${ending}\n", io)
+        return REFUSED
+    }
+    m.inputs.files->append(options.files.clone())
+    m.output = options.output.clone()
+    m.inputs.is_raw = options.is_raw_input
+    m.inputs.is_slurped = options.is_slurped
+    if options.is_sequence {
+        m.inputs.is_sequence = true
+        m.inputs.reader = value::Reader.for_sequence()
+    }
+    if options.is_streamed {
+        m.inputs.reader->stream(options.gives_errors)
+    }
+    return command->run_inputs(io)
+}
+
+// The path without links, or as it is if there is nothing.
+fn real(file: String, io: std::Io) String {
+    let found: ?String!std::IoError = fs::realpath(file, io)
+    if found.error != null || found == null {
+        return file.clone()
+    }
+    return found.clone()
+}
+
+// Fills in the variables from outside: `$ENV`, those named by options, and `$ARGS`.
+fn read_arguments(
+    m: mut eval::Machine,
+    options: Options,
+    names: mut List<String>,
+    globals: mut List<value::Value>,
+    io: std::Io,
+) !Usage {
+    var environment: value::Value = value::EMPTY_OBJECT
+    for entry in env::all(io).entries() {
+        let name: value::Value = m->string(entry.key)
+        let text: value::Value = m->string(entry.value)
+        environment = m.heap->put(environment, name, text)
+    }
+    names->push("ENV")
+    globals->push(environment)
+    // Before the named ones, as no option replaces it.
+    names->push("ARGS")
+    globals->push(value::NULL)
+    var all: value::Value = value::EMPTY_OBJECT
+    for named in options.named {
+        let v: value::Value
+        match named.kind {
+            NamedKind.Text => v = m->string(named.text)
+            NamedKind.Json => v = try read_json(mut m, named.text, "--argjson")
+            NamedKind.AllText, NamedKind.AllJson => {
+                let flag: String
+                if named.kind == NamedKind.AllText {
+                    flag = "rawfile"
+                } else {
+                    flag = "slurpfile"
+                }
+                let start: String = "jq: Bad JSON in --${flag} ${named.name} ${named.text}"
+                let text: String!std::IoError = eval::read_file(named.text, io)
+                if text.error != null {
+                    let cause: String = eval::reason(text.error)
+                    return Usage{ message: "${start}: Could not open ${named.text}: ${cause}\n" }
+                }
+                if named.kind == NamedKind.AllText {
+                    v = m->string(text)
+                } else {
+                    let read: value::Value!value::JsonError = m.heap->read_all(text)
+                    if read.error != null {
+                        return Usage{ message: "${start}: ${read.error}\n" }
+                    }
+                    v = read
+                }
+            }
+        }
+        names->push(named.name.clone())
+        globals->push(m.heap->keep(v.lent()))
+        let name: value::Value = m->string(named.name)
+        all = m.heap->put(all, name, v.lent())
+    }
+    var positional: value::Value = value::EMPTY_ARRAY
+    for given in options.positional {
+        let v: value::Value
+        if given.is_json {
+            v = try read_json(mut m, given.text, "--jsonargs")
+        } else {
+            v = m->string(given.text)
+        }
+        positional = m.heap->push(positional, v)
+    }
+    names->push("JQ_BUILD_CONFIGURATION")
+    globals->push(m->string(CONFIGURATION))
+    let first: value::Value = m->string("positional")
+    let second: value::Value = m->string("named")
+    var pairs: [4]value::Value = [first, positional, second, all]
+    globals[1] = m.heap->object(mut pairs)
+}
+
+fn read_json(m: mut eval::Machine, text: String, flag: String) value::Value!Usage {
+    let v: value::Value!value::JsonError = m.heap->read_text(text)
+    if v.error != null {
+        return Usage{ message: "jq: invalid JSON text passed to ${flag}\n${HINT}" }
+    }
+    return v
+}
+
+fn (command: mut Command)->run_inputs(io: std::Io) u8 {
+    var mark: value::Mark = command.machine.heap->mark()
+    var status: u8 = 0
+    if command.options.is_null_input {
+        status = command->run_one(value::NULL, io)
+    } else {
+        for command.machine.inputs.failures == 0 {
+            let input: ?value::Value!eval::Stop = command.machine->next_input(io)
+            if input.error != null {
+                command.machine.output->flush(io)
+                let message: String = command.machine.shown(command.machine.raised)
+                if command.options.is_sequence {
+                    stderr::print("jq: ignoring parse error: ${message}\n", io)
+                    continue
+                }
+                stderr::print("jq: parse error: ${message}\n", io)
+                status = FAILED
+                break
+            }
+            if input == null {
+                break
+            }
+            status = command->run_one(input, io)
+            command.machine->release(mut mark)
+            if command.machine.halted != null {
+                break
+            }
+        }
+    }
+    command.machine.output->flush(io)
+    if command.machine.output.is_broken {
+        stderr::print("jq: error: writing output failed\n", io)
+        return BAD_USAGE
+    }
+    if command.machine.inputs.failures > 0 {
+        return BAD_USAGE
+    }
+    if status == 0 && command.options.has_exit_status && command.machine.halted == null {
+        let last: ?bool = command.machine.output.last
+        if last == null {
+            return 4
+        }
+        return u8(!last)
+    }
+    return status
+}
+
+// Runs the filter on an input and returns jq's exit status.
+fn (command: mut Command)->run_one(input: value::Value, io: std::Io) u8 {
+    let m: mut eval::Machine = mut command.machine
+    let last: ?bool = m.output.last
+    let ended: !eval::Stop = m->start(input, eval::Machine.print, io)
+    if ended.error == null {
+        return 0
+    }
+    // Before an error the results don't count for `--exit-status`.
+    m.output.last = last
+    m.output->flush(io)
+    if m.halted != null {
+        let message: ?value::Value = m.halted.message
+        if message != null && message.kind != kind::NULL {
+            var text: String = m.shown(message)
+            if message.kind != kind::STRING {
+                text->push('\n')
+            }
+            stderr::print(text, io)
+        }
+        let status: i64 = i64(m.halted.status)
+        if status < 0 && !command.options.has_exit_status {
+            return 0
+        }
+        return u8.wrap(math::abs(status))
+    }
+    let kind: String
+    if m.raised.kind == kind::STRING {
+        kind = ""
+    } else {
+        kind = " (not a string)"
+    }
+    stderr::print("jq: error (at ${m->place()})${kind}: ${m.shown(m.raised)}\n", io)
+    return FAILED
+}

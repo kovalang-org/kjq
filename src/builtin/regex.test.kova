@@ -1,0 +1,156 @@
+import kjq::value
+import std
+import std::fs
+import std::testing
+
+// The replacement of `sub` and `gsub` here has two results: `"<\(tojson)>", "-"`.
+fn (r: mut Regexes)->call_for_test(
+    h: mut value::Heap,
+    name: String,
+    xs: []value::Value,
+) value::Value!Raised {
+    let function: ?RegexFunction = find_regex(name)
+    if function == null {
+        panic("no function ${name}")
+    }
+    let flags: ?value::Value
+    if xs.len() > 2 {
+        flags = xs[2]
+    } else {
+        flags = null
+    }
+    let found: value::Value = try r->call(function, mut h, xs[0], xs[1], flags)
+    if function != RegexFunction.Sub && function != RegexFunction.Gsub {
+        return found
+    }
+    var made = Replaced.new()
+    for i in 0..<(found.len() / 2) {
+        let shown: String = "<${json(h, h.item(found, 2 * i + 1))}>"
+        let first: value::Value = h->string(shown)
+        let second: value::Value = h->string("-")
+        try made->add(mut h, h.item(found, 2 * i), [first, second])
+    }
+    return made.finish(mut h, xs[0], h.item(found, found.len() - 1))
+}
+
+// `testdata/regex.txt` has by turns a call, its name before the input and the arguments, and what jq
+// 1.8.2 gives.
+test "regular expressions as jq" (io: std::Io) {
+    var file: fs::FileReader = try fs::FileReader.open("testdata/regex.txt", io)
+    let cases: String = try file->read_all(1 << 20, io)
+    var r = Regexes.new()
+    var given = ""
+    for line in cases.lines() {
+        if !line.starts_with(" ") {
+            given = line.clone()
+            continue
+        }
+        var h = value::Heap.new()
+        let call: value::Value = try h->read_text(given)
+        let before: String = json(h, call)
+        let name: String = h.text(h.item(call, 0)).clone()
+        var xs = List<value::Value>.new()
+        for i in 1..<call.len() {
+            xs->push(h.item(call, i))
+        }
+        let result: value::Value!Raised = r->call_for_test(mut h, name, xs)
+        let shown: String
+        if result.error != null {
+            shown = "error ${json(h, result.error.value)}"
+        } else {
+            shown = json(h, result)
+        }
+        testing::expect("${given} ${shown}" == "${given} ${line.trim()}")
+        testing::expect(json(h, call) == before)
+    }
+}
+
+test "what std::regex has not" {
+    var r = Regexes.new()
+    var h = value::Heap.new()
+    let input: value::Value = h->string("aa")
+    for pattern in [
+        "(?=a)",
+        "(?<!a)",
+        "(?>a)",
+        "a*+",
+        r"(a)\1",
+        r"\Ga",
+        "a**",
+        "a{,2}",
+        "[[:^alpha:]]",
+        "(?<x>a)\\k<x>",
+    ] {
+        let wanted: value::Value = h->string(pattern)
+        let result: value::Value!Raised = r->call(RegexFunction.Test, mut h, input, wanted, null)
+        if result.error == null {
+            panic("no error for ${pattern}")
+        }
+        testing::expect(json(h, result.error.value).ends_with(" is not supported\""))
+    }
+}
+
+test "an empty match beside each character, however many bytes it has" {
+    var r = Regexes.new()
+    var h = value::Heap.new()
+    let input: value::Value = h->string("aé😀")
+    let wanted: value::Value = h->string("")
+    let found: value::Value = try r->call(RegexFunction.Splits, mut h, input, wanted, null)
+    testing::expect(json(h, found) == "[\"\",\"a\",\"é\",\"😀\",\"\"]")
+}
+
+test "patterns too large" {
+    var r = Regexes.new()
+    var h = value::Heap.new()
+    let input: value::Value = h->string("a")
+    for pattern in [
+        "((a{1000}){1000}){10}",
+        "(?:".repeat(100_000),
+        "(a)".repeat(33),
+        "$".repeat(33),
+    ] {
+        let wanted: value::Value = h->string(pattern)
+        let result: value::Value!Raised = r->call(RegexFunction.Test, mut h, input, wanted, null)
+        testing::expect(result.error != null)
+    }
+}
+
+test "a replacement that is no string" {
+    var h = value::Heap.new()
+    let gap: value::Value = h->string("a")
+    var made = Replaced.new()
+    let added: !Raised = made->add(mut h, gap, [value::NULL, value::Value.number(1.0)])
+    if added.error == null {
+        panic("no error")
+    }
+    testing::expect(
+        json(h, added.error.value) == "\"string (\\\"a\\\") and number (1) cannot be added\"",
+    )
+}
+
+test "many patterns" {
+    var r = Regexes.new()
+    var h = value::Heap.new()
+    let input: value::Value = h->string("<77>")
+    for i in 0..<200 {
+        let wanted: value::Value = h->string("<${i % 90}>")
+        let found: value::Value = try r->call(RegexFunction.Test, mut h, input, wanted, null)
+        testing::expect(found.is_truthy() == (i % 90 == 77))
+    }
+}
+
+// Counting from the start of the text for every match would take minutes.
+test "a long text with many matches" {
+    var r = Regexes.new()
+    var h = value::Heap.new()
+    let input: value::Value = h->string("aé-".repeat(200_000))
+    let wanted: value::Value = h->string("(?<x>[a-z]).")
+    let g: value::Value = h->string("g")
+    let found: value::Value = try r->call(RegexFunction.Match, mut h, input, wanted, g)
+    testing::expect(found.len() == 200_000)
+    let last: ?value::Value = h.member(h.item(found, 199_999), "offset")
+    if last == null {
+        panic("no offset")
+    }
+    testing::expect(h.number(last) == 599_997.0)
+}

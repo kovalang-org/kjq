@@ -1,0 +1,244 @@
+import kjq::builtin
+import kjq::query
+
+// The built-ins that take filters, give several results or look outside the filter, by the `id` of
+// `Node.Builtin`. The ids from `VALUE_FUNCTIONS` on are the places in `Machine.functions`.
+const PATH: u32 = 0
+
+const GETPATH: u32 = 1
+
+const RANGE: u32 = 2
+
+const RECURSE: u32 = 3
+
+const INPUT: u32 = 4
+
+const INPUTS: u32 = 5
+
+const DEBUG: u32 = 6
+
+const STDERR: u32 = 7
+
+const INPUT_FILENAME: u32 = 8
+
+const INPUT_LINE_NUMBER: u32 = 9
+
+const NOW: u32 = 10
+
+const HALT: u32 = 11
+
+const HALT_ERROR: u32 = 12
+
+const BUILTINS: u32 = 13
+
+const SEARCH_LIST: u32 = 14
+
+const PROGRAM_ORIGIN: u32 = 15
+
+const JQ_ORIGIN: u32 = 16
+
+const MODULE_META: u32 = 17
+
+const SUB: u32 = 18
+
+const SORT_BY: u32 = 19
+
+const GROUP_BY: u32 = 20
+
+const UNIQUE_BY: u32 = 21
+
+const MIN_BY: u32 = 22
+
+const MAX_BY: u32 = 23
+
+const FIRST: u32 = 24
+
+const LAST: u32 = 25
+
+const LIMIT: u32 = 26
+
+const GSUB: u32 = 27
+
+const TOSTREAM: u32 = 28
+
+const FROMSTREAM: u32 = 29
+
+const LOCALTIME: u32 = 30
+
+const STRFLOCALTIME: u32 = 31
+
+const STRFTIME: u32 = 32
+
+const STRPTIME: u32 = 33
+
+// From here on the places in `Machine.searches`.
+const REGEX_FUNCTIONS: u32 = 50
+
+const VALUE_FUNCTIONS: u32 = 100
+
+fn native(name: String) ?u32 {
+    match name {
+        "path/1" => return PATH
+        "getpath/1" => return GETPATH
+        "range/2" => return RANGE
+        "recurse/0" => return RECURSE
+        "tostream/0" => return TOSTREAM
+        "fromstream/1" => return FROMSTREAM
+        "input/0" => return INPUT
+        "inputs/0" => return INPUTS
+        "debug/0" => return DEBUG
+        "stderr/0" => return STDERR
+        "input_filename/0" => return INPUT_FILENAME
+        "input_line_number/0" => return INPUT_LINE_NUMBER
+        "now/0" => return NOW
+        "localtime/0" => return LOCALTIME
+        "strflocaltime/1" => return STRFLOCALTIME
+        "strftime/1" => return STRFTIME
+        "strptime/1" => return STRPTIME
+        "halt/0" => return HALT
+        "halt_error/1" => return HALT_ERROR
+        "builtins/0" => return BUILTINS
+        "get_search_list/0" => return SEARCH_LIST
+        "get_prog_origin/0" => return PROGRAM_ORIGIN
+        "get_jq_origin/0" => return JQ_ORIGIN
+        "modulemeta/0" => return MODULE_META
+        // Regular expression, flags and replacement: an array of the results.
+        "_sub/3" => return SUB
+        "_gsub/3" => return GSUB
+        "first/1" => return FIRST
+        "last/1" => return LAST
+        "limit/2" => return LIMIT
+        "_sort_by_impl/1" => return SORT_BY
+        "_group_by_impl/1" => return GROUP_BY
+        "_unique_by_impl/1" => return UNIQUE_BY
+        "_min_by_impl/1" => return MIN_BY
+        "_max_by_impl/1" => return MAX_BY
+        _ => return null
+    }
+}
+
+fn gives_many(id: u32) bool {
+    match id {
+        RANGE, RECURSE, TOSTREAM, FROMSTREAM, INPUTS, LIMIT => return true
+        _ => return false
+    }
+}
+
+fn (m: mut Machine)->add_node(node: Node) u32 {
+    m.program.nodes->push(node)
+    return u32(m.program.nodes.len() - 1)
+}
+
+// Replaces the names that the program doesn't define by built-ins and by the variables `names`,
+// whose values are the first of `globals`.
+fn (m: mut Machine)->link_names(names: []String) !query::Refused {
+    var known = Map<String, u32>.new()
+    let first_of_library: usize = m.program.uses.len()
+    var i: usize = 0
+    // The definitions of built-ins that are parsed on the way add their own.
+    for i < m.program.uses.len() {
+        let id: usize = usize(m.program.uses[i].node)
+        let node: Node = m.program.nodes[id]
+        match node {
+            Node.UnknownVariable => {
+                for at, name in names {
+                    if name == m.program.strings[usize(node.name)] {
+                        m.program.nodes[id] = Node.Global{ id: u32(at) }
+                        break
+                    }
+                }
+            }
+            Node.UnknownFunction => {
+                let count: usize = m.program.list(node.arguments).len()
+                let name: String = "${m.program.strings[usize(node.name)]}/${count}"
+                let is_private: bool = name.starts_with("_") && name != "_strindices/1"
+                if !is_private || i >= first_of_library {
+                    let found: ?Node = try m->find_builtin(name, node.arguments, mut known)
+                    if found != null {
+                        m.program.nodes[id] = found
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    try m.program.check()
+}
+
+fn (m: mut Machine)->find_builtin(
+    name: String,
+    arguments: u32,
+    known: mut Map<String, u32>,
+) ?Node!query::Refused {
+    // Those that are only another way to write something.
+    match name {
+        "empty/0" => return Node.Empty
+        "env/0" => return Node.Global{ id: 0 }
+        "select/1" => {
+            return Node.If{
+                condition: m.program.list(arguments)[0],
+                then: query::IDENTITY,
+                otherwise: query::EMPTY,
+            }
+        }
+        "map/1" => {
+            let each: u32 = m->add_node(Node.Iterate{ of: query::IDENTITY, optional: false })
+            let f: u32 = m.program.list(arguments)[0]
+            return Node.Array{ body: m->add_node(Node.Pipe{ left: each, right: f }) }
+        }
+        "range/1" => {
+            m.program.numbers->push("0")
+            let zero = Node.Number{ text: u32(m.program.numbers.len() - 1) }
+            let end: u32 = m.program.list(arguments)[0]
+            let bounds: [2]u32 = [m->add_node(zero), end]
+            return Node.Builtin{ id: RANGE, arguments: m.program->add_list(bounds) }
+        }
+        _ => {}
+    }
+    let id: ?u32 = native(name)
+    if id != null {
+        return Node.Builtin{ id: id, arguments: arguments }
+    }
+    var place: ?u32 = known.get(name)
+    let function: ?builtin::Function = builtin::find(name)
+    if function != null {
+        if place == null {
+            place = u32(m.functions.len())
+            known->put(name.clone(), place)
+            m.functions->push(function)
+        }
+        return Node.Builtin{ id: VALUE_FUNCTIONS + place, arguments: arguments }
+    }
+    let search: ?builtin::RegexFunction = find_search(name)
+    if search != null {
+        if place == null {
+            place = u32(m.searches.len())
+            known->put(name.clone(), place)
+            m.searches->push(search)
+        }
+        return Node.Builtin{ id: REGEX_FUNCTIONS + place, arguments: arguments }
+    }
+    if place == null {
+        let source: ?String = definition(name)
+        if source == null {
+            return null
+        }
+        try m.program->parse("<builtin>", source, query::Part.Library)
+        place = m.program.units[m.program.units.len() - 1].functions[0]
+        known->put(name.clone(), place)
+    }
+    return Node.Call{ function: place, levels: FROM_MAIN, arguments: arguments }
+}
+
+// The functions on regular expressions that have one result: `test`, and with a `_` before its name
+// each that gives an array for a definition to take apart.
+fn find_search(name: String) ?builtin::RegexFunction {
+    if name.starts_with("test/") {
+        return builtin::find_regex(name)
+    }
+    if name.starts_with("_") {
+        return builtin::find_regex(name[1..])
+    }
+    return null
+}

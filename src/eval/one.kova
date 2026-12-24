@@ -1,0 +1,656 @@
+import kjq::builtin
+import kjq::kind
+import kjq::query
+import kjq::value
+import std
+import std::stack
+
+// The result of a node that has at most one.
+fn (m: mut Machine)->one(
+    node: u32,
+    frame: u32,
+    input: Value,
+    tracks: bool,
+    io: std::Io,
+) Value!Stop {
+    let leaf: Node = m.program.nodes[usize(node)]
+    match leaf {
+        Node.Identity => return input
+        // `shape` puts the value in place of `SameKey`'s.
+        Node.Null, Node.SameKey => return NULL
+        Node.Empty => return Stop.None
+        Node.Boolean => return Value.boolean(leaf.value)
+        Node.Number => return m.numbers[usize(leaf.text)]
+        Node.String => return m.strings[usize(leaf.text)]
+        Node.Variable => return m.slots[m.slot(frame, leaf.levels, leaf.slot)].lent()
+        Node.Global => return m.globals[usize(leaf.id)].lent()
+        Node.Field => {
+            if leaf.of == query::IDENTITY {
+                let key: Value = m.strings[usize(leaf.name)]
+                return try m->look(input, key, tracks, leaf.optional)
+            }
+        }
+        _ => {}
+    }
+    if stack::is_low() {
+        return try m->one_on_new_stack(node, frame, input, tracks, io)
+    }
+    let depth: usize = m.depth
+    m.depth += 1
+    let frames: usize = m.frames.len()
+    let kept: usize = m.kept.len()
+    var call: value::Call = value::NO_CALL
+    let result: Value!Stop = m->follow(node, frame, input, tracks, mut call, io)
+    m.depth = depth
+    m.kept->keep_first(kept)
+    m->leave(frames)
+    if result.error != null {
+        return result.error
+    }
+    if call.is_open {
+        m.kept->push(result)
+        m.heap->end_call(call, mut m.kept)
+        return m.kept->pop() ?? NULL
+    }
+    return result
+}
+
+// Goes from node to node as long as the result of the next is the result of the whole.
+fn (m: mut Machine)->follow(
+    first: u32,
+    first_frame: u32,
+    first_input: Value,
+    tracks: bool,
+    call: mut value::Call,
+    io: std::Io,
+) Value!Stop {
+    let frames: usize = m.frames.len()
+    var id: u32 = first
+    var frame: u32 = first_frame
+    var input: Value = first_input
+    var rounds = Rounds{ .. }
+    for {
+        let node: Node = m.program.nodes[usize(id)]
+        match node {
+            Node.Pipe => {
+                input = try m->one(node.left, frame, input, tracks, io)
+                id = node.right
+            }
+            Node.If => {
+                let holds: Value = try m->one(node.condition, frame, input.lent(), false, io)
+                if holds.is_truthy() {
+                    id = node.then
+                } else {
+                    id = node.otherwise
+                }
+            }
+            Node.Bind => {
+                let v: Value = try m->one(node.source, frame, input.lent(), false, io)
+                try m->bind(node.pattern, frame, v, io)
+                rounds->bind(frame)
+                id = node.body
+            }
+            Node.Alternative => {
+                let trail: Trail = m.trail()
+                let left: Value!Stop = m->one(node.left, frame, input.lent(), tracks, io)
+                if left.error != null {
+                    if left.error != Stop.None {
+                        return left.error
+                    }
+                } else if left.is_truthy() {
+                    return left
+                }
+                if tracks {
+                    m->go_back(trail)
+                }
+                id = node.right
+            }
+            Node.Call => {
+                if rounds.calls == 0 && !tracks && m.is_nested() {
+                    call.* = m.heap->begin_call(input)
+                }
+                frame = m->enter(node.function, node.arguments, node.levels, frame, frames)
+                rounds.calls += 1
+                if rounds.calls > 1 {
+                    input = m->next_round(mut rounds, node.function, frame, tracks, input)
+                }
+                id = m.program.functions[usize(node.function)].body
+            }
+            Node.Parameter => {
+                let argument: Argument = m.argument(frame, node.levels, node.index)
+                id = argument.node
+                frame = argument.frame
+            }
+            Node.Scope => {
+                frame = m->open_scope(frame, node.slots)
+                id = node.body
+            }
+            Node.Field => {
+                let v: Value = try m->one(node.of, frame, input, tracks, io)
+                let key: Value = m.strings[usize(node.name)]
+                return try m->look(v, key, tracks, node.optional)
+            }
+            Node.Binary => {
+                let right: Value = try m->one(node.right, frame, input.lent(), false, io)
+                let held: Value = m.heap->keep(right)
+                let left: Value = try m->one(node.left, frame, input, false, io)
+                return try m->operate(node.operator, left, held)
+            }
+            Node.Identity,
+            Node.Null,
+            Node.SameKey,
+            Node.Empty,
+            Node.Boolean,
+            Node.Number,
+            Node.String,
+            Node.Variable,
+            Node.Global => return try m->one(id, frame, input, tracks, io)
+            _ => return try m->compute(node, frame, input, tracks, io)
+        }
+    }
+}
+
+fn (m: mut Machine)->open_scope(frame: u32, slots: u32) u32 {
+    let opened = Frame{
+        parent: frame,
+        slots: u32(m.slots.len()),
+        arguments: u32(m.arguments.len()),
+        is_single: m.frames[usize(frame)].is_single,
+    }
+    m->open(opened, slots)
+    return u32(m.frames.len() - 1)
+}
+
+fn (m: mut Machine)->compute(
+    node: Node,
+    frame: u32,
+    input: Value,
+    tracks: bool,
+    io: std::Io,
+) Value!Stop {
+    match node {
+        Node.Array => return try m->collect(node.body, frame, input, io)
+        Node.And => {
+            let left: Value = try m->one(node.left, frame, input.lent(), false, io)
+            if !left.is_truthy() {
+                return value::FALSE
+            }
+            let right: Value = try m->one(node.right, frame, input, false, io)
+            return Value.boolean(right.is_truthy())
+        }
+        Node.Or => {
+            let left: Value = try m->one(node.left, frame, input.lent(), false, io)
+            if left.is_truthy() {
+                return value::TRUE
+            }
+            let right: Value = try m->one(node.right, frame, input, false, io)
+            return Value.boolean(right.is_truthy())
+        }
+        Node.Try => return try m->attempt(node.body, node.handler, frame, input, tracks, io)
+        Node.Reduce => {
+            let fold: query::Fold = m.program.folds[usize(node.fold)]
+            if m.ignores_input(fold.source) {
+                let state: Value = try m->one(fold.initial, frame, input, tracks, io)
+                return try m->reduce(node.fold, state, frame, NULL, tracks, io)
+            }
+            let state: Value = try m->one(fold.initial, frame, input.lent(), tracks, io)
+            return try m->reduce(node.fold, state, frame, input, tracks, io)
+        }
+        Node.Label => return try m->until_break(node.slot, node.body, frame, input, tracks, io)
+        Node.Break => {
+            let label: Value = m.slots[m.slot(frame, node.levels, node.slot)]
+            return m->raise_break(label)
+        }
+        Node.Assign => {
+            let v: Value = try m->one(node.value, frame, input.lent(), false, io)
+            let change = Change.Set{ value: m.heap->keep(v) }
+            return try m->edit(node.path, change, frame, input, tracks, io)
+        }
+        Node.Modify => {
+            let change = Change.Apply{ filter: node.update }
+            return try m->edit(node.path, change, frame, input, tracks, io)
+        }
+        Node.Update => {
+            let v: Value = try m->one(node.value, frame, input.lent(), false, io)
+            let change = Change.Operate{ operator: node.operator, value: m.heap->keep(v) }
+            return try m->edit(node.path, change, frame, input, tracks, io)
+        }
+        Node.UpdateAlternative => {
+            let v: Value = try m->one(node.value, frame, input.lent(), false, io)
+            let change = Change.Default{ value: m.heap->keep(v) }
+            return try m->edit(node.path, change, frame, input, tracks, io)
+        }
+        Node.Builtin => {
+            let arguments: u32 = node.arguments
+            match node.id {
+                PATH => return try m->path_of(m.program.list(arguments)[0], frame, input, io)
+                FIRST => return try m->first(m.program.list(arguments)[0], frame, input, tracks, io)
+                LAST => return try m->last(m.program.list(arguments)[0], frame, input, io)
+                SUB => {
+                    let sub: builtin::RegexFunction = builtin::RegexFunction.Sub
+                    return try m->substitute(sub, arguments, frame, input, io)
+                }
+                GSUB => {
+                    let gsub: builtin::RegexFunction = builtin::RegexFunction.Gsub
+                    return try m->substitute(gsub, arguments, frame, input, io)
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return try m->with_operands(node, frame, input, tracks, io)
+}
+
+fn (m: mut Machine)->attempt(
+    body: u32,
+    handler: u32,
+    frame: u32,
+    input: Value,
+    tracks: bool,
+    io: std::Io,
+) Value!Stop {
+    let trail: Trail = m.trail()
+    let result: Value!Stop = m->one(body, frame, input, tracks, io)
+    if result.error == null {
+        return result
+    }
+    if result.error != Stop.Raised {
+        return result.error
+    }
+    m->go_back(trail)
+    let raised: Value = m.raised
+    return try m->one(handler, frame, raised, tracks, io)
+}
+
+fn (m: mut Machine)->until_break(
+    slot: u32,
+    body: u32,
+    frame: u32,
+    input: Value,
+    tracks: bool,
+    io: std::Io,
+) Value!Stop {
+    let label: u64 = m->new_label()
+    m.slots[m.slot(frame, 0, slot)] = Value.number(f64(label))
+    let result: Value!Stop = m->one(body, frame, input, tracks, io)
+    if result.error == null {
+        return result
+    }
+    if m.is_break(result.error, label) {
+        return Stop.None
+    }
+    return result.error
+}
+
+// Evaluates each operand, then `combine` makes the result of them.
+fn (m: mut Machine)->with_operands(
+    node: Node,
+    frame: u32,
+    input: Value,
+    tracks: bool,
+    io: std::Io,
+) Value!Stop {
+    let base: usize = m.kept.len()
+    let count: usize = m.operand_count(node)
+    for _ in 0..<count {
+        m.kept->push(NULL)
+    }
+    for step in 0..<count {
+        let operand: Operand = m.operand(node, step)
+        let is_path: bool = tracks && operand.is_path
+        let before: Value
+        if step > 0 {
+            before = m.kept[base + step - 1]
+        } else {
+            before = NULL
+        }
+        let found: Value = try m->one(operand.node, frame, input.lent(), is_path, io)
+        var v: Value = try m->shape(node, step, before, input, found)
+        // No step runs while the last is held. To keep a part of the input would mark it as shared,
+        // and an assignment that has looked for its path could no longer change it in place.
+        if step + 1 < count {
+            v = m.heap->keep(v)
+        }
+        m.kept[base + operand.place] = v
+    }
+    return try m->combine(node, base, input, tracks, io)
+}
+
+// What `combine` takes for the result `v` of the operand `step`; `before` is that of the one before.
+// All that can fail for one operand has to, as in jq, before the next is evaluated.
+fn (m: mut Machine)->shape(
+    node: Node,
+    step: usize,
+    before: Value,
+    input: Value,
+    v: Value,
+) Value!Stop {
+    match node {
+        Node.Object => {
+            // The key is only looked at when its value is there.
+            if step % 2 == 0 {
+                return v
+            }
+            let item: Node = m.program.nodes[usize(m.program.list(node.entries)[step])]
+            match item {
+                Node.SameKey => return try m->look(input.lent(), before, false, false)
+                _ => {}
+            }
+            if before.kind != kind::STRING {
+                return m->raise("Cannot use ${builtin::described(m.heap, before)} as object key")
+            }
+            return v
+        }
+        Node.Interpolation => return try m->write_as(node.format, v)
+        _ => return v
+    }
+}
+
+// The results in an array.
+fn (m: mut Machine)->collect(body: u32, frame: u32, input: Value, io: std::Io) Value!Stop {
+    let node: Node = m.program.nodes[usize(body)]
+    match node {
+        Node.Comma => return try m->collect_items(node.items, frame, input, io)
+        _ => return try m->gather_all(body, frame, input, io)
+    }
+}
+
+fn (m: mut Machine)->gather_all(body: u32, frame: u32, input: Value, io: std::Io) Value!Stop {
+    let start: usize = m.heap.start_array()
+    let rest = Rest{ step: Step.Gather, next: 0, .. }
+    let ended: !Stop = m->run_with(body, frame, input, false, rest, io)
+    if ended.error != null {
+        m.heap->drop_gathered(start)
+        return ended.error
+    }
+    return m.heap->gathered_array(start)
+}
+
+// The results of each node, one after the other, in an array.
+fn (m: mut Machine)->collect_items(nodes: u32, frame: u32, input: Value, io: std::Io) Value!Stop {
+    let base: usize = m.kept.len()
+    for i in 0..<m.program.list(nodes).len() {
+        let node: u32 = m.program.list(nodes)[i]
+        if m.is_single(node, frame) {
+            let item: Value!Stop = m->one(node, frame, input.lent(), false, io)
+            if item.error == null {
+                m.kept->push(m.heap->keep(item))
+            } else if item.error != Stop.None {
+                return item.error
+            }
+        } else {
+            let items: Value = try m->gather_all(node, frame, input.lent(), io)
+            for j in 0..<items.len() {
+                m.kept->push(m.heap.item(items, j))
+            }
+        }
+    }
+    let all: Value = m.heap->array(m.kept[base..])
+    m.kept->keep_first(base)
+    return all
+}
+
+// A node whose results are needed for the result of another.
+struct Operand {
+    node: u32,
+    // Its place among the operands, which `combine` finds them by.
+    place: usize,
+    // Whether its path is the start of the whole's.
+    is_path: bool = false,
+}
+
+fn (m: Machine).operand_count(node: Node) usize {
+    match node {
+        Node.Object => return m.program.list(node.entries).len()
+        Node.Interpolation => return m.program.list(node.parts).len() / 2
+        Node.Builtin => return m.program.list(node.arguments).len()
+        Node.Slice => return 3
+        Node.Index, Node.Binary => return 2
+        Node.Field, Node.Negate => return 1
+        _ => return 0
+    }
+}
+
+// The operands in the order in which jq evaluates them: all others run again for each result of the
+// first.
+fn (m: Machine).operand(node: Node, step: usize) Operand {
+    match node {
+        Node.Object => return Operand{ node: m.program.list(node.entries)[step], place: step, .. }
+        Node.Interpolation => {
+            let parts: []u32 = m.program.list(node.parts)
+            let place: usize = parts.len() / 2 - 1 - step
+            return Operand{ node: parts[2 * place + 1], place: place, .. }
+        }
+        Node.Builtin => {
+            let arguments: []u32 = m.program.list(node.arguments)
+            var place: usize = arguments.len() - 1 - step
+            if node.id == RANGE {
+                place = step
+            }
+            return Operand{ node: arguments[place], place: place, .. }
+        }
+        Node.Slice => {
+            match step {
+                0 => return Operand{ node: node.from, place: 1, .. }
+                1 => return Operand{ node: node.to, place: 2, .. }
+                _ => return Operand{ node: node.of, place: 0, is_path: true }
+            }
+        }
+        Node.Index => {
+            if step == 0 {
+                return Operand{ node: node.key, place: 1, .. }
+            }
+            return Operand{ node: node.of, place: 0, is_path: true }
+        }
+        Node.Binary => {
+            if step == 0 {
+                return Operand{ node: node.right, place: 1, .. }
+            }
+            return Operand{ node: node.left, place: 0, .. }
+        }
+        Node.Field => return Operand{ node: node.of, place: 0, is_path: true }
+        Node.Negate => return Operand{ node: node.of, place: 0, .. }
+        _ => panic("no operands")
+    }
+}
+
+// The node's result from those of its operands, which are in `kept` from `base` on.
+fn (m: mut Machine)->combine(
+    node: Node,
+    base: usize,
+    input: Value,
+    tracks: bool,
+    io: std::Io,
+) Value!Stop {
+    match node {
+        Node.Object => {
+            let count: usize = m.program.list(node.entries).len()
+            return m.heap->object(mut m.kept[base..<(base + count)])
+        }
+        Node.Interpolation => return m->interpolate(node.parts, base)
+        Node.Format => return try m->write_as(node.format, input)
+        Node.Builtin => {
+            if node.id < VALUE_FUNCTIONS {
+                return try m->call_native(node.id, base, input, tracks, io)
+            }
+            let function: builtin::Function = m.functions[usize(node.id - VALUE_FUNCTIONS)]
+            var arguments: [4]Value = [input, NULL, NULL, NULL]
+            for i in 1..<(m.kept.len() - base + 1) {
+                arguments[i] = m.kept[base + i - 1]
+            }
+            let result: Value!builtin::Raised = function.call(mut m.heap, arguments)
+            if result.error != null {
+                return m->fail(result.error)
+            }
+            return result
+        }
+        Node.Field => {
+            let of: Value = m.kept[base]
+            let key: Value = m.strings[usize(node.name)]
+            return try m->look(of, key, tracks, node.optional)
+        }
+        Node.Index => {
+            let of: Value = m.kept[base]
+            let key: Value = m.kept[base + 1]
+            return try m->look(of, key, tracks, node.optional)
+        }
+        Node.Slice => {
+            let of: Value = m.kept[base]
+            let from: Value = m.kept[base + 1]
+            let to: Value = m.kept[base + 2]
+            if tracks {
+                return try m->look(
+                    of,
+                    builtin::slice_key(mut m.heap, from, to),
+                    true,
+                    node.optional,
+                )
+            }
+            let part: Value!builtin::Raised = builtin::slice(mut m.heap, of, from, to)
+            if part.error != null {
+                if node.optional {
+                    return Stop.None
+                }
+                return m->fail(part.error)
+            }
+            return part
+        }
+        Node.Binary => {
+            let left: Value = m.kept[base]
+            let right: Value = m.kept[base + 1]
+            return try m->operate(node.operator, left, right)
+        }
+        Node.Negate => {
+            let of: Value = m.kept[base]
+            let result: Value!builtin::Raised = builtin::negate(mut m.heap, of)
+            if result.error != null {
+                return m->fail(result.error)
+            }
+            return result
+        }
+        _ => panic("nothing to combine")
+    }
+}
+
+fn (m: mut Machine)->fail(cause: builtin::Raised) Stop {
+    m.raised = cause.value
+    return Stop.Raised
+}
+
+// `v[key]`.
+fn (m: mut Machine)->look(v: Value, key: Value, tracks: bool, optional: bool) Value!Stop {
+    if tracks && !v.is_same(m.at) {
+        let place: String = "element ${builtin::brief(m.heap, key)} of ${builtin::brief(m.heap, v)}"
+        return m->raise("Invalid path expression near attempt to access ${place}")
+    }
+    var item: Value = NULL
+    if v.kind == kind::OBJECT && key.kind == kind::STRING {
+        item = m.heap.member(v, m.heap.text(key)) ?? NULL
+    } else {
+        let found: Value!builtin::Raised = builtin::index(mut m.heap, v, key)
+        if found.error != null {
+            if optional {
+                return Stop.None
+            }
+            return m->fail(found.error)
+        }
+        item = found
+    }
+    if tracks {
+        item = item.lent()
+        m->go_to(key, item)
+    }
+    return item
+}
+
+fn (m: mut Machine)->operate(operator: query::Operator, a: Value, b: Value) Value!Stop {
+    if a.kind == kind::NUMBER && b.kind == kind::NUMBER && a.len() == 0 && b.len() == 0 {
+        let x: f64 = m.heap.number(a)
+        let y: f64 = m.heap.number(b)
+        match operator {
+            query::Operator.Add => return Value.number(x + y)
+            query::Operator.Subtract => return Value.number(x - y)
+            query::Operator.Multiply => return Value.number(x * y)
+            _ => {}
+        }
+    }
+    let result: Value!builtin::Raised
+    match operator {
+        query::Operator.Add => result = builtin::add(mut m.heap, a, b)
+        query::Operator.Subtract => result = builtin::subtract(mut m.heap, a, b)
+        query::Operator.Multiply => result = builtin::multiply(mut m.heap, a, b)
+        query::Operator.Divide => result = builtin::divide(mut m.heap, a, b)
+        query::Operator.Modulo => result = builtin::remainder(mut m.heap, a, b)
+        query::Operator.Equal => return Value.boolean(try m->is_equal(a, b))
+        query::Operator.NotEqual => return Value.boolean(!(try m->is_equal(a, b)))
+        query::Operator.Less => return Value.boolean((try m->compare(a, b)) < 0)
+        query::Operator.LessOrEqual => return Value.boolean((try m->compare(a, b)) <= 0)
+        query::Operator.Greater => return Value.boolean((try m->compare(a, b)) > 0)
+        query::Operator.GreaterOrEqual => return Value.boolean((try m->compare(a, b)) >= 0)
+    }
+    if result.error != null {
+        return m->fail(result.error)
+    }
+    return result
+}
+
+fn (m: mut Machine)->is_equal(a: Value, b: Value) bool!Stop {
+    if a.kind == kind::STRING && b.kind == kind::STRING {
+        return m.heap.text(a) == m.heap.text(b)
+    }
+    let same: bool!builtin::Raised = builtin::equal(mut m.heap, a, b)
+    if same.error != null {
+        return m->fail(same.error)
+    }
+    return same
+}
+
+fn (m: mut Machine)->compare(a: Value, b: Value) i32!Stop {
+    let order: i32!builtin::Raised = builtin::compare(mut m.heap, a, b)
+    if order.error != null {
+        return m->fail(order.error)
+    }
+    return order
+}
+
+fn (m: mut Machine)->interpolate(parts: u32, base: usize) Value {
+    let count: usize = m.program.list(parts).len() / 2
+    var text: Value = m.strings[usize(m.program.list(parts)[0])]
+    for i in 0..<count {
+        let piece: Value = m.kept[base + i]
+        text = m.heap->join_strings(text, piece)
+        let next: Value = m.strings[usize(m.program.list(parts)[2 * i + 2])]
+        text = m.heap->join_strings(text, next)
+    }
+    return text
+}
+
+fn (m: mut Machine)->write_as(format: query::Format, v: Value) Value!Stop {
+    let name: String
+    match format {
+        query::Format.Text => name = "text"
+        query::Format.Json => name = "json"
+        query::Format.Csv => name = "csv"
+        query::Format.Tsv => name = "tsv"
+        query::Format.Html => name = "html"
+        query::Format.Uri => name = "uri"
+        query::Format.Urid => name = "urid"
+        query::Format.Sh => name = "sh"
+        query::Format.Base64 => name = "base64"
+        query::Format.Base64d => name = "base64d"
+        query::Format.Unknown => {
+            let unknown: String = m.program.strings[usize(format.name)].clone()
+            return m->raise("${unknown} is not a valid format")
+        }
+    }
+    let write: ?fn(mut Heap, Value) Value!builtin::Raised = builtin::find_format(name)
+    if write == null {
+        panic("a format is missing")
+    }
+    let text: Value!builtin::Raised = write(mut m.heap, v)
+    if text.error != null {
+        return m->fail(text.error)
+    }
+    return text
+}

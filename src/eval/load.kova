@@ -1,0 +1,371 @@
+import kjq::kind
+import kjq::query
+import kjq::value
+import std
+import std::math
+import std::env
+import std::fs
+import std::path
+
+/// Reads the filter and the libraries it imports. `names` are its variables from outside, without
+/// the `$`; their values are `globals`.
+pub fn (m: mut Machine)->load(
+    source: String,
+    names: []String,
+    globals: []Value,
+    io: std::Io,
+) !query::Refused {
+    m.globals->clear()
+    m.globals->append(globals)
+    try m.program->parse("<top-level>", source, query::Part.Main)
+    var loaded = List<Loaded>.new()
+    try m->load_imports(0, m.program_origin.clone(), mut loaded, io)
+    if !m.is_embedded {
+        try m->load_home(mut loaded, io)
+    }
+    try m->link_names(names)
+    m->prepare()
+    m->open(Frame{ parent: 0, slots: 0, arguments: 0, is_single: true }, m.program.units[0].slots)
+}
+
+// A library that has been read, by its path.
+struct Loaded {
+    path: String,
+    unit: u32,
+    is_loading: bool,
+}
+
+// How many libraries may import each other in a row: each is read inside the one before.
+const MAX_IMPORTS: usize = 200
+
+// The program's constants as values, and how many results its nodes have.
+fn (m: mut Machine)->prepare() {
+    for i in m.numbers.len()..<m.program.numbers.len() {
+        let literal: Value = m.heap->number_from(m.program.numbers[i]) ?? NULL
+        // Without its text unless that says more. From 2^53 on, `==` tells literals of one `f64` apart.
+        let number = Value.number(m.heap.number(literal))
+        if (
+            math::abs(m.heap.number(number)) < 9007199254740992.0
+            && m.shown(number) == m.shown(literal)
+        ) {
+            m.numbers->push(number.written())
+        } else {
+            m.numbers->push(literal)
+        }
+    }
+    for i in m.strings.len()..<m.program.strings.len() {
+        m.strings->push(m.heap->string(m.program.strings[i]))
+    }
+    m->count_results()
+    m.reads_or_prints = false
+    for node in m.program.nodes {
+        match node {
+            Node.Builtin => {
+                if node.id == INPUT || node.id == DEBUG || node.id == STDERR {
+                    m.reads_or_prints = true
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// The value of a constant node.
+fn (m: mut Machine)->constant(node: u32, io: std::Io) Value {
+    let result: Value!Stop = m->one(node, 0, NULL, false, io)
+    if result.error != null {
+        return NULL
+    }
+    return result
+}
+
+fn refuse(message: String) query::Refused {
+    return query::Refused{ messages: List<String>.from(["jq: error: ${message}\n"]) }
+}
+
+fn (m: mut Machine)->load_imports(
+    unit: usize,
+    origin: String,
+    loaded: mut List<Loaded>,
+    io: std::Io,
+) !query::Refused {
+    let count: usize = m.program.units[unit].imports.len()
+    if count == 0 {
+        return
+    }
+    if m.is_embedded {
+        return refuse("import and include are not supported here")
+    }
+    m->open(Frame{ parent: 0, slots: 0, arguments: 0, is_single: true }, 0)
+    m->prepare()
+    for i in (0..<count).reversed() {
+        let from: query::Import = m.program.units[unit].imports[i]
+        let metadata: Value = m->constant(from.metadata, io)
+        let name: String = m.program.strings[usize(from.path)].clone()
+        let search: ?Value = m.heap.member(metadata, "search")
+        let is_optional: bool = (m.heap.member(metadata, "optional") ?? NULL).is_truthy()
+        let places: List<String> = m.places(search)
+        let found: String!NotFound = m.find_library(name, places, from.is_data, origin, io)
+        if found.error != null {
+            if is_optional {
+                continue
+            }
+            return refuse(found.error.message)
+        }
+        if from.is_data {
+            let v: Value = try m->load_data(found, io)
+            m.globals->push(v)
+            m.program->link(unit, i, u32(m.globals.len() - 1))
+        } else {
+            m.program->link(unit, i, try m->load_library(found, mut loaded, io))
+        }
+    }
+    m.frames->clear()
+}
+
+fn (m: mut Machine)->load_library(
+    file: String,
+    loaded: mut List<Loaded>,
+    io: std::Io,
+) u32!query::Refused {
+    var nested: usize = 0
+    for library in loaded {
+        nested += usize(u8(library.is_loading))
+        if library.path == file {
+            if library.is_loading {
+                return refuse("circular import of ${file}")
+            }
+            return library.unit
+        }
+    }
+    if nested == MAX_IMPORTS {
+        return refuse("imports nested too deep at ${file}")
+    }
+    let source: String!std::IoError = read_file(file, io)
+    if source.error != null {
+        return refuse("loading data file ${file}: ${reason(source.error)}")
+    }
+    try m.program->parse(file.clone(), source, query::Part.Library)
+    let unit: usize = m.program.units.len() - 1
+    let place: usize = loaded.len()
+    loaded->push(Loaded{ path: file.clone(), unit: u32(unit), is_loading: true })
+    try m->load_imports(unit, path::dirname(file).clone(), mut loaded, io)
+    loaded[place].is_loading = false
+    return u32(unit)
+}
+
+// The definitions in `~/.jq`, if it is a file.
+fn (m: mut Machine)->load_home(loaded: mut List<Loaded>, io: std::Io) !query::Refused {
+    let home: ?String = env::get("HOME", io)
+    if home == null {
+        return
+    }
+    let file: String = "${home}/.jq"
+    if !is_file(file, io) {
+        return
+    }
+    let unit: u32 = try m->load_library(file, mut loaded, io)
+    m.program.units[0].imports->push(
+        query::Import{ path: 0, alias: null, is_data: false, metadata: query::NULL },
+    )
+    m.program->link(0, m.program.units[0].imports.len() - 1, unit)
+}
+
+fn is_file(file: String, io: std::Io) bool {
+    let stat: ?fs::Stat!std::IoError = fs::stat(file, io)
+    return stat.error == null && stat != null && stat.kind != fs::Kind.Dir
+}
+
+pub fn read_file(file: String, io: std::Io) String!std::IoError {
+    var reader = try fs::FileReader.open(file, io)
+    return try reader->read_all(1 << 30, io)
+}
+
+// All values of the file in an array.
+fn (m: mut Machine)->load_data(file: String, io: std::Io) Value!query::Refused {
+    let source: String!std::IoError = read_file(file, io)
+    if source.error != null {
+        return refuse("loading data file ${file}: ${reason(source.error)}")
+    }
+    let all: Value!value::JsonError = m.heap->read_all(source)
+    if all.error != null {
+        return refuse("loading data file ${file}: ${all.error}")
+    }
+    return all
+}
+
+struct NotFound implements std::Error {
+    message: String,
+}
+
+// Where an import looks: in the directories `search`, or in the current one and those of `-L`.
+fn (m: Machine).places(search: ?Value) List<String> {
+    var places = List<String>.new()
+    if search == null {
+        places->push(".")
+        places->append(m.library_paths.clone())
+    } else if search.kind == kind::ARRAY {
+        for i in 0..<search.len() {
+            let place: Value = m.heap.item(search, i)
+            if place.kind == kind::STRING {
+                places->push(m.heap.text(place).clone())
+            }
+        }
+    } else if search.kind == kind::STRING {
+        places->push(m.heap.text(search).clone())
+    }
+    return places
+}
+
+// The file of the library `name` in one of the directories `places`.
+fn (m: Machine).find_library(
+    name: String,
+    places: []String,
+    is_data: bool,
+    origin: String,
+    io: std::Io,
+) String!NotFound {
+    try check_name(name)
+    let suffix: String
+    if is_data {
+        suffix = ".json"
+    } else {
+        suffix = ".jq"
+    }
+    for place in places {
+        let directory: String = m.expand(place, origin, io)
+        for candidate in [
+            "${directory}/${name}${suffix}",
+            "${directory}/${name}/jq/main${suffix}",
+            "${directory}/${name}/${path::basename(name)}${suffix}",
+        ] {
+            if is_file(candidate, io) {
+                let real: ?String!std::IoError = fs::realpath(candidate, io)
+                if real.error == null && real != null {
+                    return real.clone()
+                }
+                return candidate.clone()
+            }
+        }
+    }
+    return NotFound{ message: "module not found: ${name}" }
+}
+
+// The directory that an entry of a search path means.
+fn (m: Machine).expand(place: String, origin: String, io: std::Io) String {
+    // As in jq, for libraries too: the current directory.
+    if place == "." {
+        return "."
+    }
+    if place == "~" || place.starts_with("~/") {
+        return "${env::get("HOME", io) ?? "~"}${place[1..]}"
+    }
+    if place.starts_with("$ORIGIN/") {
+        return "${m.jq_origin}/${place[8..]}"
+    }
+    if place.starts_with("/") {
+        return place.clone()
+    }
+    return "${origin}/${place}"
+}
+
+fn check_name(name: String) !NotFound {
+    if name.contains("\0") {
+        return NotFound{ message: "Module path contains a NUL byte" }
+    }
+    if name.contains("\\") {
+        return NotFound{
+            message: "Modules must be named by relative paths using '/', not '\\' (${name})",
+        }
+    }
+    var last: ?String = null
+    for part in name.split("/") {
+        if part == ".." {
+            return NotFound{
+                message: "Relative paths to modules may not traverse to parent directories (${name})",
+            }
+        }
+        if last != null && last == part {
+            return NotFound{
+                message: "module names must not have equal consecutive components: ${name}",
+            }
+        }
+        last = part.clone()
+    }
+}
+
+// `modulemeta`: what the library says of itself.
+fn (m: mut Machine)->module_meta(name: Value, io: std::Io) Value!Stop {
+    if name.kind != kind::STRING {
+        return m->raise("modulemeta input module name must be a string")
+    }
+    if m.is_embedded {
+        return m->raise("modulemeta is not supported here")
+    }
+    let wanted: String = m.heap.text(name).clone()
+    let found: String!NotFound = m.find_library(wanted, m.library_paths, false, ".", io)
+    if found.error != null {
+        return m->raise(found.error.message)
+    }
+    let source: String!std::IoError = read_file(found, io)
+    if source.error != null {
+        return m->raise("${source.error}")
+    }
+    // On a stack of its own, as reading a text takes much.
+    let text: String!query::Refused
+    let cpu: std::Cpu = io.cpu()
+    taskgroup (cpu) {
+        text = spawn describe_module(found, source, io)
+    }
+    if text.error != null {
+        return m->raise(text.error.messages.join("\n"))
+    }
+    let meta: Value!value::JsonError = m.heap->read_text(text)
+    if meta.error != null {
+        return m->raise("${meta.error}")
+    }
+    return meta
+}
+
+// As JSON text: it has a machine of its own.
+fn describe_module(file: String, source: String, io: std::Io) String!query::Refused {
+    var m = Machine.new()
+    try m.program->parse(file.clone(), source, query::Part.Library)
+    m->open(Frame{ parent: 0, slots: 0, arguments: 0, is_single: true }, 0)
+    m->prepare()
+    let unit: query::Unit = m.program.units[0].clone()
+    var meta: Value = m->constant(unit.metadata, io)
+    if meta.kind != kind::OBJECT {
+        meta = value::EMPTY_OBJECT
+    }
+    var dependencies: Value = value::EMPTY_ARRAY
+    for from in unit.imports {
+        var entry: Value = m->constant(from.metadata, io)
+        if entry.kind != kind::OBJECT {
+            entry = value::EMPTY_OBJECT
+        }
+        if from.alias != null {
+            let alias: Value = m.strings[usize(from.alias)]
+            entry = m->with_member(entry, "as", alias)
+        }
+        entry = m->with_member(entry, "is_data", Value.boolean(from.is_data))
+        let name: Value = m.strings[usize(from.path)]
+        entry = m->with_member(entry, "relpath", name)
+        dependencies = m.heap->push(dependencies, entry)
+    }
+    meta = m->with_member(meta, "deps", dependencies)
+    var definitions: Value = value::EMPTY_ARRAY
+    for id in unit.functions {
+        let function: query::Function = m.program.functions[usize(id)]
+        let name: String = m.program.strings[usize(function.name)]
+        let shown: Value = m.heap->string("${name}/${function.parameters}")
+        definitions = m.heap->push(definitions, shown)
+    }
+    meta = m->with_member(meta, "defs", definitions)
+    return m.shown(meta)
+}
+
+fn (m: mut Machine)->with_member(object: Value, name: String, v: Value) Value {
+    let key: Value = m.heap->string(name)
+    return m.heap->put(object, key, v)
+}

@@ -1,0 +1,572 @@
+// The filter language: `Program.parse` turns a filter's text into the tree that is walked for each
+// input. A node names its operands by their index in `Program.nodes`, and everything a walk needs
+// is found while parsing:
+//
+// - A variable is a slot in a frame. A frame is opened by a call of a function that has parameters
+//   or slots, by a `Node.Scope`, and once for the main filter; nothing else opens one. `levels`
+//   counts frames outwards from the current one. A function's body runs in a frame whose parent is
+//   the frame `levels` names in the `Node.Call`, an argument in the frame its call was made from.
+// - No two bindings of a frame share a slot, so a value piped on from inside a binding meets no
+//   other binding that overwrites it. Only a new call or scope can run the same code again before
+//   it has finished, and it has its own frame.
+// - A name defined in the same text is resolved. Others are listed in `Program.uses` until
+//   `Program.link`, or the evaluator with its built-ins and named arguments, replaces their nodes.
+//
+// Only what jq lowers without a trace is lowered: `.["a"]` is `.a`, a left out part of a slice is
+// null, a left out `else` or third part of `foreach` is `.`, `def f($a): b` is `def f(a): a as $a |
+// b`, and `$__loc__` is its object.
+
+import std
+
+// In every program, at these indices.
+pub const IDENTITY: u32 = 0
+pub const EMPTY: u32 = 1
+pub const NULL: u32 = 2
+
+// Fields without a comment are indices in `Program.nodes`. jq's order of results is given where it
+// isn't left to right: "`b` first" means that `a` runs for each result of `b`.
+pub enum Node {
+    Identity,
+    // Gives nothing: the body of `[]`, and the handler of a `try` without `catch`.
+    Empty,
+    Null,
+    Boolean {
+        value: bool,
+    },
+    // `text` is an index in `Program.numbers`.
+    Number {
+        text: u32,
+    },
+    // `text` is an index in `Program.strings`.
+    String {
+        text: u32,
+    },
+    // `@json` alone.
+    Format {
+        format: Format,
+    },
+    // `parts` is a list of strings and nodes by turns, first and last a string. The last node is
+    // evaluated first.
+    Interpolation {
+        format: Format,
+        parts: u32,
+    },
+    Array {
+        body: u32,
+    },
+    // `entries` is a list of keys and values by turns.
+    Object {
+        entries: u32,
+    },
+    // As the value of an object's entry: the input's field with the entry's key, for `{"a\(1)"}`.
+    SameKey,
+    // `name` is an index in `Program.strings`. `optional` is for the error of this step alone, not
+    // for those of `of`; so in the next three.
+    Field {
+        of: u32,
+        name: u32,
+        optional: bool,
+    },
+    // `key` first. It takes the input of the whole, not the results of `of`; so in `Slice`.
+    Index {
+        of: u32,
+        key: u32,
+        optional: bool,
+    },
+    // `from` first, then `to`.
+    Slice {
+        of: u32,
+        from: u32,
+        to: u32,
+        optional: bool,
+    },
+    Iterate {
+        of: u32,
+        optional: bool,
+    },
+    // A chain of pipes goes down on the right.
+    Pipe {
+        left: u32,
+        right: u32,
+    },
+    // `items` is a list.
+    Comma {
+        items: u32,
+    },
+    Negate {
+        of: u32,
+    },
+    // `right` first. A chain goes down on the left, as deep as it is long.
+    Binary {
+        operator: Operator,
+        left: u32,
+        right: u32,
+    },
+    And {
+        left: u32,
+        right: u32,
+    },
+    Or {
+        left: u32,
+        right: u32,
+    },
+    // `left // right`
+    Alternative {
+        left: u32,
+        right: u32,
+    },
+    // `path = value`, `value` first.
+    Assign {
+        path: u32,
+        value: u32,
+    },
+    // `path |= update`
+    Modify {
+        path: u32,
+        update: u32,
+    },
+    // `path += value` and the like, `value` first and with the input of the whole.
+    Update {
+        operator: Operator,
+        path: u32,
+        value: u32,
+    },
+    // `path //= value`, as `Update`.
+    UpdateAlternative {
+        path: u32,
+        value: u32,
+    },
+    If {
+        condition: u32,
+        then: u32,
+        otherwise: u32,
+    },
+    Try {
+        body: u32,
+        handler: u32,
+    },
+    // `fold` is an index in `Program.folds`.
+    Reduce {
+        fold: u32,
+    },
+    Foreach {
+        fold: u32,
+    },
+    // `pattern` is an index in `Program.patterns`.
+    Bind {
+        source: u32,
+        pattern: u32,
+        body: u32,
+    },
+    // `slot` holds nothing: with its frame it tells a running label from all others.
+    Label {
+        slot: u32,
+        body: u32,
+    },
+    Break {
+        levels: u32,
+        slot: u32,
+    },
+    Variable {
+        levels: u32,
+        slot: u32,
+    },
+    // Runs an argument of the function whose frame is `levels` out. As an argument itself it can
+    // be passed on as it is, so that a recursive function's arguments don't become a chain.
+    Parameter {
+        levels: u32,
+        index: u32,
+    },
+    // `function` is an index in `Program.functions`, `arguments` a list of nodes.
+    Call {
+        function: u32,
+        levels: u32,
+        arguments: u32,
+    },
+    // An argument that binds variables: runs `body` in a new frame.
+    Scope {
+        slots: u32,
+        body: u32,
+    },
+    // Not defined in the filter. `name` is an index in `Program.strings`.
+    UnknownFunction {
+        name: u32,
+        arguments: u32,
+    },
+    UnknownVariable {
+        name: u32,
+    },
+    // What the evaluator puts in place of the unknown. The parser makes none.
+    Builtin {
+        id: u32,
+        arguments: u32,
+    },
+    Global {
+        id: u32,
+    },
+}
+
+pub enum Operator {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Modulo,
+    Equal,
+    NotEqual,
+    Less,
+    LessOrEqual,
+    Greater,
+    GreaterOrEqual,
+}
+
+pub enum Format {
+    Text,
+    Json,
+    Csv,
+    Tsv,
+    Html,
+    Uri,
+    Urid,
+    Sh,
+    Base64,
+    Base64d,
+    // An error when it runs, not before. `name` is an index in `Program.strings`.
+    Unknown {
+        name: u32,
+    },
+}
+
+// What a value is taken apart with. The lists hold indices in `Program.patterns`.
+pub enum Pattern {
+    Variable {
+        slot: u32,
+    },
+    // jq takes the items from the last to the first.
+    Array {
+        items: u32,
+    },
+    // `entries` is a list of keys (nodes, whose input is the value taken apart) and patterns by
+    // turns.
+    Object {
+        entries: u32,
+    },
+    // `a ?// b`: if a pattern or what runs after it fails, the next one is tried. The `count` slots
+    // from `slot` on are null before each.
+    Alternatives {
+        items: u32,
+        slot: u32,
+        count: u32,
+    },
+}
+
+pub struct Fold {
+    pub source: u32,
+    pub pattern: u32,
+    pub initial: u32,
+    pub update: u32,
+    pub extract: u32,
+    // For the state between two results of `source`.
+    pub state: u32,
+}
+
+pub struct Function {
+    // An index in `Program.strings`.
+    pub name: u32,
+    pub parameters: u32,
+    pub slots: u32,
+    pub body: u32,
+}
+
+pub struct Import {
+    // Indices in `Program.strings`.
+    pub path: u32,
+    // Null for `include`.
+    pub alias: ?u32,
+    pub is_data: bool,
+    // The node of a constant object, or `NULL`.
+    pub metadata: u32,
+}
+
+// One text: the main filter or a library.
+pub struct Unit {
+    pub file: String,
+    pub source: String,
+    // The node of a constant object, or `NULL`.
+    pub metadata: u32,
+    pub imports: List<Import>,
+    // The functions at the top, in order.
+    pub functions: List<u32>,
+    // The main filter and its frame.
+    pub body: u32,
+    pub slots: u32,
+}
+
+// Where a function or an unknown variable is named.
+pub struct Use {
+    pub node: u32,
+    pub unit: u32,
+    // The function it is in, or `MAIN`.
+    function: u32,
+    start: u32,
+    end: u32,
+}
+
+const MAIN: u32 = u32.MAX
+
+pub enum Part {
+    Main,
+    Library,
+}
+
+// The messages as jq writes them, without its last line that counts them.
+pub struct Refused implements std::Error {
+    pub messages: List<String>,
+}
+
+pub struct Program {
+    pub nodes: List<Node>,
+    pub patterns: List<Pattern> = List<Pattern>.new(),
+    pub folds: List<Fold> = List<Fold>.new(),
+    pub functions: List<Function> = List<Function>.new(),
+    // As written, which JSON doesn't allow for all: `.5`, `1.`, `007`. Some start with `-`.
+    pub numbers: List<String> = List<String>.new(),
+    pub strings: List<String> = List<String>.new(),
+    // Each list's length, then its items.
+    lists: List<u32> = List<u32>.new(),
+    pub units: List<Unit> = List<Unit>.new(),
+    pub uses: List<Use> = List<Use>.new(),
+}
+
+pub fn Program.new() Program {
+    return Program{ nodes: List<Node>.from([Node.Identity, Node.Empty, Node.Null]), .. }
+}
+
+pub fn (program: Program).list(list: u32) []u32 in program {
+    let start: usize = usize(list) + 1
+    return program.lists[start..<(start + usize(program.lists[usize(list)]))]
+}
+
+pub fn (program: mut Program)->add_list(items: []u32) u32 {
+    let list: u32 = u32(program.lists.len())
+    program.lists->push(u32(items.len()))
+    program.lists->append(items)
+    return list
+}
+
+// Defines what `unit` imports with its import number `index`: the functions of the unit `target`,
+// or for data the variables, as `Node.Global` with `target`. The first definition wins, so jq's
+// order is from the last import to the first.
+pub fn (program: mut Program)->link(unit: usize, index: usize, target: u32) {
+    let import_: Import = program.units[unit].imports[index]
+    let alias: String
+    if import_.alias != null {
+        alias = program.strings[usize(import_.alias)].clone()
+    } else {
+        alias = ""
+    }
+    for i in 0..<program.uses.len() {
+        let named: Use = program.uses[i]
+        if usize(named.unit) != unit {
+            continue
+        }
+        let node: Node = program.nodes[usize(named.node)]
+        match node {
+            Node.UnknownVariable => {
+                let name: String = program.strings[usize(node.name)]
+                if import_.is_data && (name == alias || without_module(name, alias) == alias) {
+                    program.nodes[usize(named.node)] = Node.Global{ id: target }
+                }
+            }
+            Node.UnknownFunction => {
+                let name: ?String = without_module(program.strings[usize(node.name)], alias)
+                if import_.is_data || name == null {
+                    continue
+                }
+                let count: usize = program.list(node.arguments).len()
+                let found: ?u32 = program.find_function(usize(target), name, count)
+                if found != null {
+                    program.nodes[usize(named.node)] = Node.Call{
+                        function: found,
+                        levels: 0,
+                        arguments: node.arguments,
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// What follows `module::` in a name; all of it without a module, as for `include`.
+fn without_module(name: String, module: String) ?String in name {
+    if module.len() == 0 {
+        return name
+    }
+    if !name.starts_with(module) || !name[module.len()..].starts_with("::") {
+        return null
+    }
+    return name[(module.len() + 2)..]
+}
+
+fn (program: Program).find_function(unit: usize, name: String, parameters: usize) ?u32 {
+    for id in program.units[unit].functions.reversed() {
+        let function: Function = program.functions[usize(id)]
+        if (
+            usize(function.parameters) == parameters
+            && program.strings[usize(function.name)] == name
+        ) {
+            return id
+        }
+    }
+    return null
+}
+
+// Refuses the program if a name is still unknown. As in jq, a function that is never called may
+// hold one.
+pub fn (program: Program).check() !Refused {
+    var unknown = false
+    for named in program.uses {
+        unknown = unknown || program.unknown_name(named) != null
+    }
+    if !unknown {
+        return
+    }
+    var called = List<bool>.filled(program.functions.len(), false)
+    var waiting = List<u32>.from([MAIN])
+    for let function = waiting->pop() {
+        for named in program.uses {
+            if named.function != function {
+                continue
+            }
+            let node: Node = program.nodes[usize(named.node)]
+            match node {
+                Node.Call => {
+                    if !called[usize(node.function)] {
+                        called[usize(node.function)] = true
+                        waiting->push(node.function)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    var messages = List<String>.new()
+    for named in program.uses {
+        if named.function != MAIN && !called[usize(named.function)] {
+            continue
+        }
+        let name: ?String = program.unknown_name(named)
+        if name == null {
+            continue
+        }
+        let unit: Unit = program.units[usize(named.unit)]
+        let start: usize = usize(named.start)
+        messages->push(
+            locate(unit.file, unit.source, start, usize(named.end), "${name} is not defined"),
+        )
+    }
+    if messages.len() > 0 {
+        return Refused{ messages: own messages }
+    }
+}
+
+fn (program: Program).unknown_name(named: Use) ?String {
+    let node: Node = program.nodes[usize(named.node)]
+    match node {
+        Node.UnknownFunction => {
+            let count: usize = program.list(node.arguments).len()
+            return "${program.strings[usize(node.name)]}/${count}"
+        }
+        Node.UnknownVariable => return "$${program.strings[usize(node.name)]}"
+        _ => return null
+    }
+}
+
+// The kind of a constant, by jq's rule for what is one: literals, and arrays and objects made only
+// of them. A negative number is none. (jq adds arithmetic on constants.)
+enum Kind implements std::Equality {
+    Null,
+    Boolean,
+    Number,
+    String,
+    Array,
+    Object,
+}
+
+fn (kind: Kind).name() String {
+    match kind {
+        Kind.Null => return "null"
+        Kind.Boolean => return "boolean"
+        Kind.Number => return "number"
+        Kind.String => return "string"
+        Kind.Array => return "array"
+        Kind.Object => return "object"
+    }
+}
+
+fn (program: Program).constant_kind(id: u32, depth: usize) ?Kind {
+    if depth == MAX_DEPTH {
+        return null
+    }
+    let node: Node = program.nodes[usize(id)]
+    match node {
+        Node.Null => return Kind.Null
+        Node.Boolean => return Kind.Boolean
+        Node.Number => {
+            if program.numbers[usize(node.text)].starts_with("-") {
+                return null
+            }
+            return Kind.Number
+        }
+        Node.String => return Kind.String
+        Node.Array => {
+            let body: Node = program.nodes[usize(node.body)]
+            match body {
+                Node.Empty => return Kind.Array
+                Node.Comma => {
+                    for item in program.list(body.items) {
+                        if program.constant_kind(item, depth + 1) == null {
+                            return null
+                        }
+                    }
+                    return Kind.Array
+                }
+                _ => {
+                    if program.constant_kind(node.body, depth + 1) == null {
+                        return null
+                    }
+                    return Kind.Array
+                }
+            }
+        }
+        Node.Object => {
+            for i, item in program.list(node.entries) {
+                let kind: ?Kind = program.constant_kind(item, depth + 1)
+                if kind == null || (i % 2 == 0 && kind != Kind.String) {
+                    return null
+                }
+            }
+            return Kind.Object
+        }
+        _ => return null
+    }
+}
+
+// The message with its place and the line marked, as jq writes it.
+fn locate(file: String, source: String, start: usize, end: usize, message: String) String {
+    let line_start: usize = (source[..<start].last_index_of("\n") ?? usize.MAX) +% 1
+    let line_end: usize = start + (source[start..].index_of("\n") ?? (source.len() - start))
+    var marked_end: usize = end
+    if marked_end > line_end {
+        marked_end = line_end
+        if marked_end < start + 1 {
+            marked_end = start + 1
+        }
+    }
+    let line: usize = source[..<start].count("\n") + 1
+    let column: usize = start - line_start + 1
+    let marks: String = "^".repeat(marked_end - start)
+    let indent: String = " ".repeat(start - line_start)
+    return "jq: error: ${message} at ${file}, line ${line}, column ${column}:\n    ${source[line_start..<line_end]}\n    ${indent}${marks}"
+}

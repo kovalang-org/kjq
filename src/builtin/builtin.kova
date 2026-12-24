@@ -1,0 +1,344 @@
+// jq's built-ins that are functions of values alone: values in, one value or an error out.
+//
+// A filter's use of one is resolved once, by `find("name/arity")`, and the `Function` it gives is
+// plain data to keep in the tree. A call is `function.call(mut heap, arguments)`: the input first,
+// then the results of the arguments, as many as the arity says. It allocates nothing of its own.
+//
+// ```
+// let length: ?builtin::Function = builtin::find("length/0")
+// let n: value::Value!builtin::Raised = length.call(mut heap, [input])
+// ```
+//
+// - An argument that isn't lent is given up: a function may change it in place, and may return it.
+//   A result that is a part of an argument is lent, like any value read out of a container.
+// - A `Raised` holds what `catch` gets: a string in jq's words, or what `error` was given.
+// - What has a place in the grammar, or a filter for an argument, has public functions of its own
+//   instead of a name in `find`: the operators, `index`, `slice`, `set` and `take` for paths,
+//   `sort_by` and the like on keys that are computed already, `find_format` for `@csv`.
+// - Left to the evaluator: all that gives more than one result or none, takes a filter, or
+//   describes a path that can be written to (`first`, `last`, `nth`, `recurse`); and what
+//   looks outside the filter (`input`, `env`, `now`, `localtime`).
+// - Regular expressions have a list of their own, `find_regex`, and are called in another way:
+//   `regex.kova`.
+import kjq::kind
+import kjq::value
+import std
+import std::math
+
+// The compiler takes no constant of another module in a pattern.
+const NULL_KIND: u8 = kind::NULL
+
+const FALSE_KIND: u8 = kind::FALSE
+
+const TRUE_KIND: u8 = kind::TRUE
+
+const NUMBER_KIND: u8 = kind::NUMBER
+
+const STRING_KIND: u8 = kind::STRING
+
+const ARRAY_KIND: u8 = kind::ARRAY
+
+const OBJECT_KIND: u8 = kind::OBJECT
+
+/// An error of the filter's, as `try` catches it.
+pub struct Raised implements std::Error {
+    pub value: value::Value,
+}
+
+/// What `find` finds.
+pub enum Function {
+    Of0 {
+        run: fn(mut value::Heap, value::Value) value::Value!Raised,
+    },
+    Of1 {
+        run: fn(mut value::Heap, value::Value, value::Value) value::Value!Raised,
+    },
+    Of2 {
+        run: fn(mut value::Heap, value::Value, value::Value, value::Value) value::Value!Raised,
+    },
+    // Of the input; so in `Math0`.
+    Test {
+        run: fn(value::Heap, value::Value) bool,
+    },
+    Math0 {
+        run: fn(f64) f64,
+    },
+    // Of the arguments alone; so in `Math3`.
+    Math2 {
+        run: fn(f64, f64) f64,
+    },
+    Math3 {
+        run: fn(f64, f64, f64) f64,
+    },
+}
+
+/// `arguments` are the input and then what the function takes.
+pub fn (f: Function).call(h: mut value::Heap, arguments: []value::Value) value::Value!Raised {
+    match f {
+        Function.Of0 => {
+            let run: fn(mut value::Heap, value::Value) value::Value!Raised = f.run
+            return try run(mut h, arguments[0])
+        }
+        Function.Of1 => {
+            let run: fn(mut value::Heap, value::Value, value::Value) value::Value!Raised = f.run
+            return try run(mut h, arguments[0], arguments[1])
+        }
+        Function.Of2 => {
+            let run: fn(
+                mut value::Heap,
+                value::Value,
+                value::Value,
+                value::Value,
+            ) value::Value!Raised = f.run
+            return try run(mut h, arguments[0], arguments[1], arguments[2])
+        }
+        Function.Test => {
+            let run: fn(value::Heap, value::Value) bool = f.run
+            return value::Value.boolean(run(h, arguments[0]))
+        }
+        Function.Math0 => {
+            let run: fn(f64) f64 = f.run
+            return value::Value.number(run(try number_in(mut h, arguments[0])))
+        }
+        Function.Math2 => {
+            let run: fn(f64, f64) f64 = f.run
+            let x: f64 = try number_in(mut h, arguments[1])
+            return value::Value.number(run(x, try number_in(mut h, arguments[2])))
+        }
+        Function.Math3 => {
+            let run: fn(f64, f64, f64) f64 = f.run
+            let x: f64 = try number_in(mut h, arguments[1])
+            let y: f64 = try number_in(mut h, arguments[2])
+            return value::Value.number(run(x, y, try number_in(mut h, arguments[3])))
+        }
+    }
+}
+
+fn number_in(h: mut value::Heap, v: value::Value) f64!Raised {
+    if v.kind != kind::NUMBER {
+        return type_error(mut h, v, "number required")
+    }
+    return h.number(v)
+}
+
+// How deep jq goes into a value or a path before it gives up.
+const MAX_DEPTH: usize = 10_000
+
+fn raise(h: mut value::Heap, message: String) Raised {
+    return complaint(mut h, "", [], message)
+}
+
+fn type_error(h: mut value::Heap, v: value::Value, problem: String) Raised {
+    return complaint(mut h, "%v ", [v], problem)
+}
+
+fn pair_error(h: mut value::Heap, a: value::Value, b: value::Value, problem: String) Raised {
+    return complaint(mut h, "%v and %v ", [a, b], problem)
+}
+
+// `pattern`, then `rest`. The pattern has one mark for each of `values`: `%v` for the value as
+// `described` names it, `%t` for its type alone. All errors are made here: too much code to repeat
+// where they are raised.
+fn complaint(h: mut value::Heap, pattern: String, values: []value::Value, rest: String) Raised {
+    var message = ""
+    var written: usize = 0
+    var next: usize = 0
+    for i, b in pattern.bytes() {
+        if b != '%' {
+            continue
+        }
+        message->append(pattern[written..<i])
+        if pattern[i + 1] == 'v' {
+            message->append(described(h, values[next]))
+        } else {
+            message->append(values[next].type_name())
+        }
+        next += 1
+        written = i + 2
+    }
+    message->append(pattern[written..])
+    message->append(rest)
+    return Raised{ value: h->string(message) }
+}
+
+// jq has no string of this many bytes, or more.
+const MAX_STRING: usize = 2147483639
+
+fn new_string(h: mut value::Heap, s: String) value::Value!Raised {
+    if s.len() >= MAX_STRING {
+        return raise(mut h, "String too long")
+    }
+    return h->string(s)
+}
+
+/// How jq's errors name a value: `number (5)`.
+pub fn described(h: value::Heap, v: value::Value) String {
+    return "${v.type_name()} (${brief(h, v)})"
+}
+
+/// `v` as JSON, cut to 29 bytes.
+pub fn brief(h: value::Heap, v: value::Value) String {
+    var shown: value::Value = v
+    if v.kind == kind::STRING && v.len() > 30 {
+        shown = part_of(h, v, Range{ from: 0, to: 30 })
+    }
+    var out = ""
+    h.write(mut out, shown, value::COMPACT)
+    if out.len() < 30 {
+        return out
+    }
+    var closing = ""
+    match out[0] {
+        '"' => closing->push('"')
+        '[' => closing->push(']')
+        '{' => closing->push('}')
+        _ => {}
+    }
+    var end: usize = 26 - closing.len()
+    for (out[end] & 0xC0) == 0x80 {
+        end -= 1
+    }
+    out->keep_first(end)
+    out->append("...")
+    out->append(closing)
+    return out
+}
+
+/// What `.[]` raises for `v`.
+pub fn not_iterable(h: mut value::Heap, v: value::Value) Raised {
+    return complaint(mut h, "Cannot iterate over %v", [v], "")
+}
+
+/// The function called `name`, with its arity after a slash; null if it is none of those here.
+pub fn find(name: String) ?Function {
+    match name {
+        "tojson/0" => return Function.Of0{ run: to_json }
+        "fromjson/0" => return Function.Of0{ run: from_json }
+        "tonumber/0" => return Function.Of0{ run: to_number }
+        "toboolean/0" => return Function.Of0{ run: to_boolean }
+        "tostring/0" => return Function.Of0{ run: to_string }
+        "type/0" => return Function.Of0{ run: type_of }
+        "not/0" => return Function.Test{ run: is_falsy }
+        "length/0" => return Function.Of0{ run: length_of }
+        "utf8bytelength/0" => return Function.Of0{ run: byte_length }
+        "keys/0" => return Function.Of0{ run: sorted_keys }
+        "keys_unsorted/0" => return Function.Of0{ run: keys_in_order }
+        "has/1" => return Function.Of1{ run: has }
+        "in/1" => return Function.Of1{ run: is_in }
+        "contains/1" => return Function.Of1{ run: contains }
+        "inside/1" => return Function.Of1{ run: is_inside }
+        "add/0" => return Function.Of0{ run: add_all }
+        "any/0" => return Function.Of0{ run: any_true }
+        "all/0" => return Function.Of0{ run: all_true }
+        "flatten/0" => return Function.Of0{ run: flatten }
+        "flatten/1" => return Function.Of1{ run: flatten_to }
+        "reverse/0" => return Function.Of0{ run: reverse }
+        "transpose/0" => return Function.Of0{ run: transpose }
+        "to_entries/0" => return Function.Of0{ run: to_entries }
+        "from_entries/0" => return Function.Of0{ run: from_entries }
+        "sort/0" => return Function.Of0{ run: sort }
+        "unique/0" => return Function.Of0{ run: unique }
+        "min/0" => return Function.Of0{ run: min }
+        "max/0" => return Function.Of0{ run: max }
+        "bsearch/1" => return Function.Of1{ run: binary_search }
+        "getpath/1" => return Function.Of1{ run: get_path }
+        "setpath/2" => return Function.Of2{ run: set_path }
+        "delpaths/1" => return Function.Of1{ run: delete_paths }
+        "startswith/1" => return Function.Of1{ run: starts_with }
+        "endswith/1" => return Function.Of1{ run: ends_with }
+        "ltrimstr/1" => return Function.Of1{ run: trim_prefix }
+        "rtrimstr/1" => return Function.Of1{ run: trim_suffix }
+        "trimstr/1" => return Function.Of1{ run: trim_both }
+        "trim/0" => return Function.Of0{ run: trim }
+        "ltrim/0" => return Function.Of0{ run: trim_start }
+        "rtrim/0" => return Function.Of0{ run: trim_end }
+        "split/1" => return Function.Of1{ run: split_text }
+        "join/1" => return Function.Of1{ run: join }
+        "explode/0" => return Function.Of0{ run: explode }
+        "implode/0" => return Function.Of0{ run: implode }
+        "ascii_downcase/0" => return Function.Of0{ run: to_lower }
+        "ascii_upcase/0" => return Function.Of0{ run: to_upper }
+        "indices/1" => return Function.Of1{ run: indices }
+        "index/1" => return Function.Of1{ run: first_index }
+        "rindex/1" => return Function.Of1{ run: last_index }
+        "format/1" => return Function.Of1{ run: format }
+        "error/0" => return Function.Of0{ run: error_of_input }
+        "error/1" => return Function.Of1{ run: error_of }
+        "gmtime/0" => return Function.Of0{ run: gmtime }
+        "mktime/0" => return Function.Of0{ run: mktime }
+        "todate/0", "todateiso8601/0" => return Function.Of0{ run: to_date }
+        "fromdate/0", "fromdateiso8601/0" => return Function.Of0{ run: from_date }
+        "infinite/0" => return Function.Of0{ run: infinite }
+        "nan/0" => return Function.Of0{ run: nan }
+        "isinfinite/0" => return Function.Test{ run: is_infinite }
+        "isnan/0" => return Function.Test{ run: is_nan }
+        "isnormal/0" => return Function.Test{ run: is_normal }
+        "isfinite/0" => return Function.Test{ run: is_finite }
+        "have_decnum/0", "have_literal_numbers/0" => return Function.Of0{ run: have_literals }
+        "abs/0" => return Function.Of0{ run: absolute }
+        "frexp/0" => return Function.Of0{ run: frexp }
+        "modf/0" => return Function.Of0{ run: modf }
+        "lgamma_r/0" => return Function.Of0{ run: lgamma_r }
+        _ => return find_math(name)
+    }
+}
+
+fn find_math(name: String) ?Function {
+    match name {
+        "acos/0" => return Function.Math0{ run: math::acos }
+        "acosh/0" => return Function.Math0{ run: math::acosh }
+        "asin/0" => return Function.Math0{ run: math::asin }
+        "asinh/0" => return Function.Math0{ run: math::asinh }
+        "atan/0" => return Function.Math0{ run: math::atan }
+        "atanh/0" => return Function.Math0{ run: math::atanh }
+        "cbrt/0" => return Function.Math0{ run: math::cbrt }
+        "ceil/0" => return Function.Math0{ run: math::ceil }
+        "cos/0" => return Function.Math0{ run: math::cos }
+        "cosh/0" => return Function.Math0{ run: math::cosh }
+        "erf/0" => return Function.Math0{ run: erf }
+        "erfc/0" => return Function.Math0{ run: erfc }
+        "exp/0" => return Function.Math0{ run: math::exp }
+        "exp10/0" => return Function.Math0{ run: exp10 }
+        "exp2/0" => return Function.Math0{ run: math::exp2 }
+        "expm1/0" => return Function.Math0{ run: math::expm1 }
+        "fabs/0" => return Function.Math0{ run: math::abs }
+        "floor/0" => return Function.Math0{ run: math::floor }
+        "gamma/0", "lgamma/0" => return Function.Math0{ run: lgamma }
+        "j0/0" => return Function.Math0{ run: j0 }
+        "j1/0" => return Function.Math0{ run: j1 }
+        "log/0" => return Function.Math0{ run: math::log }
+        "log10/0" => return Function.Math0{ run: math::log10 }
+        "log1p/0" => return Function.Math0{ run: math::log1p }
+        "log2/0" => return Function.Math0{ run: math::log2 }
+        "logb/0" => return Function.Math0{ run: logb }
+        "nearbyint/0", "rint/0" => return Function.Math0{ run: math::round_even }
+        "round/0" => return Function.Math0{ run: math::round }
+        "significand/0" => return Function.Math0{ run: significand }
+        "sin/0" => return Function.Math0{ run: math::sin }
+        "sinh/0" => return Function.Math0{ run: math::sinh }
+        "sqrt/0" => return Function.Math0{ run: math::sqrt }
+        "tan/0" => return Function.Math0{ run: math::tan }
+        "tanh/0" => return Function.Math0{ run: math::tanh }
+        "tgamma/0" => return Function.Math0{ run: tgamma }
+        "trunc/0" => return Function.Math0{ run: math::trunc }
+        "y0/0" => return Function.Math0{ run: y0 }
+        "y1/0" => return Function.Math0{ run: y1 }
+        "atan2/2" => return Function.Math2{ run: math::atan2 }
+        "copysign/2" => return Function.Math2{ run: math::copysign }
+        "drem/2", "remainder/2" => return Function.Math2{ run: ieee_remainder }
+        "fdim/2" => return Function.Math2{ run: fdim }
+        "fmax/2" => return Function.Math2{ run: fmax }
+        "fmin/2" => return Function.Math2{ run: fmin }
+        "fmod/2" => return Function.Math2{ run: fmod }
+        "hypot/2" => return Function.Math2{ run: math::hypot }
+        "jn/2" => return Function.Math2{ run: jn }
+        "ldexp/2" => return Function.Math2{ run: ldexp }
+        "scalbln/2" => return Function.Math2{ run: scalbln }
+        "nextafter/2", "nexttoward/2" => return Function.Math2{ run: nextafter }
+        "pow/2" => return Function.Math2{ run: math::pow }
+        "scalb/2" => return Function.Math2{ run: scalb }
+        "yn/2" => return Function.Math2{ run: yn }
+        "fma/3" => return Function.Math3{ run: math::fma }
+        _ => return null
+    }
+}

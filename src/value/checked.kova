@@ -1,0 +1,71 @@
+import kjq::kind
+
+// Catching what the compiler can't: a value held twice that was neither lent nor kept, and one that
+// outlives a pass and wasn't given to `release`.
+//
+// In a checked heap, as long as it is small, a change in place puts the container in a new place,
+// and nothing that was released is used again. What stood in the old place is marked as gone, so
+// the next use of a value that still points there panics.
+
+// `tools/kova` makes this true in what it builds for development and tests. False, it costs nothing.
+const CHECKED: bool = false
+
+/// Whether this is a development build, which checks each use of a value.
+pub const IS_CHECKED: bool = CHECKED
+
+// Stands where a value was. No `null` has a size.
+const GONE: Value = Value{
+    kind: kind::NULL,
+    is_plain: false,
+    is_lent: false,
+    is_part: false,
+    size: 1,
+    at: 0,
+}
+
+// Is in no UTF-8.
+const GONE_BYTE: u8 = 0xFF
+
+// Past this size a checked heap goes on as any other, or loops would take quadratic time.
+const MAX_CHECKED_CELLS: usize = 4096
+const MAX_CHECKED_TEXT: usize = 16384
+
+fn (h: Heap).is_moving() bool {
+    return CHECKED && h.cells.len() < MAX_CHECKED_CELLS && h.bytes.len() < MAX_CHECKED_TEXT
+}
+
+fn (h: Heap).check(v: Value) {
+    if !CHECKED || v.size == 0 {
+        return
+    }
+    let is_gone: bool
+    match v.kind {
+        ARRAY_KIND, OBJECT_KIND => {
+            if v.is_part {
+                let first: Value = h.cells[usize(v.at)]
+                is_gone = first.kind == kind::NULL && first.size > 0
+            } else {
+                is_gone = h.cells[usize(v.at) - 1].kind != v.kind
+            }
+        }
+        STRING_KIND, NUMBER_KIND => is_gone = h.bytes[usize(v.at) + usize(v.size) - 1] == GONE_BYTE
+        _ => is_gone = true
+    }
+    if is_gone {
+        panic("a value was used after it was changed, taken out or released: lend it, keep it, or give it to `release`")
+    }
+}
+
+fn (h: mut Heap)->wipe_cells(from: usize, to: usize) {
+    for i in from..<to {
+        h.cells[i] = GONE
+    }
+}
+
+fn (h: mut Heap)->wipe(from: Mark, to: Mark) {
+    h->wipe_cells(from.cells, to.cells)
+    h.bytes->keep_first(from.text)
+    for _ in from.text..<to.text {
+        h.bytes->push(GONE_BYTE)
+    }
+}

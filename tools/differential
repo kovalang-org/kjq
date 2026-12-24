@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""Compare a jq-like program with jq on random filters and inputs (needs tools/fetch-upstream.sh).
+
+Case N comes from the seed N alone: options, a filter (tools/generate.py) and a few JSON values that suit it. Both programs
+must write the same bytes, end with the same status and give the same messages; the program's own name in front of a
+message doesn't count. A case that differs is shrunk while the same kind of difference stays, and printed with the seed
+that replays it and a line for a shell. Differences that shrink to the same shape are printed once.
+Cases on which jq itself crashes, or uses too much time, memory or output, are skipped and counted; so are the differences
+that --ignore and --skip pass over.
+
+What the cases use can be limited, while a program knows only part of jq:
+  --supported          leave out what the program doesn't know: it is asked for each built-in, option and piece of syntax
+  --only LIST          use only these features: names, or groups of them, with commas between; @FILE reads a file
+  --without LIST       don't use these
+  --features           print the features and groups
+Paths, pipes, commas, literals and brackets are always used. With --only, plain options (-c) and well-formed inputs are
+used, one value for each case, unless the groups `options` and `inputs` or some of their features are in the list.
+  tools/differential --only syntax,types,arrays,inputs --without foreach
+
+Kinds of difference, for --ignore:
+  output           the results
+  digits           the results, but only from the 15th digit of a number on
+  status           the exit status
+  message          what a filter's error says
+  accepts          the program runs a filter that jq refuses
+  refuses          the program refuses a filter that jq runs
+  compile-message  both refuse it, with other words
+  crash, slow      the program is killed by a signal, or uses 10 times the time that jq may
+Exit status: 0 no difference, 1 some, 2 can't run.
+"""
+
+import sys
+sys.dont_write_bytecode = True
+
+import argparse
+import collections
+import itertools
+import multiprocessing
+import random
+import re
+import resource
+import shlex
+import time
+from pathlib import Path
+import generate
+import oracle
+
+GROUP = 50  # cases for a worker at a time
+JQ_SECONDS = 1
+JQ_MEMORY = 512 << 20
+KINDS = "output digits status message accepts refuses compile-message crash slow".split()
+WRITING = {"-C", "--tab", "--indent", "-a", "-S", "-r", "-j", "--seq", "--raw-output0"}
+TRIES = 800  # runs to shrink one case; a count, not a time, so that a seed always gives the same report
+
+
+def arguments(program, case):
+    """The program's argument list. Positional arguments come after the filter; a space keeps `-1` from being an option."""
+    after = [o for o in case.options if o[0] in ("--args", "--jsonargs")]
+    before = [word for option in case.options if option not in after for word in option]
+    text = " " + case.filter if case.filter.startswith("-") else case.filter
+    return [*program, *before, text, *(word for option in after for word in option)]
+
+
+def rounded(data):
+    """The output with numbers cut to 14 digits."""
+    return re.sub(rb"-?\d+\.\d{6,}(?:[eE][-+]?\d+)?|-?\d{15,}|-?\d(?:\.\d+)?[eE][-+]?\d+", lambda m: b"%.13e" % float(m[0]), data)
+
+
+class Comparison:
+    def __init__(self, allowed, jq, program, seconds, memory, ignored, skip):
+        self.allowed = allowed
+        self.jq, self.program, self.seconds, self.memory = jq, program, seconds, memory
+        self.ignored, self.skip = ignored, skip and re.compile(skip.encode())
+
+    def expected(self, case):
+        return oracle.run(arguments(self.jq, case), case.input, JQ_SECONDS, JQ_MEMORY)
+
+    def outcome(self, case):
+        """(kind of difference or None, jq's result, the program's or None if jq's can't be used)."""
+        self.passed_over = False
+        want = self.expected(case)
+        if want.failure:
+            return None, want, None
+        got = oracle.run(arguments(self.program, case), case.input, self.seconds, self.memory, 4 << 20)
+        kind = self.kind(want, got)
+        self.passed_over = kind in self.ignored or bool(kind and self.skip) and any(
+            map(self.skip.search, (case.filter.encode(errors="replace"), want.out, want.err, got.out, got.err)))
+        return None if self.passed_over else kind, want, got
+
+    @staticmethod
+    def kind(want, got):
+        if got.failure:
+            return "crash" if got.failure.startswith("crash") else "slow"
+        refused, refuses = want.status == oracle.REFUSED, got.status == oracle.REFUSED
+        if refused != refuses:
+            return "accepts" if refused else "refuses"
+        if want.out != got.out:  # `halt_error(3)` has the status of a refused filter, and output before it
+            return "digits" if rounded(want.out) == rounded(got.out) else "output"
+        if refused:
+            return None if want.err == got.err else "compile-message"
+        if want.status != got.status:
+            return "status"
+        return None if want.err == got.err else "message"
+
+    def shrink(self, case, kind, form):
+        """The smallest case found with the same kind of difference, and message_shape `form`: options dropped, then words
+        of the filter and of the input taken out or replaced by simpler ones."""
+        # A slow program takes its whole time on each try.
+        tries = 30 if kind == "slow" else TRIES
+
+        def fails(**changes):
+            nonlocal tries
+            tries -= 1
+            if tries < 0:
+                return False
+            smaller = case._replace(**changes)
+            if not self.allowed.filter(smaller.filter):  # a shorter operator may be one that was left out
+                return False
+            found, want, got = self.outcome(smaller)
+            if b"jq: parse error" in want.err and "bad-input" not in self.allowed:
+                return False
+            return found == kind and message_shape(kind, want, got) == form
+
+        def text_of(data):
+            return data.decode("utf-8", "surrogateescape")
+
+        def data_of(text):
+            return text.encode("utf-8", "surrogateescape")
+        before = None
+        while tries > 0 and case != before:
+            before = case
+            for option in case.options:
+                fewer = tuple(o for o in case.options if o is not option)
+                if fails(options=fewer):
+                    case = case._replace(options=fewer)
+            for option in ("-n",), ("-c",):  # shorter to read
+                if option not in case.options and before.options == case.options and option == ("-n",) and case.input.strip() not in (b"", b"null"):
+                    if fails(options=(*case.options, option), input=b""):
+                        case = case._replace(options=(*case.options, option), input=b"")
+            case = case._replace(filter=reduce_text(case.filter, lambda text: fails(filter=text), (".", "1", "null", "[]", "{}")))
+            case = case._replace(input=data_of(reduce_text(text_of(case.input), lambda text: fails(input=data_of(text)), ("1", "null", "[]", "{}", '""'))))
+        return case
+
+
+def reduce_text(text, fails, simple):
+    """Shorten a filter or JSON as long as `fails` holds: take out ever smaller runs of words, put what is in brackets, or
+    something `simple`, for the whole of it, and last take out single characters."""
+    words = [word for _, word in generate.tokens(text)]
+    size = max(len(words) // 2, min(len(words), 4))
+    while size:
+        at = 0
+        while at < len(words):
+            shorter = words[:at] + words[at + size:]
+            if fails("".join(shorter)):
+                words = shorter
+            elif size > 1 and fails("".join(words[:at] + [simple[0]] + words[at + size:])):
+                words[at:at + size] = [simple[0]]
+                at += 1
+            else:
+                at += size if size > 4 else 1
+        size = size // 2 if size > 6 else size - 1
+    at = 0
+    while at < len(words):
+        end = closing(words, at)
+        candidates = [words[at + 1:end]] if end > at + 1 else []
+        candidates += [[new] for new in simple if len(new) < len("".join(words[at:end + 1]))
+                       or end == at and len(new) == len(words[at]) and new in simple and words[at].isalnum() and new < words[at]]
+        for new in candidates:
+            if fails("".join(words[:at] + new + words[end + 1:])):
+                words[at:end + 1] = new
+                break
+        else:
+            at += 1
+    text = "".join(words)
+    if len(text) <= 120:
+        at = 0
+        while at < len(text):
+            if fails(text[:at] + text[at + 1:]):
+                text = text[:at] + text[at + 1:]
+            else:
+                at += 1
+    return text
+
+
+def closing(words, at):
+    """Where the bracket or string that opens at a word ends; the word itself if it opens none."""
+    pairs = {"(": ")", "[": "]", "{": "}", "\\(": ")", '"': '"', "if": "end"}
+    if words[at] not in pairs:
+        return at
+    stack = [pairs[words[at]]]
+    for i in range(at + 1, len(words)):
+        if words[i] == stack[-1]:
+            stack.pop()
+            if not stack:
+                return i
+        elif words[i] in pairs and (stack[-1] != '"' or words[i] == "\\("):
+            stack.append(pairs[words[i]])
+    return at
+
+
+def message_shape(kind, want, got):
+    """For kinds that show in a message: the kind and the messages without the values in them. None for the others."""
+    old, new = (re.sub(rb"\(.*\)|\"[^\"]*\"|'[^']*'|\d+| at (<top|line).*", b"_", r.err.split(b"\n")[0]) for r in (want, got))
+    if kind in ("refuses", "accepts"):
+        return kind, new if kind == "refuses" else old
+    if kind in ("message", "compile-message"):
+        return (kind, old, new) if old != new else (kind, "in the values or places it names")
+    return None
+
+
+def shape(kind, case, want, got):
+    """What cases with one cause likely have in common: the messages; the options, when one that changes how results are
+    written had to stay; else the filter's words."""
+    if form := message_shape(kind, want, got):
+        return form
+    names = tuple(option[0] for option in case.options)
+    if kind == "output" and not WRITING.isdisjoint(names):
+        return kind, *sorted(WRITING.intersection(names))
+    known = {name.split("/")[0] for name in generator.allowed.all} | generate.KEYWORDS
+    words = [word if what == "op" or what in ("name", "format") and word in known else what
+             for what, word in generate.tokens(case.filter) if what != "space"]
+    return kind, *(word for word, _ in itertools.groupby(words))
+
+
+def start_worker(allowed, settings, most):
+    global generator, comparison, shrink_most
+    oracle.start_worker()
+    generator, comparison, shrink_most = generate.Generator(allowed), Comparison(allowed, *settings), most
+
+
+def processor_seconds():
+    """What this worker and its programs have used."""
+    return sum(used.ru_utime + used.ru_stime for used in map(resource.getrusage, (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN)))
+
+
+def check_group(job):
+    """Compare the cases of a range of seeds: counts, and the differences as (seed, kind, case, shrunk case, shape)."""
+    counts, found, forms = collections.Counter(seconds=-processor_seconds()), [], set()
+    for seed in range(job[0], job[0] + job[1]):
+        case = generator.make(seed)
+        kind, want, got = comparison.outcome(case)
+        counts[want.failure or {0: "no error", oracle.REFUSED: "refused"}.get(want.status, "error")] += 1
+        if kind is None:
+            counts["passed over"] += comparison.passed_over
+            continue
+        counts["different"] += 1
+        form = message_shape(kind, want, got)
+        if form and form in forms:  # one of these is enough
+            continue
+        forms.add(form)
+        if len(found) < shrink_most:
+            small = comparison.shrink(case, kind, form)
+            _, want, got = comparison.outcome(small)
+            if got is None:  # jq is at its limits here
+                continue
+            found.append((seed, kind, case, small, shape(kind, small, want, got)))
+    counts["seconds"] += processor_seconds()
+    return job[1], counts, found
+
+
+def count_group(job):
+    """What the cases of a range of seeds use, and with what success in jq."""
+    uses, counts = collections.Counter(), collections.Counter(seconds=-processor_seconds())
+    for seed in range(job[0], job[0] + job[1]):
+        case = generator.make(seed)
+        want = comparison.expected(case)
+        counts[want.failure or {0: "no error", oracle.REFUSED: "refused"}.get(want.status, "error")] += 1
+        if not want.failure and want.status != oracle.REFUSED:
+            uses.update(generate.features(case.filter) | {option[0] for option in case.options})
+    counts["seconds"] += processor_seconds()
+    return job[1], counts, uses
+
+
+def known_by(program, allowed):
+    """The allowed features that the program refuses. One that makes it crash or fail stays in, for the comparison to show."""
+    refused = []
+    for name in sorted(allowed.all):
+        asked = generate.probe(name) if name in allowed else None
+        if asked:
+            before, text = asked
+            result = oracle.run([*program, *before, text, *(["--args"] if name == "--args" else ["--jsonargs"] if name == "--jsonargs" else [])],
+                                b"[]", 5)
+            # 2: an option it doesn't know. Some find out only when it runs that they don't know a format.
+            if result.status in (2, oracle.REFUSED) or b"not a valid format" in result.err:
+                refused.append(name)
+    return refused
+
+
+def print_difference(args, comparison, seed, kind, case, small):
+    replay = shlex.join(["tools/differential", args.program_text, "--seed", str(seed), "--count", "1", *args.limits])
+    print(f"\nDIFFERENT, {kind}: {replay}")
+    print(f"  filter: {oracle.visible(small.filter.encode(errors="surrogateescape"), 2000)}\n  input:  {oracle.visible(small.input)}")
+    print(f"  {oracle.command_line(arguments(comparison.program, small), small.input) if len(small.input) <= 2000 else '(input too long to paste)'}")
+    _, want, got = comparison.outcome(small)
+    for name, result in ("jq", want), ("program", got):
+        if result is None:
+            continue
+        parts = [f"{oracle.visible(result.out)}"] if result.out or not result.err else []
+        parts += [f"stderr {oracle.visible(result.err)}"] if result.err else []
+        print(f"  {name + ':':9}{'; '.join(parts)}; status {result.failure or result.status}")
+    sys.stdout.flush()
+
+
+def listed(text):
+    names = []
+    for name in text.split(","):
+        names += Path(name[1:]).read_text().split() if name.startswith("@") else [name] if name else []
+    return names
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("program", nargs="?", default=str(oracle.KJQ), help="the program to test, with any arguments (default: kova-out/release/kjq)")
+    parser.add_argument("--jq", default=str(oracle.JQ), help="the program to compare with (default: the one tools/fetch-upstream.sh builds)")
+    parser.add_argument("--seed", type=int, help="first seed (default: a random one, printed)")
+    parser.add_argument("--count", type=int, help="cases to try (default: 20000, or no limit with --seconds)")
+    parser.add_argument("--seconds", type=float, help="stop after this long")
+    parser.add_argument("--jobs", type=int, default=2, help="processes (default: 2)")
+    parser.add_argument("--kinds", type=int, default=20, help="stop after this many different shapes of difference (default: 20)")
+    parser.add_argument("--timeout", type=int, default=10, help="seconds of processor time for the program (default: 10); jq has 1")
+    parser.add_argument("--memory", type=int, default=4096, help="MiB for the program (default: 4096); jq has 512")
+    parser.add_argument("--only", type=listed, metavar="LIST")
+    parser.add_argument("--without", type=listed, default=[], metavar="LIST")
+    parser.add_argument("--supported", action="store_true")
+    parser.add_argument("--ignore", type=listed, default=[], metavar="KINDS", help="kinds of difference to pass over")
+    parser.add_argument("--skip", metavar="REGEX", help="pass over a difference when the filter, an output or a message matches: "
+                        "for a known one")
+    parser.add_argument("--features", action="store_true", help="print what --only and --without take")
+    parser.add_argument("--show", action="store_true", help="print the cases instead of comparing them")
+    parser.add_argument("--census", action="store_true", help="run only jq and count how many cases use each feature")
+    args = parser.parse_args()
+    if unknown := set(args.ignore) - set(KINDS):
+        oracle.fail_usage(f"no kind of difference {', '.join(sorted(unknown))}")
+    allowed = generate.Allowed(args.only, args.without)
+    if args.features:
+        for name, members in allowed.groups.items():
+            print(f"{name}: {' '.join(sorted(members)) if name != 'builtins' else 'all groups above'}\n")
+        return
+    if args.seed is None:
+        args.seed = random.SystemRandom().randrange(10**9)
+    if args.count is None and args.seconds is None:
+        args.count = 20000
+    if args.show:
+        generator = generate.Generator(allowed)
+        for seed in range(args.seed, args.seed + (args.count or 1)):
+            case = generator.make(seed)
+            print(f"{seed} {oracle.command_line(arguments(['jq'], case), case.input)}")
+        return
+    args.program_text = args.program
+    jq = oracle.program(args.jq)
+    program = jq if args.census else oracle.program(args.program)
+    settings = jq, program, args.timeout, args.memory << 20, args.ignore, args.skip
+    args.limits = [word for option, value in (("--only", args.only), ("--without", args.without), ("--ignore", args.ignore))
+                   if value for word in (option, ",".join(value))] + ["--supported"] * args.supported
+    oracle.start_worker()
+    if args.supported and not args.census:
+        refused = known_by(program, allowed)
+        print(f"left out, the program doesn't know: {' '.join(refused) or 'nothing'}")
+        allowed.without |= set(refused)
+
+    deadline = time.monotonic() + args.seconds if args.seconds is not None else None
+    last = None if args.count is None else args.seed + args.count
+    jobs = ((first, GROUP if last is None else min(GROUP, last - first)) for first in itertools.count(args.seed, GROUP) if last is None or first < last)
+    if last is not None:
+        jobs = itertools.islice(jobs, -(-args.count // GROUP))
+    print(f"{shlex.join(program)} against {shlex.join(jq)}, from seed {args.seed}", flush=True)
+    comparison, cases, counts, uses, shapes = Comparison(allowed, *settings), 0, collections.Counter(), collections.Counter(), collections.Counter()
+    with multiprocessing.Pool(args.jobs, start_worker, (allowed, settings, 5)) as pool:
+        # A few groups at a time: Pool.imap would read an endless range at once.
+        while chunk := list(itertools.islice(jobs, args.jobs * 4)):
+            for count, some, found in pool.imap(count_group if args.census else check_group, chunk):
+                cases += count
+                counts += some
+                if args.census:
+                    uses += found
+                    continue
+                for seed, kind, case, small, form in found:
+                    shapes[form] += 1
+                    if shapes[form] == 1 and len(shapes) <= args.kinds:
+                        print_difference(args, comparison, seed, kind, case, small)
+            if len(shapes) >= args.kinds or deadline is not None and time.monotonic() >= deadline:
+                break
+    different, passed_over, seconds = (counts.pop(name, 0) for name in ("different", "passed over", "seconds"))
+    print(f"\n{cases} cases (seeds {args.seed} to {args.seed + cases - 1}), {seconds:.0f} s of processor time. In jq: "
+          + ", ".join(f"{count} {name}" for name, count in counts.most_common()))
+    if args.census:
+        for name in sorted((name for name in allowed.all if name in allowed and name not in generate.INPUTS), key=lambda name: uses[name]):
+            print(f"  {uses[name]:6} {name}")
+        return
+    if not counts.keys() & {"no error", "error", "refused"}:
+        oracle.fail_usage("nothing compared: jq failed on every case")
+    print((f"{passed_over} differences passed over\n" if passed_over else "") + f"{different} differ" + (f", in {len(shapes)} shapes: " + ", ".join(
+        f"{count} {kind}" for kind, count in collections.Counter(form[0] for form in shapes).most_common()) if different else ""))
+    sys.exit(1 if different else 0)
+
+
+if __name__ == "__main__":
+    main()

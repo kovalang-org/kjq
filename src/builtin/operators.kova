@@ -1,0 +1,418 @@
+import kjq::text
+import kjq::kind
+import kjq::value
+import std::math
+
+pub fn add(h: mut value::Heap, a: value::Value, b: value::Value) value::Value!Raised {
+    if a.kind == kind::NULL {
+        return b
+    }
+    if b.kind == kind::NULL {
+        return a
+    }
+    if a.kind == b.kind {
+        match a.kind {
+            NUMBER_KIND => return value::Value.number(h.number(a) + h.number(b))
+            STRING_KIND => {
+                if a.len() + b.len() >= MAX_STRING {
+                    return raise(mut h, "String too long")
+                }
+                return h->join_strings(a, b)
+            }
+            ARRAY_KIND => return h->join_arrays(a, b)
+            OBJECT_KIND => {
+                var merged: value::Value = a
+                for i in 0..<b.len() {
+                    merged = h->put(merged, h.key_at(b, i), h.member_at(b, i))
+                }
+                return merged
+            }
+            _ => {}
+        }
+    }
+    return pair_error(mut h, a, b, "cannot be added")
+}
+
+pub fn subtract(h: mut value::Heap, a: value::Value, b: value::Value) value::Value!Raised {
+    if a.kind == kind::NUMBER && b.kind == kind::NUMBER {
+        return value::Value.number(h.number(a) - h.number(b))
+    }
+    if a.kind != kind::ARRAY || b.kind != kind::ARRAY {
+        return pair_error(mut h, a, b, "cannot be subtracted")
+    }
+    var left = List<value::Value>.new()
+    for i in 0..<a.len() {
+        let item: value::Value = h.item(a, i)
+        var is_kept = true
+        for j in 0..<b.len() {
+            if try equal(mut h, item, h.item(b, j)) {
+                is_kept = false
+                break
+            }
+        }
+        if is_kept {
+            left->push(item)
+        }
+    }
+    return h->array(left)
+}
+
+pub fn multiply(h: mut value::Heap, a: value::Value, b: value::Value) value::Value!Raised {
+    match a.kind {
+        NUMBER_KIND => {
+            if b.kind == kind::NUMBER {
+                return value::Value.number(h.number(a) * h.number(b))
+            }
+            if b.kind == kind::STRING {
+                return try repeat(mut h, b, h.number(a))
+            }
+        }
+        STRING_KIND => {
+            if b.kind == kind::NUMBER {
+                return try repeat(mut h, a, h.number(b))
+            }
+        }
+        OBJECT_KIND => {
+            if b.kind == kind::OBJECT {
+                return try merge(mut h, a, b)
+            }
+        }
+        _ => {}
+    }
+    return pair_error(mut h, a, b, "cannot be multiplied")
+}
+
+fn repeat(h: mut value::Heap, v: value::Value, times: f64) value::Value!Raised {
+    if !(times >= 0.0) {
+        return value::NULL
+    }
+    let count: f64 = math::trunc(math::min(times, f64(i32.MAX)))
+    if f64(v.len()) * count >= f64(MAX_STRING) {
+        return raise(mut h, "Repeat string result too long")
+    }
+    let size: usize = v.len() * usize(count)
+    if size == 0 {
+        return value::EMPTY_STRING
+    }
+    var repeated: value::Value = v
+    for repeated.len() < size {
+        let more: usize = math::min(repeated.len(), size - repeated.len())
+        repeated = h->join_strings(repeated, repeated.part(0, more))
+    }
+    return repeated
+}
+
+struct Merge {
+    into: value::Value,
+    from: value::Value,
+    next: usize,
+}
+
+// Objects in both are merged themselves, and so on down.
+fn merge(h: mut value::Heap, a: value::Value, b: value::Value) value::Value!Raised {
+    var open = List<Merge>.from([Merge{ into: a, from: b, next: 0 }])
+    for {
+        let depth: usize = open.len()
+        let level: mut Merge = mut open[depth - 1]
+        if level.next == level.from.len() {
+            let merged: value::Value = level.into
+            open->pop()
+            if depth == 1 {
+                return merged
+            }
+            let outer: mut Merge = mut open[depth - 2]
+            outer.into = h->put(outer.into, h.key_at(outer.from, outer.next - 1), merged)
+            continue
+        }
+        let key: value::Value = h.key_at(level.from, level.next)
+        let item: value::Value = h.member_at(level.from, level.next)
+        level.next += 1
+        if item.kind == kind::OBJECT {
+            let old: ?value::Value = h.member(level.into, h.text(key))
+            if old != null && old.kind == kind::OBJECT {
+                if depth > MAX_DEPTH {
+                    return raise(mut h, "Object merge too deep")
+                }
+                let taken: value::Value = h->take_member(level.into, key) ?? value::NULL
+                open->push(Merge{ into: taken, from: item, next: 0 })
+                continue
+            }
+        }
+        level.into = h->put(level.into, key, item)
+    }
+}
+
+pub fn divide(h: mut value::Heap, a: value::Value, b: value::Value) value::Value!Raised {
+    if a.kind == kind::NUMBER && b.kind == kind::NUMBER {
+        let by: f64 = h.number(b)
+        if by == 0.0 {
+            return pair_error(mut h, a, b, "cannot be divided because the divisor is zero")
+        }
+        return value::Value.number(h.number(a) / by)
+    }
+    if a.kind == kind::STRING && b.kind == kind::STRING {
+        return try split_by(mut h, a, b)
+    }
+    return pair_error(mut h, a, b, "cannot be divided")
+}
+
+/// `%`, on whole numbers as C's `intmax_t` holds them.
+pub fn remainder(h: mut value::Heap, a: value::Value, b: value::Value) value::Value!Raised {
+    if a.kind != kind::NUMBER || b.kind != kind::NUMBER {
+        return pair_error(mut h, a, b, "cannot be divided (remainder)")
+    }
+    let x: f64 = h.number(a)
+    let y: f64 = h.number(b)
+    if math::is_nan(x) || math::is_nan(y) {
+        return value::Value.number(f64.NAN)
+    }
+    let by: i64 = whole(y)
+    if by == 0 {
+        return pair_error(mut h, a, b, "cannot be divided (remainder) because the divisor is zero")
+    }
+    if by == -1 {
+        return value::Value.number(0.0)
+    }
+    return value::Value.number(f64(whole(x) % by))
+}
+
+fn whole(x: f64) i64 {
+    if x >= 9223372036854775808.0 {
+        return i64.MAX
+    }
+    return i64(math::max(x, -9223372036854775808.0))
+}
+
+/// `-x`. A literal keeps its digits.
+pub fn negate(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    if v.kind != kind::NUMBER {
+        return type_error(mut h, v, "cannot be negated")
+    }
+    if v.len() == 0 {
+        if v.is_written() && h.number(v) == 0.0 {
+            return v
+        }
+        return value::Value.number(-h.number(v))
+    }
+    if h.text(v)[0] == '-' || text::compare_literals(h.text(v), "0") == 0 {
+        return unsigned(h, v)
+    }
+    let negated: ?value::Value = h->number_from("-${h.text(v).trim_prefix("+")}")
+    return negated ?? value::NULL
+}
+
+// A literal without its sign.
+fn unsigned(h: value::Heap, v: value::Value) value::Value {
+    if h.text(v)[0] == '-' {
+        return v.part(1, v.len())
+    }
+    return v
+}
+
+/// `==`.
+pub fn equal(h: mut value::Heap, a: value::Value, b: value::Value) bool!Raised {
+    let same: ?bool = is_equal(h, a, b)
+    if same == null {
+        return raise(mut h, "Equality check too deep")
+    }
+    return same
+}
+
+/// What `<` and the like ask: below 0 if `a` comes first, 0 if neither does.
+pub fn compare(h: mut value::Heap, a: value::Value, b: value::Value) i32!Raised {
+    let order: ?i32 = h.compare(a, b)
+    if order == null {
+        return raise(mut h, "Comparison too deep")
+    }
+    return order
+}
+
+struct Pair {
+    a: value::Value,
+    b: value::Value,
+    next: usize,
+}
+
+// Null if they are nested too deep to say.
+fn is_equal(h: value::Heap, first: value::Value, second: value::Value) ?bool {
+    var open = List<Pair>.new()
+    var a: value::Value = first
+    var b: value::Value = second
+    for {
+        if open.len() > MAX_DEPTH {
+            return null
+        }
+        if a.kind != b.kind {
+            return false
+        }
+        match a.kind {
+            NULL_KIND, FALSE_KIND, TRUE_KIND => {}
+            NUMBER_KIND => {
+                if h.compare(a, b) != 0 {
+                    return false
+                }
+            }
+            STRING_KIND => {
+                if a.len() != b.len() || h.text(a) != h.text(b) {
+                    return false
+                }
+            }
+            _ => {
+                if a.len() != b.len() {
+                    return false
+                }
+                // jq, too, doesn't look for a NaN then.
+                if !a.is_same(b) {
+                    open->push(Pair{ a: a, b: b, next: 0 })
+                }
+            }
+        }
+        for {
+            if open.len() == 0 {
+                return true
+            }
+            let pair: mut Pair = mut open[open.len() - 1]
+            let i: usize = pair.next
+            if i == pair.a.len() {
+                open->pop()
+                continue
+            }
+            pair.next += 1
+            if pair.a.kind == kind::ARRAY {
+                a = h.item(pair.a, i)
+                b = h.item(pair.b, i)
+                break
+            }
+            let other: ?value::Value = h.member(pair.b, h.text(h.key_at(pair.a, i)))
+            if other == null {
+                return false
+            }
+            a = h.member_at(pair.a, i)
+            b = other
+            break
+        }
+    }
+}
+
+struct Search {
+    a: value::Value,
+    b: value::Value,
+    // The part of `b` looked for, and with an array the item of `a` it is compared with.
+    wanted: usize = 0,
+    tried: usize = 0,
+}
+
+fn (search: mut Search)->take(found: bool) {
+    if found {
+        search.wanted += 1
+        search.tried = 0
+    } else {
+        search.tried += 1
+    }
+}
+
+/// `contains`.
+pub fn contains(h: mut value::Heap, a: value::Value, b: value::Value) value::Value!Raised {
+    if a.kind != b.kind {
+        return pair_error(mut h, a, b, "cannot have their containment checked")
+    }
+    let found: ?bool = is_contained(h, a, b)
+    if found == null {
+        return raise(mut h, "Containment check too deep")
+    }
+    return value::Value.boolean(found)
+}
+
+// Whether `a` has all of `b`; null if they are nested too deep to say.
+fn is_contained(h: value::Heap, first: value::Value, second: value::Value) ?bool {
+    let simple: ?bool = answer_at_once(h, first, second)
+    if simple != null {
+        return simple
+    }
+    // The searches around the innermost one.
+    var outer = List<Search>.new()
+    var search = Search{ a: first, b: second, .. }
+    for {
+        let found: bool = search.wanted == search.b.len()
+        if !found && search.tried < search.a.len() {
+            let a: value::Value
+            let b: value::Value
+            if search.a.kind == kind::ARRAY {
+                a = h.items(search.a)[search.tried]
+                b = h.items(search.b)[search.wanted]
+            } else {
+                // Only the member of the same name will do.
+                search.tried = search.a.len()
+                let key: value::Value = h.key_at(search.b, search.wanted)
+                let item: ?value::Value = h.member(search.a, h.text(key))
+                if item == null {
+                    continue
+                }
+                a = item
+                b = h.member_at(search.b, search.wanted)
+            }
+            // The parts of these two are one deeper.
+            if (
+                outer.len() + 1 >= MAX_DEPTH
+                && a.kind == b.kind
+                && a.is_container()
+                && a.len() > 0
+                && b.len() > 0
+            ) {
+                return null
+            }
+            let answer: ?bool = answer_at_once(h, a, b)
+            if answer == null {
+                outer->push(search)
+                search = Search{ a: a, b: b, .. }
+            } else {
+                search->take(answer)
+            }
+            continue
+        }
+        // What the innermost search found out answers the one around it.
+        let next: ?Search = outer->pop()
+        if next == null {
+            return found
+        }
+        search = next
+        search->take(found)
+    }
+}
+
+// Whether `a` has all of `b`, or null if that takes looking into parts of parts.
+fn answer_at_once(h: value::Heap, a: value::Value, b: value::Value) ?bool {
+    if a.kind != b.kind || !a.is_container() {
+        return has_leaf(h, a, b)
+    }
+    if a.kind == kind::OBJECT {
+        return null
+    }
+    let items: []value::Value = h.items(a)
+    for wanted in h.items(b) {
+        if wanted.is_container() {
+            return null
+        }
+        if !has_item(h, items, wanted) {
+            return false
+        }
+    }
+    return true
+}
+
+fn has_item(h: value::Heap, items: []value::Value, wanted: value::Value) bool {
+    for item in items {
+        if has_leaf(h, item, wanted) {
+            return true
+        }
+    }
+    return false
+}
+
+// As `is_contained`, if not both are arrays or both objects.
+fn has_leaf(h: value::Heap, a: value::Value, b: value::Value) bool {
+    if a.kind == kind::STRING && b.kind == kind::STRING {
+        return b.len() == 0 || h.text(a).contains(h.text(b))
+    }
+    return a.kind == b.kind && h.compare(a, b) == 0
+}

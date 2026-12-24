@@ -1,0 +1,346 @@
+import std::ascii
+import std::math
+
+// A TZif table, followed where it runs out by a pair of yearly rules from its
+// footer. A POSIX TZ string gives the rules alone.
+pub struct Zone {
+    offsets: List<Offset> = List<Offset>.new(),
+    changes: List<Change> = List<Change>.new(),
+    first: usize = 0,
+    future: ?usize = null,
+    start: Rule = Rule{ .. },
+    end: Rule = Rule{ .. },
+    // Like mktime, try the last successful offset first. This decides which
+    // occurrence of a repeated hour jq gets, even for a numeric strflocaltime.
+    guess: i64 = 0,
+}
+
+pub fn Zone.new() Zone {
+    return Zone{ .. }
+}
+
+pub fn (z: Zone).is_empty() bool {
+    return z.offsets.len() == 0
+}
+
+struct Offset {
+    name: String,
+    east: i64,
+    summer: bool,
+}
+
+struct Change {
+    at: i64,
+    index: usize,
+}
+
+// Mmonth.week.weekday, or a day of the year (J1..365 skips February 29).
+struct Rule {
+    month: i64 = 0,
+    week: i64 = 0,
+    day: i64 = 0,
+    julian: bool = false,
+    clock: i64 = 7200,
+}
+
+fn (r: Rule).at(year: i64, east: i64) i64 {
+    var days: i64 = 0
+    if r.month != 0 {
+        days = days_before(year, r.month - 1)
+        days += (r.day + 7 - weekday_of(days)) % 7 + (r.week - 1) * 7
+        if days >= days_before(year, r.month) {
+            days -= 7
+        }
+    } else {
+        days = days_before(year, 0) + r.day
+        if r.julian {
+            days -= 1
+            if r.day >= 60 && days_before(year, 2) - days_before(year, 1) == 29 {
+                days += 1
+            }
+        }
+    }
+    return days * 86400 + r.clock - east
+}
+
+fn (z: Zone).index(seconds: i64) usize {
+    var lo: usize = 0
+    var hi: usize = z.changes.len()
+    if z.future != null && (hi == 0 || seconds >= z.changes[hi - 1].at) {
+        let i: usize = z.future
+        if i + 1 < z.offsets.len() {
+            // glibc uses the 1970 transitions for earlier POSIX dates.
+            let year: i64 = math::max(1970, fields_at(seconds)[YEAR])
+            let start: i64 = z.start.at(year, z.offsets[i].east)
+            let end: i64 = z.end.at(year, z.offsets[i + 1].east)
+            // In the southern hemisphere summer spans the new year.
+            let between: bool = seconds >= math::min(start, end) && seconds < math::max(start, end)
+            if between != (start > end) {
+                return i + 1
+            }
+        }
+        return i
+    }
+    for lo < hi {
+        let mid: usize = (lo + hi) / 2
+        if seconds < z.changes[mid].at {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    if lo == 0 {
+        return z.first
+    }
+    return z.changes[lo - 1].index
+}
+
+fn (z: Zone).local(seconds: i64) i64 {
+    if z.is_empty() {
+        return seconds
+    }
+    return seconds + z.offsets[z.index(seconds)].east
+}
+
+// strftime's %s takes a GMT calendar for local *standard* time. If that
+// lands in summer, glibc looks in both directions at just under a week's
+// intervals for the standard offset, even when the difference isn't an hour.
+fn (z: Zone).standard(seconds: i64) i64 {
+    // Stop after about seven years, as glibc does for permanent summer time.
+    for step in 1..<382 {
+        for direction in [i64(-1), 1] {
+            let i: usize = z.index(seconds + direction * i64(step) * 601200)
+            if !z.offsets[i].summer {
+                return z.offsets[i].east
+            }
+        }
+    }
+    return z.offsets[z.index(seconds)].east - 3600
+}
+
+fn (z: mut Zone)->epoch(wall: i64, standard: bool) i64 {
+    var seconds: i64 = wall - z.guess
+    var previous: i64 = seconds
+    var before: i64 = seconds
+    var summer = false
+    for _ in 0..<6 {
+        let i: usize = z.index(seconds)
+        let next: i64 = wall - z.offsets[i].east
+        if next == seconds {
+            if standard && z.offsets[i].summer {
+                seconds = wall - z.standard(seconds)
+            }
+        } else {
+            // Alternating between two instants means the clock skipped this
+            // time. glibc prefers the summer side, even for negative DST.
+            let gap: bool = seconds == before && seconds != previous
+            if !gap || (!z.offsets[i].summer && (standard || summer)) {
+                before = previous
+                previous = seconds
+                summer = z.offsets[i].summer
+                seconds = next
+                continue
+            }
+        }
+        z.guess = wall - seconds
+        return seconds
+    }
+    return -1
+}
+
+// Signed big-endian words, including negative transition times. All callers
+// check the whole block before reading any of its records.
+fn signed_word(data: String, at: usize, width: usize) i64 {
+    var n: i64 = 0
+    if data[at] >= 128 {
+        n = -1
+    }
+    for b in data[at..<(at + width)].bytes() {
+        n = n * 256 + i64(b)
+    }
+    return n
+}
+
+pub fn tzif(data: String) ?Zone {
+    var at: usize = 0
+    for width in [usize(4), 8] {
+        if data.len() - at < 44 || !data[at..].starts_with("TZif") {
+            return null
+        }
+        let version: u8 = data[at + 4]
+        if version != 0 && (version < '2' || version > '4') {
+            return null
+        }
+        // Six nonnegative 32-bit counts. Even their weighted sum fits usize.
+        var counts = [6]usize.filled(0)
+        for i in 0..<6 {
+            let n: i64 = signed_word(data, at + 20 + i * 4, 4)
+            if n < 0 {
+                return null
+            }
+            counts[i] = usize(n)
+        }
+        at += 44
+        let times: usize = counts[3]
+        let types: usize = counts[4]
+        let indexes: usize = at + times * width
+        let records: usize = indexes + times
+        let names: usize = records + types * 6
+        let end: usize = names + counts[5]
+        let after: usize = end + counts[2] * (width + 4) + counts[1] + counts[0]
+        if after > data.len() || types == 0 || types > 256 {
+            return null
+        }
+        if width == 4 && version != 0 {
+            at = after
+            continue
+        }
+        var z = Zone{ .. }
+        for i in 0..<types {
+            let pos: usize = records + i * 6
+            let name: usize = names + usize(data[pos + 5])
+            if name >= end || data[pos + 4] > 1 {
+                return null
+            }
+            let length: ?usize = data[name..<end].index_of("\0")
+            if length == null || length > 255 || !ascii::is_valid(data[name..<(name + length)]) {
+                return null
+            }
+            z.offsets->push(
+                Offset{
+                    name: data[name..<(name + length)].clone(),
+                    east: signed_word(data, pos, 4),
+                    summer: data[pos + 4] == 1,
+                },
+            )
+        }
+        for i, offset in z.offsets {
+            if !offset.summer {
+                z.first = i
+                break
+            }
+        }
+        for i in 0..<times {
+            let index = usize(data[indexes + i])
+            let when: i64 = signed_word(data, at + i * width, width)
+            if index >= types || (i > 0 && when <= z.changes[i - 1].at) {
+                return null
+            }
+            z.changes->push(Change{ at: when, index: index })
+        }
+        if width == 8 && data.len() > after + 2 && data[after] == '\n' && data.ends_with("\n") {
+            z->rules(data[(after + 1)..<(data.len() - 1)])
+        }
+        return z
+    }
+    return null
+}
+
+pub fn posix_zone(tz: String) Zone {
+    var z = Zone{ .. }
+    z->rules(tz)
+    return z
+}
+
+struct TzReader {
+    at: usize = 0,
+}
+
+fn (r: mut TzReader)->take(s: String, b: u8) bool {
+    if s.get(r.at) != b {
+        return false
+    }
+    r.at += 1
+    return true
+}
+
+fn (r: mut TzReader)->name(s: String) String {
+    let quoted: bool = r->take(s, '<')
+    let start: usize = r.at
+    for r.at < s.len() {
+        let b: u8 = s[r.at]
+        if !ascii::is_letter(b) && !(quoted && (ascii::is_digit(b) || b == '+' || b == '-')) {
+            break
+        }
+        r.at += 1
+    }
+    let end: usize = r.at
+    if (quoted && !r->take(s, '>')) || end - start < 3 {
+        return ""
+    }
+    return s[start..<end].clone()
+}
+
+fn (r: mut TzReader)->number(s: String, max: i64) i64 {
+    let start: usize = r.at
+    r.at = skip_digits(s, start)
+    return math::min(max, i64.parse(s[start..<r.at]) ?? 0)
+}
+
+fn (r: mut TzReader)->clock(s: String, max: i64) i64 {
+    let negative: bool = r->take(s, '-')
+    if !negative {
+        r->take(s, '+')
+    }
+    var seconds: i64 = r->number(s, max) * 3600
+    if r->take(s, ':') {
+        seconds += r->number(s, 59) * 60
+        if r->take(s, ':') {
+            seconds += r->number(s, 59)
+        }
+    }
+    if negative {
+        return -seconds
+    }
+    return seconds
+}
+
+fn (r: mut TzReader)->rule(s: String) Rule {
+    var rule = Rule{ .. }
+    if r->take(s, 'M') {
+        rule.month = r->number(s, 12)
+        r->take(s, '.')
+        rule.week = r->number(s, 5)
+        r->take(s, '.')
+        rule.day = r->number(s, 6)
+    } else {
+        rule.julian = r->take(s, 'J')
+        rule.day = r->number(s, 365)
+    }
+    if r->take(s, '/') {
+        rule.clock = r->clock(s, 167)
+    }
+    return rule
+}
+
+fn (z: mut Zone)->rules(s: String) {
+    var r = TzReader{ .. }
+    let name: String = r->name(s)
+    if name == "" {
+        // A bad TZ has no name or offset. A bad footer leaves the table in force.
+        if z.is_empty() {
+            z.offsets->push(Offset{ name: "", east: 0, summer: false })
+        }
+        return
+    }
+    let east: i64 = -r->clock(s, 24)
+    z.future = z.offsets.len()
+    z.offsets->push(Offset{ name: own name, east: east, summer: false })
+    let dst: String = r->name(s)
+    if dst == "" {
+        return
+    }
+    var summer: i64 = east + 3600
+    if r.at < s.len() && s[r.at] != ',' {
+        summer = -r->clock(s, 24)
+    }
+    z.offsets->push(Offset{ name: own dst, east: summer, summer: true })
+    if r->take(s, ',') {
+        z.start = r->rule(s)
+        r->take(s, ',')
+        z.end = r->rule(s)
+    } else {
+        z.start = Rule{ month: 3, week: 2, .. }
+        z.end = Rule{ month: 11, week: 1, .. }
+    }
+}

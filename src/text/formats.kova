@@ -1,0 +1,165 @@
+import std
+import std::ascii
+import std::utf8
+
+// jq's `@` formats, each for one string. `@base64` is std's `base64::encode`. `@csv`, `@tsv`, `@html`
+// and `@sh` write a NUL as `\0`.
+
+/// Appends a string field of `@csv`, with its quotes.
+pub fn append_csv(out: mut String, text: String) {
+    out->append("\"")
+    append_escaped(mut out, text, "\"\0", ["\"\"", "\\0"])
+    out->append("\"")
+}
+
+/// Appends a string field of `@tsv`.
+pub fn append_tsv(out: mut String, text: String) {
+    append_escaped(mut out, text, "\t\r\n\\\0", ["\\t", "\\r", "\\n", "\\\\", "\\0"])
+}
+
+/// Appends `text` as `@html` escapes it.
+pub fn append_html(out: mut String, text: String) {
+    append_escaped(mut out, text, "&<>'\"\0", ["&amp;", "&lt;", "&gt;", "&apos;", "&quot;", "\\0"])
+}
+
+/// Appends a string as `@sh` quotes it.
+pub fn append_sh(out: mut String, text: String) {
+    out->append("'")
+    append_escaped(mut out, text, "'\0", ["'\\''", "\\0"])
+    out->append("'")
+}
+
+// Appends `text` with each byte of `special` replaced by the item of `escapes` at its place.
+fn append_escaped(out: mut String, text: String, special: String, escapes: []String) {
+    let bytes: []u8 = text.bytes()
+    var start: usize = 0
+    var at: usize = 0
+    for at < bytes.len() {
+        if at + 16 <= bytes.len() {
+            let block = u8x16.load(bytes[at..<(at + 16)])
+            var hits: mask8x16 = block == u8x16.filled(special[0])
+            for b in special[1..].bytes() {
+                hits = hits | (block == u8x16.filled(b))
+            }
+            let hit: ?usize = hits.first()
+            if hit == null {
+                at += 16
+                continue
+            }
+            at += hit
+        }
+        for i, b in special.bytes() {
+            if b == bytes[at] {
+                out->append(text[start..<at])
+                out->append(escapes[i])
+                start = at + 1
+                break
+            }
+        }
+        at += 1
+    }
+    out->append(text[start..])
+}
+
+/// Appends `text` as `@uri` escapes it.
+pub fn append_uri(out: mut String, text: String) {
+    for b in text.bytes() {
+        if (
+            ascii::is_letter(b)
+            || ascii::is_digit(b)
+            || b == '-'
+            || b == '_'
+            || b == '.'
+            || b == '~'
+        ) {
+            out->push(b)
+        } else {
+            out->append("%${b:02X}")
+        }
+    }
+}
+
+/// Appends what `@urid` makes of `text`; false, with nothing appended, if jq calls it "not a valid
+/// uri encoding".
+pub fn append_uri_decoded(out: mut String, text: String) bool {
+    let start: usize = out.len()
+    var at: usize = 0
+    for at < text.len() {
+        if text[at] != '%' {
+            out->push(text[at])
+            at += 1
+            continue
+        }
+        let b: ?u8 = hex_byte(text[(at + 1)..])
+        if b == null {
+            out->keep_first(start)
+            return false
+        }
+        out->push(b)
+        at += 3
+    }
+    if !utf8::is_valid(out[start..]) {
+        out->keep_first(start)
+        return false
+    }
+    return true
+}
+
+fn hex_byte(text: String) ?u8 {
+    if text.len() < 2 || !ascii::is_hex_digit(text[0]) || !ascii::is_hex_digit(text[1]) {
+        return null
+    }
+    return u8.parse_hex(text[..<2])
+}
+
+/// Why `@base64d` refuses a text, with jq's words for it.
+pub enum Base64Error implements std::Error, std::Equality, std::Format {
+    BadByte,
+    TrailingByte,
+}
+
+pub fn (e: Base64Error).format(out: mut String) {
+    match e {
+        Base64Error.BadByte => out->append("is not valid base64 data")
+        Base64Error.TrailingByte => out->append("trailing base64 byte found")
+    }
+}
+
+/// Appends what `@base64d` makes of `text`. std's decoder is stricter: jq stops at the first `=`,
+/// whatever follows, and doesn't look at bits left over.
+pub fn append_base64_decoded(out: mut String, text: String) !Base64Error {
+    var bytes = List<u8>.new()
+    bytes->reserve(text.len() / 4 * 3 + 2)
+    var bits: u32 = 0
+    var held: usize = 0
+    for b in text.bytes() {
+        let digit: u8
+        match b {
+            'A'..='Z' => digit = b - 'A'
+            'a'..='z' => digit = b - 'a' + 26
+            '0'..='9' => digit = b - '0' + 52
+            '+' => digit = 62
+            '/' => digit = 63
+            '=' => break
+            _ => return Base64Error.BadByte
+        }
+        bits = (bits << 6) | u32(digit)
+        held += 1
+        if held == 4 {
+            bytes->push(u8.wrap(bits >> 16))
+            bytes->push(u8.wrap(bits >> 8))
+            bytes->push(u8.wrap(bits))
+            held = 0
+        }
+    }
+    match held {
+        1 => return Base64Error.TrailingByte
+        2 => bytes->push(u8.wrap(bits >> 4))
+        3 => {
+            bytes->push(u8.wrap(bits >> 10))
+            bytes->push(u8.wrap(bits >> 2))
+        }
+        _ => {}
+    }
+    append_text(mut out, bytes)
+}

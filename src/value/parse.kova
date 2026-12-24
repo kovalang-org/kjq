@@ -1,0 +1,589 @@
+import kjq::kind
+import kjq::text
+import std
+import std::simd
+import std::utf8
+
+// jq's grammar of JSON, one token at a time (`jv_parse.c`). It takes more than JSON, as every
+// number text jq knows, and what it refuses, it refuses with jq's words at jq's column: an error
+// belongs to the byte that ends the token.
+
+/// Why a text isn't JSON, in jq's words.
+pub struct JsonError implements std::Error, std::Format {
+    message: String,
+}
+
+pub fn (e: JsonError).format(out: mut String) {
+    out->append(e.message)
+}
+
+// How deep jq reads. A key waiting for its value counts too.
+const MAX_PARSE_DEPTH: usize = 10_000
+
+// What the parser is in, and so what a value read next is.
+enum Place implements std::Equality {
+    Top,
+    Item,
+    Key,
+    MemberValue,
+}
+
+struct Outer {
+    place: Place,
+    first: usize,
+    keys: Keys,
+}
+
+// What is known of the keys an object has so far. Each sets a bit in both sets, and only one that finds
+// both set may be a repeated one: hardly any object has to be searched for them.
+struct Keys {
+    starts: u64 = 0,
+    ends: u64 = 0,
+    may_repeat: bool = false,
+}
+
+// `first` and `last` are bytes of the key.
+fn (keys: mut Keys)->add(first: u8, last: u8, len: usize) {
+    let start: u64 = 1 << ((u64(first) +% u64(len)) & 63)
+    let end: u64 = 1 << (u64(last) & 63)
+    if (keys.starts & start) != 0 && (keys.ends & end) != 0 {
+        keys.may_repeat = true
+    }
+    keys.starts |= start
+    keys.ends |= end
+}
+
+struct Parser {
+    // The items so far of all open containers, the innermost last.
+    items: List<Value> = List<Value>.new(),
+    // The containers around the innermost one.
+    outer: List<Outer> = List<Outer>.new(),
+    place: Place = Place.Top,
+    // Where the items of the innermost container start.
+    first: usize = 0,
+    // Of the innermost container.
+    keys: Keys = Keys{ .. },
+    // Whether a value was read that no `,`, `:` or closing bracket has taken yet.
+    has_value: bool = false,
+    // Containers that are open, and the keys they are the values of.
+    depth: usize = 0,
+    // What is known of a token that the last call left unfinished. `end` counts from its start.
+    begun: Token = Token{ .. },
+    stream: Stream = Stream{ .. },
+}
+
+struct Fault implements std::Error {
+    message: String,
+    // How many bytes were read, the last being the one that is wrong.
+    end: usize,
+}
+
+fn fault(message: String, end: usize) Fault {
+    return Fault{ message: message.clone(), end: end }
+}
+
+// Reads on from `at` until a value at the top is complete. Null if `bytes` end before: then `at`
+// is where the text of the next call has to start, unless `is_last`.
+//
+// The heap gets the text of all tokens in one piece, with what stands between them: a token at `k` of
+// `bytes` will be at `k + shift`. Whoever reads a text before, or adds another, copies first.
+fn (p: mut Parser)->next(bytes: []u8, at: mut usize, is_last: bool, h: mut Heap) ?Value!Fault {
+    if p.stream.is_closing {
+        p.begun = Token{ .. }
+        return p->close_event(mut h)
+    }
+    let len: usize = bytes.len()
+    let is_stream: bool = p.stream.is_on
+    var token: Token = p.begun
+    p.begun = Token{ .. }
+    var i: usize = at
+    var shift: usize = h.bytes.len() -% i
+    let quote: u8x16 = u8x16.filled('"')
+    let backslash: u8x16 = u8x16.filled('\\')
+    let least: u8x16 = u8x16.filled(0x20)
+    let count: u8x16 = u8x16.filled(0x5F)
+    for i < len {
+        let c: u8 = bytes[i]
+        if is_stream && is_mark(c) {
+            i += 1
+            let event: ?Value = try p->stream_mark(c, i, mut h)
+            if event != null {
+                at.* = i
+                return event
+            }
+            shift = h.bytes.len() -% i
+            continue
+        }
+        let v: Value
+        match c {
+            ' ', '\n', '\t', '\r' => {
+                i += 1
+                continue
+            }
+            '"' => {
+                // Up to the first byte that isn't plain ASCII: the end of most strings. A string that was
+                // begun before isn't looked at from its start again, which would take quadratic time.
+                var until: usize = i +% token.end
+                for until + 16 <= len {
+                    let block: u8x16 = u8x16.load(bytes[until..<(until + 16)])
+                    let special: mask8x16 = (
+                        (block -% least >= count) | (block == quote) | (block == backslash)
+                    )
+                    let hit: ?usize = special.first()
+                    if hit != null {
+                        until +%= hit
+                        break
+                    }
+                    until +%= 16
+                }
+                if until < len && bytes[until] == '"' && token.end == 1 {
+                    if p.place == Place.Key {
+                        p.keys->add(bytes[i +% 1], bytes[until -% 1], until -% i)
+                    }
+                    v = text_value(kind::STRING, i +% 1 +% shift, until -% i -% 1)
+                    i = until +% 1
+                } else {
+                    token.end += i
+                    if !token->scan_string(bytes) {
+                        token.end -= i
+                        p.begun = token
+                        break
+                    }
+                    let raw: String = String.over(bytes[(i + 1)..<token.end])
+                    let is_plain: bool = token.is_plain && (token.is_ascii || utf8::is_valid(raw))
+                    let end: usize = token.end + 1
+                    token = Token{ .. }
+                    if p.place == Place.Key {
+                        p.keys.may_repeat = true
+                    }
+                    if is_plain {
+                        v = text_value(kind::STRING, i + 1 +% shift, raw.len())
+                    } else {
+                        h->copy_text(bytes, h.bytes.len() -% shift, i)
+                        let start: usize = h.bytes.len()
+                        let message: ?String = h->unescape(raw)
+                        if message != null {
+                            return Fault{ message: own message, end: end }
+                        }
+                        var text: Value = text_value(kind::STRING, start, h.bytes.len() - start)
+                        text.is_plain = false
+                        v = text
+                        shift = h.bytes.len() -% end
+                    }
+                    i = end
+                }
+            }
+            '[', '{' => {
+                i += 1
+                if c == '[' {
+                    try p->open(Place.Item, i)
+                } else {
+                    try p->open(Place.Key, i)
+                }
+                continue
+            }
+            ',' => {
+                i += 1
+                try p->comma(i)
+                continue
+            }
+            ':' => {
+                i += 1
+                try p->colon(i)
+                continue
+            }
+            ']' => {
+                i += 1
+                v = try p->close_array(mut h, i)
+            }
+            '}' => {
+                if p.keys.may_repeat || p.items.len() > p.first + LINEAR {
+                    h->copy_text(bytes, h.bytes.len() -% shift, i)
+                    shift = h.bytes.len() -% i
+                }
+                i += 1
+                v = try p->close_object(mut h, i)
+            }
+            _ => {
+                var end: usize = i
+                // Nor is a number.
+                if token.end == 1 {
+                    end = text::plain_number_end(bytes, i)
+                }
+                if (
+                    end > i
+                    && end < len
+                    && ends_literal(bytes[end])
+                    && p.place != Place.Top
+                    && !p.has_value
+                ) {
+                    v = text_value(kind::NUMBER, i +% shift, end - i)
+                    token.end = 1
+                    i = end
+                } else {
+                    end = i + token.end
+                    token.end = 1
+                    for end < len && !ends_literal(bytes[end]) {
+                        end += 1
+                    }
+                    if end == len && !is_last {
+                        p.begun.end = end - i
+                        break
+                    }
+                    let word: String = String.over(bytes[i..<end])
+                    h->copy_text(bytes, h.bytes.len() -% shift, i)
+                    let known: ?Value = h->literal(word)
+                    shift = h.bytes.len() -% end
+                    if known == null {
+                        return literal_fault(literal_message(word), end, len)
+                    }
+                    if p.has_value {
+                        return literal_fault("Expected separator between values", end, len)
+                    }
+                    i = end
+                    // jq finds the mark wrong before it hands out the value.
+                    if p.place == Place.Top && end < len && is_misplaced(bytes[end]) {
+                        continue
+                    }
+                    v = known
+                }
+            }
+        }
+        if p.has_value {
+            return fault("Expected separator between values", i)
+        }
+        if p.place == Place.Top || is_stream {
+            h->copy_text(bytes, h.bytes.len() -% shift, i)
+            if p.place == Place.Top {
+                at.* = i
+                if is_stream {
+                    return p.stream->event(mut h, v)
+                }
+                return v
+            }
+            shift = h.bytes.len() -% i
+            p->stream_value(v)
+            continue
+        }
+        p.items->push(v)
+        // What mostly comes next, at once.
+        if i < len {
+            if p.place == Place.Key {
+                if bytes[i] == ':' && v.kind == kind::STRING {
+                    i +%= 1
+                    p.place = Place.MemberValue
+                    continue
+                }
+            } else if bytes[i] == ',' {
+                i +%= 1
+                if p.place == Place.MemberValue {
+                    p.place = Place.Key
+                }
+                continue
+            }
+        }
+        p.has_value = true
+    }
+    // White space may go on for longer than any value.
+    var end: usize = i
+    for end > at && is_space(bytes[end - 1]) {
+        end -= 1
+    }
+    h->copy_text(bytes, h.bytes.len() -% shift, end)
+    at.* = i
+    if !is_last {
+        return null
+    }
+    if i < len {
+        return fault("Unfinished string at EOF", len)
+    }
+    if p.place != Place.Top {
+        return fault("Unfinished JSON term at EOF", i)
+    }
+    return null
+}
+
+fn text_value(of: u8, at: usize, size: usize) Value {
+    return Value{
+        kind: of,
+        is_plain: true,
+        is_lent: false,
+        is_part: false,
+        size: u32(size),
+        at: u64(at),
+    }
+}
+
+fn (h: mut Heap)->copy_text(bytes: []u8, from: usize, to: usize) {
+    if from < to {
+        h.bytes->append(String.over(bytes[from..<to]))
+    }
+}
+
+fn (p: mut Parser)->open(place: Place, end: usize) !Fault {
+    let depth: usize = p.depth + usize(u8(p.place == Place.MemberValue))
+    if depth >= MAX_PARSE_DEPTH {
+        return fault("Exceeds depth limit for parsing", end)
+    }
+    if p.has_value {
+        return fault("Expected separator between values", end)
+    }
+    p.outer->push(Outer{ place: p.place, first: p.first, keys: p.keys })
+    p.keys = Keys{ .. }
+    p.depth = depth + 1
+    p.place = place
+    p.first = p.items.len()
+}
+
+fn (p: mut Parser)->comma(end: usize) !Fault {
+    if !p.has_value {
+        return fault("Expected value before ','", end)
+    }
+    if p.place == Place.Key {
+        return fault("Objects must consist of key:value pairs", end)
+    }
+    if p.place == Place.MemberValue {
+        p.place = Place.Key
+    }
+    p.has_value = false
+}
+
+fn (p: mut Parser)->colon(end: usize) !Fault {
+    if !p.has_value {
+        return fault("Expected string key before ':'", end)
+    }
+    if p.place != Place.Key {
+        return fault("':' not as part of an object", end)
+    }
+    if p.items[p.items.len() - 1].kind != kind::STRING {
+        return fault("Object keys must be strings", end)
+    }
+    p.place = Place.MemberValue
+    p.has_value = false
+}
+
+fn (p: mut Parser)->close_array(h: mut Heap, end: usize) Value!Fault {
+    if p.place != Place.Item {
+        return fault("Unmatched ']'", end)
+    }
+    if !p.has_value && p.items.len() > p.first {
+        return fault("Expected another array element", end)
+    }
+    let v: Value = h->add_run(kind::ARRAY, p.items[p.first..], false)
+    p->leave()
+    return v
+}
+
+fn (p: mut Parser)->close_object(h: mut Heap, end: usize) Value!Fault {
+    if p.has_value {
+        if p.place != Place.MemberValue {
+            return fault("Objects must consist of key:value pairs", end)
+        }
+    } else {
+        if p.place != Place.Key {
+            return fault("Unmatched '}'", end)
+        }
+        if p.items.len() > p.first {
+            return fault("Expected another key-value pair", end)
+        }
+    }
+    let v: Value
+    if p.keys.may_repeat || p.items.len() > p.first + LINEAR {
+        v = h->add_members(mut p.items[p.first..], false)
+    } else {
+        v = h->add_run(kind::OBJECT, p.items[p.first..], false)
+    }
+    p->leave()
+    return v
+}
+
+fn (p: mut Parser)->leave() {
+    p.items->keep_first(p.first)
+    let outer: ?Outer = p.outer->pop()
+    if outer != null {
+        p.place = outer.place
+        p.first = outer.first
+        p.keys = outer.keys
+        p.depth -= 1 + usize(u8(p.place == Place.MemberValue))
+    }
+    p.has_value = false
+}
+
+fn (p: mut Parser)->reset() {
+    p.items->clear()
+    p.outer->clear()
+    p.place = Place.Top
+    p.first = 0
+    p.keys = Keys{ .. }
+    p.has_value = false
+    p.depth = 0
+    p.begun = Token{ .. }
+    p->reset_stream()
+}
+
+// A literal is judged when the byte after it is read, or at the end of the stream.
+fn literal_fault(message: String, end: usize, len: usize) Fault {
+    if end == len {
+        return Fault{ message: "${message} at EOF", end: end }
+    }
+    return fault(message, end + 1)
+}
+
+fn ends_literal(c: u8) bool {
+    match c {
+        ' ', '\n', '\t', '\r', '"', '[', ']', '{', '}', ',', ':' => return true
+        _ => return false
+    }
+}
+
+fn is_misplaced(c: u8) bool {
+    return c == ']' || c == '}' || c == ',' || c == ':'
+}
+
+fn is_mark(c: u8) bool {
+    return is_misplaced(c) || c == '[' || c == '{'
+}
+
+fn (h: mut Heap)->literal(word: String) ?Value {
+    match word {
+        "null" => return NULL
+        "true" => return TRUE
+        "false" => return FALSE
+        // To jq the text of a number ends at a NUL.
+        _ => return h->number_from(word[..<(word.index_of("\0") ?? word.len())])
+    }
+}
+
+fn literal_message(word: String) String {
+    if word[0] == '\'' {
+        return "Invalid string literal; expected \", but got '"
+    }
+    if word[0] == 't' || word[0] == 'f' || word.starts_with("nu") {
+        return "Invalid literal"
+    }
+    return "Invalid numeric literal"
+}
+
+struct Token {
+    // Where to read on: at first after its first byte.
+    end: usize = 1,
+    // Of a string.
+    is_plain: bool = true,
+    is_ascii: bool = true,
+}
+
+// Goes on to the quote that ends the string. False if `bytes` end before.
+fn (token: mut Token)->scan_string(bytes: []u8) bool {
+    let quote: u8x16 = u8x16.filled('"')
+    let backslash: u8x16 = u8x16.filled('\\')
+    let last_control: u8x16 = u8x16.filled(0x1F)
+    let delete: u8x16 = u8x16.filled(0x7F)
+    // All blocks together. The last one goes on after the string, so this may take a string for
+    // more than ASCII that isn't.
+    var seen: u8x16 = u8x16.filled(0)
+    var i: usize = token.end
+    for {
+        for i + 16 <= bytes.len() {
+            let block: u8x16 = u8x16.load(bytes[i..<(i + 16)])
+            seen |= block
+            let special: mask8x16 = (
+                (block == quote)
+                | (block == backslash)
+                | (simd::min(block, last_control) == block)
+                | (block == delete)
+            )
+            let hit: ?usize = special.first()
+            if hit != null {
+                i += hit
+                break
+            }
+            i += 16
+        }
+        for i < bytes.len() && !is_special_byte(bytes[i]) {
+            if bytes[i] >= 0x80 {
+                token.is_ascii = false
+            }
+            i += 1
+        }
+        if (seen >= u8x16.filled(0x80)).any() {
+            token.is_ascii = false
+        }
+        token.end = i
+        if i == bytes.len() {
+            return false
+        }
+        if bytes[i] == '"' {
+            return true
+        }
+        token.is_plain = false
+        if bytes[i] == '\\' {
+            i += 1
+        }
+        if i == bytes.len() {
+            return false
+        }
+        i += 1
+    }
+}
+
+// Adds the text of a string token to the heap's. Returns jq's words for the first thing wrong with
+// it.
+fn (h: mut Heap)->unescape(raw: String) ?String {
+    h.scratch->clear()
+    var i: usize = 0
+    for i < raw.len() {
+        let end: usize = plain_end(raw, i, false)
+        h.scratch->append(raw[i..<end])
+        i = end
+        if i == raw.len() {
+            break
+        }
+        let c: u8 = raw[i]
+        i += 1
+        if c == 0x7F {
+            h.scratch->push(c)
+            continue
+        }
+        if c != '\\' {
+            return "Invalid string: control characters from U+0000 through U+001F must be escaped"
+        }
+        let escape: u8 = raw[i]
+        i += 1
+        match escape {
+            '"', '\\', '/' => h.scratch->push(escape)
+            'b' => h.scratch->push('\x08')
+            'f' => h.scratch->push('\x0C')
+            'n' => h.scratch->push('\n')
+            'r' => h.scratch->push('\r')
+            't' => h.scratch->push('\t')
+            'u' => {
+                if i + 4 > raw.len() {
+                    return "Invalid \\uXXXX escape"
+                }
+                var c_value: ?u32 = u32.parse_hex(raw[i..<(i + 4)])
+                if c_value == null {
+                    return "Invalid characters in \\uXXXX escape"
+                }
+                i += 4
+                if c_value >= 0xD800 && c_value <= 0xDBFF {
+                    let low: ?u32
+                    if i + 6 <= raw.len() && raw[i..].starts_with("\\u") {
+                        low = u32.parse_hex(raw[(i + 2)..<(i + 6)])
+                    } else {
+                        low = null
+                    }
+                    if low == null || low < 0xDC00 || low > 0xDFFF {
+                        return "Invalid \\uXXXX\\uXXXX surrogate pair escape"
+                    }
+                    i += 6
+                    c_value = 0x10000 + ((c_value - 0xD800) << 10) + (low - 0xDC00)
+                }
+                // Half a pair becomes U+FFFD.
+                utf8::push(mut h.scratch, c_value)
+            }
+            _ => return "Invalid escape"
+        }
+    }
+    text::append_text(mut h.bytes, h.scratch)
+    return null
+}

@@ -1,0 +1,305 @@
+import kjq::kind
+import kjq::text
+import std::math
+import std::mem
+import std::simd
+import std::utf8
+
+/// How a value is written.
+pub struct Style {
+    /// Writes everything on one line.
+    pub is_compact: bool = false,
+    /// How many `indent_byte`s a level is indented.
+    pub indent: usize = 2,
+    pub indent_byte: u8 = ' ',
+    pub sort_keys: bool = false,
+    /// Writes characters past ASCII as `\u` escapes.
+    pub ascii_only: bool = false,
+}
+
+pub const PRETTY: Style = Style{ .. }
+
+pub const COMPACT: Style = Style{ is_compact: true, .. }
+
+// jq writes a marker for what is nested deeper than this.
+const MAX_WRITE_DEPTH: usize = 10_000
+
+// A container being written.
+struct Level {
+    // Its next cell, and where its cells end.
+    next: usize,
+    end: usize,
+    is_object: bool,
+    // The members of an object, if not one after the other: with `sort_keys`, or if it has holes.
+    order: List<u32> = List<u32>.new(),
+    written: usize = 0,
+}
+
+/// Appends `value` as JSON.
+pub fn (h: Heap).write(out: mut String, value: Value, style: Style) {
+    h.write_in_colors(mut out, value, style, [])
+}
+
+/// Appends `value` as JSON for a terminal. `colors` has the escape sequence before each: `null`,
+/// `false`, `true`, a number, a string, an array, an object, a key.
+pub fn (h: Heap).write_in_colors(out: mut String, value: Value, style: Style, colors: []String) {
+    let has_colors: bool = colors.len() > 0
+    var open = List<Level>.new()
+    var v: Value = value
+    for {
+        h.check(v)
+        if has_colors {
+            out->append(colors[usize(v.kind)])
+        }
+        var is_open = false
+        if open.len() > MAX_WRITE_DEPTH {
+            out->append("<skipped: too deep>")
+        } else {
+            match v.kind {
+                NULL_KIND => out->append("null")
+                FALSE_KIND => out->append("false")
+                TRUE_KIND => out->append("true")
+                NUMBER_KIND => {
+                    if has_colors && v.size == 0 && math::is_nan(f64.from_bits(v.at)) {
+                        // jq writes it as null in a number.
+                        out->append(colors[0])
+                        out->append("null")
+                        out->append(RESET)
+                    } else {
+                        h.write_number(mut out, v)
+                    }
+                }
+                STRING_KIND => h.write_string(mut out, v, style)
+                _ => {
+                    let is_object: bool = v.kind == kind::OBJECT
+                    if is_object {
+                        out->append("{")
+                    } else {
+                        out->append("[")
+                    }
+                    var level = Level{
+                        next: usize(v.at),
+                        end: usize(v.at) + usize(v.size),
+                        is_object: is_object,
+                        ..
+                    }
+                    if is_object && style.sort_keys {
+                        level.order = h.sorted_members(v)
+                    } else if is_object && v.is_plain {
+                        level.order = h.members(v)
+                    }
+                    open->push(own level)
+                    is_open = true
+                }
+            }
+        }
+        if has_colors && !(is_open && v.size > 0) {
+            if is_open {
+                close(mut out, v.kind == kind::OBJECT)
+                open->pop()
+            }
+            out->append(RESET)
+        }
+        // Closes what has ended, up to the container that has another item.
+        for {
+            if open.len() == 0 {
+                return
+            }
+            let depth: usize = open.len()
+            let level: mut Level = mut open[depth - 1]
+            if level.next < level.end {
+                if level.written > 0 {
+                    if has_colors {
+                        out->append(colors[level.color()])
+                    }
+                    out->append(",")
+                }
+                if has_colors {
+                    out->append(RESET)
+                }
+                new_line(mut out, depth, style)
+                var at: usize = level.next
+                level.next += 1
+                if level.is_object {
+                    if level.order.len() > 0 {
+                        let start: usize = level.end - 2 * level.order.len()
+                        at = start + usize(level.order[level.written])
+                    }
+                    level.next += 1
+                    if has_colors {
+                        out->append(colors[KEY_COLOR])
+                    }
+                    h.write_string(mut out, h.cells[at], style)
+                    if has_colors {
+                        out->append(RESET)
+                        out->append(colors[level.color()])
+                    }
+                    out->append(":")
+                    if has_colors {
+                        out->append(RESET)
+                    }
+                    if !style.is_compact {
+                        out->append(" ")
+                    }
+                    at += 1
+                }
+                level.written += 1
+                v = h.cells[at]
+                break
+            }
+            if level.written > 0 {
+                new_line(mut out, depth - 1, style)
+            }
+            if has_colors {
+                out->append(colors[level.color()])
+            }
+            close(mut out, level.is_object)
+            if has_colors {
+                out->append(RESET)
+            }
+            open->pop()
+        }
+    }
+}
+
+const KEY_COLOR: usize = 7
+
+const RESET: String = "\x1B[0m"
+
+fn (level: Level).color() usize {
+    if level.is_object {
+        return usize(kind::OBJECT)
+    }
+    return usize(kind::ARRAY)
+}
+
+fn close(out: mut String, is_object: bool) {
+    if is_object {
+        out->append("}")
+    } else {
+        out->append("]")
+    }
+}
+
+/// The string that `v` is as JSON, on one line.
+pub fn (h: mut Heap)->json(v: Value) Value {
+    var out: String = mem::replace(mut h.scratch, "")
+    out->clear()
+    h.write(mut out, v, COMPACT)
+    let s: Value = h->string(out)
+    h.scratch = own out
+    return s
+}
+
+const SPACES: String = "                                                                "
+
+fn new_line(out: mut String, depth: usize, style: Style) {
+    if style.is_compact {
+        return
+    }
+    out->append("\n")
+    var width: usize = depth * style.indent
+    if style.indent_byte != ' ' {
+        for _ in 0..<width {
+            out->push(style.indent_byte)
+        }
+        return
+    }
+    for width > SPACES.len() {
+        out->append(SPACES)
+        width -= SPACES.len()
+    }
+    out->append(SPACES[..<width])
+}
+
+fn (h: Heap).write_number(out: mut String, v: Value) {
+    if v.size == 0 {
+        text::append_number(mut out, f64.from_bits(v.at))
+    } else if v.is_plain {
+        out->append(text_in(h.bytes, v))
+    } else {
+        text::append_literal(mut out, text_in(h.bytes, v))
+    }
+}
+
+fn (h: Heap).write_string(out: mut String, v: Value, style: Style) {
+    let s: String = text_in(h.bytes, v)
+    out->append("\"")
+    if v.is_plain && !style.ascii_only {
+        out->append(s)
+    } else {
+        write_escaped(mut out, s, style.ascii_only)
+    }
+    out->append("\"")
+}
+
+fn write_escaped(out: mut String, s: String, ascii_only: bool) {
+    var i: usize = 0
+    for i < s.len() {
+        let end: usize = plain_end(s, i, ascii_only)
+        out->append(s[i..<end])
+        i = end
+        if i == s.len() {
+            return
+        }
+        match s[i] {
+            '"' => out->append("\\\"")
+            '\\' => out->append("\\\\")
+            '\n' => out->append("\\n")
+            '\t' => out->append("\\t")
+            '\r' => out->append("\\r")
+            '\x08' => out->append("\\b")
+            '\x0C' => out->append("\\f")
+            0x80..=0xFF => {
+                let c: ?utf8::Decoded = utf8::get(s, i)
+                if c != null {
+                    write_code_point(mut out, c.code_point)
+                    i += c.encoded_length - 1
+                }
+            }
+            _ => write_code_point(mut out, u32(s[i]))
+        }
+        i += 1
+    }
+}
+
+fn write_code_point(out: mut String, c: u32) {
+    if c < 0x10000 {
+        out->append("\\u${c:04x}")
+        return
+    }
+    let rest: u32 = c - 0x10000
+    out->append("\\u${0xD800 + (rest >> 10):04x}\\u${0xDC00 + (rest & 0x3FF):04x}")
+}
+
+// Where the bytes from `from` on that are written as they are end.
+fn plain_end(s: []u8, from: usize, ascii_only: bool) usize {
+    let quote: u8x16 = u8x16.filled('"')
+    let backslash: u8x16 = u8x16.filled('\\')
+    let last_control: u8x16 = u8x16.filled(0x1F)
+    let delete: u8x16 = u8x16.filled(0x7F)
+    var i: usize = from
+    for !ascii_only && i + 16 <= s.len() {
+        let block: u8x16 = u8x16.load(s[i..<(i + 16)])
+        let special: mask8x16 = (
+            (block == quote)
+            | (block == backslash)
+            | (simd::min(block, last_control) == block)
+            | (block == delete)
+        )
+        let hit: ?usize = special.first()
+        if hit != null {
+            return i + hit
+        }
+        i += 16
+    }
+    for i < s.len() && !is_special_byte(s[i]) && !(ascii_only && s[i] >= 0x80) {
+        i += 1
+    }
+    return i
+}
+
+// What a string is escaped for: a quote, a backslash and the control characters.
+fn is_special_byte(c: u8) bool {
+    return c == '"' || c == '\\' || c < 0x20 || c == 0x7F
+}

@@ -1,0 +1,417 @@
+// kjq for C, and for every language that calls C. c/README.md has the manner and examples.
+
+import kjq::eval
+import kjq::kind
+import kjq::query
+import kjq::value
+import std
+import std::math
+import std::ptr
+import std::stack
+
+// Options: the bits of `options` in `kjq_new`, joined with `|`. With 0 a result is on one line, as
+// after `jq -c`.
+// Results on several lines, indented by two spaces, as jq writes them without `-c`.
+export const KJQ_OPTION_PRETTY: u64 = 1 << 0
+export const KJQ_OPTION_SORT_KEYS: u64 = 1 << 1
+// Characters past ASCII as `\u` escapes.
+export const KJQ_OPTION_ASCII: u64 = 1 << 2
+// A result that is a string comes as its text, without quotes and escapes.
+export const KJQ_OPTION_RAW_STRINGS: u64 = 1 << 3
+// The filter gets all values of the input at once, in one array.
+export const KJQ_OPTION_SLURP: u64 = 1 << 4
+// The filter runs once, on `null`; `input` and `inputs` read the values.
+export const KJQ_OPTION_NULL_INPUT: u64 = 1 << 5
+
+const ALL_OPTIONS: u64 = (1 << 6) - 1
+
+// `kjq_next` has no more results. The others are errors, whose message is what `kjq_text` gives.
+export const KJQ_END: i32 = -1
+// The filter doesn't compile.
+export const KJQ_ERROR_FILTER: i32 = -2
+// The text isn't JSON.
+export const KJQ_ERROR_JSON: i32 = -3
+// The filter ended in an error. The message is its value: as it is if it is a string, else as JSON.
+export const KJQ_ERROR_RAISED: i32 = -4
+// The filter called `halt_error`. The message is as above.
+export const KJQ_ERROR_HALTED: i32 = -5
+// The text has 4 GiB or more.
+export const KJQ_ERROR_TOO_LARGE: i32 = -6
+
+struct Variable {
+    name: String,
+    json: String,
+}
+
+struct Kjq {
+    options: u64,
+    variables: List<Variable>,
+    machine: eval::Machine,
+    // The heap with the filter in it and nothing else.
+    mark: value::Mark,
+    // How many of the machine's collected results have been given out.
+    given: usize = 0,
+    // What comes after the collected results: an error.
+    failure: ?Failure = null,
+    // Whether the inputs are used up.
+    is_done: bool = true,
+    // The last message, if that is what `kjq_text` gives.
+    message: ?String = null,
+}
+
+struct Failure {
+    code: i32,
+    message: String,
+}
+
+// Makes a filter that is `.`, which `kjq_free` frees: after that its pointer must not be used. One
+// thread at a time may use a filter; threads with one each need no lock. NULL where a comment doesn't
+// allow it ends the process with a message, except as a text of length 0.
+// Returns NULL if `options` has a bit that this version doesn't know.
+export fn kjq_new(options: u64, io: std::Io) ?Kjq {
+    if (options & ~ALL_OPTIONS) != 0 {
+        return null
+    }
+    var q = Kjq{
+        options: options,
+        variables: List<Variable>.new(),
+        machine: eval::Machine.new(),
+        mark: value::START,
+        ..
+    }
+    q->compile(".", io)
+    return q
+}
+
+export fn kjq_free(q: own ?Kjq) {}
+
+// Gives `$name` a value, for the filters compiled from then on. `name` is without the `$`. `$ENV` is
+// an empty object unless it is set here. Returns 0, KJQ_ERROR_JSON or KJQ_ERROR_TOO_LARGE.
+export fn kjq_set(q: mut Kjq, name: String, json: String) i32 {
+    q.message = null
+    if name.len() > MAX_TEXT || json.len() > MAX_TEXT {
+        return q->refuse_size()
+    }
+    var heap = value::Heap.new()
+    let read: value::Value!value::JsonError = heap->read_text(json)
+    if read.error != null {
+        q.message = "${read.error}"
+        return KJQ_ERROR_JSON
+    }
+    let variable = Variable{ name: name.clone(), json: json.clone() }
+    for known in mut q.variables {
+        if known.name == name {
+            known.* = own variable
+            return 0
+        }
+    }
+    q.variables->push(own variable)
+    return 0
+}
+
+// Takes another filter, and drops the input. A filter reaches nothing outside but the clock (`now`):
+// `import` is refused, and `debug` and `stderr` print nothing.
+// Returns 0, KJQ_ERROR_FILTER or KJQ_ERROR_TOO_LARGE. After an error the filter and the input are as
+// before.
+export fn kjq_compile(q: mut Kjq, filter: String, io: std::Io) i32 {
+    q.message = null
+    if filter.len() > MAX_TEXT {
+        return q->refuse_size()
+    }
+    q->compile_on_stack(filter, io)
+    if q.message != null {
+        return KJQ_ERROR_FILTER
+    }
+    return 0
+}
+
+// Takes the JSON values in `json`, any number of them, as the input, in place of what is left of the
+// last. Keeps a copy and reads nothing yet: an error in it comes when `kjq_next` gets there. Returns 0
+// or KJQ_ERROR_TOO_LARGE.
+export fn kjq_input(q: mut Kjq, json: String) i32 {
+    q->clear()
+    if json.len() > MAX_TEXT {
+        return q->refuse_size()
+    }
+    q.machine.inputs = eval::Inputs.over(json)
+    q.machine.inputs.is_slurped = q.has(KJQ_OPTION_SLURP)
+    q.is_done = false
+    return 0
+}
+
+// The evaluator counts the bytes of a string in 32 bits.
+const MAX_TEXT: usize = usize(u32.MAX)
+
+fn (q: mut Kjq)->refuse_size() i32 {
+    q.message = "the text has 4 GiB or more"
+    return KJQ_ERROR_TOO_LARGE
+}
+
+// Moves on to the next result and returns its length, or KJQ_END, or an error. The results for one
+// value of the input are all made at the first of them, so a filter that never ends never returns:
+// `kjq_run` can stop one. After KJQ_ERROR_RAISED the results for the next value follow, after the
+// other errors KJQ_END.
+export fn kjq_next(q: mut Kjq, io: std::Io) i64 {
+    q.message = null
+    if !q.has_waiting() && !q.is_done {
+        q->run_on_stack(io)
+    }
+    if q.given < q.machine.output.ends.len() {
+        q.given += 1
+        return i64(q.text().len())
+    }
+    if q.failure != null {
+        let code: i64 = i64(q.failure.code)
+        q.message = q.failure.message.clone()
+        q.failure = null
+        return code
+    }
+    q->clear()
+    return i64(KJQ_END)
+}
+
+// Hands each result that is left to `on_result` as soon as it is made, as (ctx, status, text,
+// text_len). `status` is 0, or an error, whose message is the text; after an error it goes on as
+// `kjq_next` does. The text isn't NUL-terminated and lasts until `on_result` returns. That is 0 to go
+// on, or a number above 0 to stop, which drops what else there is for the same value of the input.
+// `on_result` may not use `q`, nor leave by `longjmp` or an exception. It may be called on another
+// thread, while this one waits: where the filter needs more stack than this thread has.
+// Returns 0, or what `on_result` returned to stop.
+export fn kjq_run(
+    q: mut Kjq,
+    on_result: export fn(?AnyPtr, i32, String) i32,
+    ctx: ?AnyPtr,
+    io: std::Io,
+) i32 {
+    q.message = null
+    q.machine.host = eval::Host{ on_result: on_result, ctx: ctx, .. }
+    // What `kjq_next` has left.
+    var goes_on = true
+    for goes_on && q.given < q.machine.output.ends.len() {
+        q.given += 1
+        let text: String = q.text().clone()
+        goes_on = give(mut q.machine.host, 0, text)
+    }
+    if goes_on && q->give_failure() && !q.is_done {
+        q->run_on_stack(io)
+    }
+    q->clear_results()
+    q.failure = null
+    let answer: i32
+    if q.machine.host == null {
+        answer = 0
+    } else {
+        answer = q.machine.host.answer
+    }
+    q.machine.host = null
+    return answer
+}
+
+// Copies the result that `kjq_next` moved on to, or the message of the error that the last call
+// returned, into `buf`: as much of it as `buf_size` bytes hold, without a NUL at the end. Returns the
+// length of the whole. `buf` may be NULL if `buf_size` is 0.
+export fn kjq_text(q: Kjq, buf: ?AnyPtr, buf_size: usize) usize {
+    let text: String = q.text()
+    let n: usize = math::min(text.len(), buf_size)
+    ptr::copy(buf, text.bytes()[0..<n])
+    return text.len()
+}
+
+// Whether `kjq_next` has something to give without running the filter.
+fn (q: Kjq).has_waiting() bool {
+    return q.given < q.machine.output.ends.len() || q.failure != null
+}
+
+fn (q: Kjq).text() String in q {
+    if q.message != null {
+        return q.message
+    }
+    if q.given == 0 {
+        return ""
+    }
+    let start: usize
+    if q.given == 1 {
+        start = 0
+    } else {
+        start = q.machine.output.ends[q.given - 2]
+    }
+    return q.machine.output.collected[start..<q.machine.output.ends[q.given - 1]]
+}
+
+fn (q: Kjq).has(option: u64) bool {
+    return (q.options & option) != 0
+}
+
+// Forgets the input and all that came of it.
+fn (q: mut Kjq)->clear() {
+    q->clear_results()
+    q.message = null
+    q.failure = null
+    q.is_done = true
+    q.machine.halted = null
+}
+
+fn (q: mut Kjq)->clear_results() {
+    q.given = 0
+    q.machine.output.collected->clear()
+    q.machine.output.ends->clear()
+    q.machine->release(mut q.mark)
+}
+
+// The parser goes as deep as the filter's brackets, and takes up to 5 KB for each.
+const SHORT_FILTER: usize = 32
+
+fn (q: mut Kjq)->compile_on_stack(filter: String, io: std::Io) {
+    if !stack::is_low() && filter.len() <= SHORT_FILTER {
+        q->compile(filter, io)
+        return
+    }
+    let cpu: std::Cpu = io.cpu()
+    taskgroup (cpu) {
+        spawn q->compile(filter, io)
+    }
+}
+
+// The evaluator goes on in a task by itself where the stack ends, which costs as much each time. So a
+// filter that has needed that begins in one.
+fn (q: mut Kjq)->run_on_stack(io: std::Io) {
+    if !stack::is_low() && !q.machine.has_grown {
+        q->run(io)
+        return
+    }
+    let cpu: std::Cpu = io.cpu()
+    taskgroup (cpu) {
+        spawn q->run(io)
+    }
+}
+
+// Leaves a message if the filter is refused.
+fn (q: mut Kjq)->compile(filter: String, io: std::Io) {
+    var m = eval::Machine.new()
+    m.is_embedded = true
+    m.output.style = value::Style{
+        is_compact: !q.has(KJQ_OPTION_PRETTY),
+        sort_keys: q.has(KJQ_OPTION_SORT_KEYS),
+        ascii_only: q.has(KJQ_OPTION_ASCII),
+        ..
+    }
+    m.output.is_raw = q.has(KJQ_OPTION_RAW_STRINGS)
+    var names = List<String>.new()
+    var globals = List<value::Value>.new()
+    // The first is what `env` gives.
+    names->push("ENV")
+    globals->push(value::EMPTY_OBJECT)
+    var all: value::Value = value::EMPTY_OBJECT
+    for variable in q.variables {
+        let read: value::Value!value::JsonError = m.heap->read_text(variable.json)
+        if read.error != null {
+            panic("`kjq_set` has read it")
+        }
+        let v: value::Value = m.heap->keep(read)
+        if variable.name == "ENV" {
+            globals[0] = v
+        } else {
+            names->push(variable.name.clone())
+            globals->push(v)
+        }
+        let name: value::Value = m->string(variable.name)
+        all = m.heap->put(all, name, v.lent())
+    }
+    names->push("ARGS")
+    let first: value::Value = m->string("positional")
+    let second: value::Value = m->string("named")
+    var pairs: [4]value::Value = [first, value::EMPTY_ARRAY, second, all]
+    globals->push(m.heap->object(mut pairs))
+    let loaded: !query::Refused = m->load(filter, names, globals, io)
+    if loaded.error != null {
+        q.message = loaded.error.messages.join("\n").trim().clone()
+        return
+    }
+    q.mark = m.heap->mark()
+    q.machine = own m
+    q->clear()
+}
+
+// Without a host: runs the filter on the next value of the input that gives something, and collects it.
+// With one, gives it the results for all values, until it wants no more.
+fn (q: mut Kjq)->run(io: std::Io) {
+    for !q.is_done && !q.has_waiting() {
+        q->clear_results()
+        var input: value::Value = value::NULL
+        if q.has(KJQ_OPTION_NULL_INPUT) {
+            q.is_done = true
+        } else {
+            let read: ?value::Value!eval::Stop = q.machine->next_input(io)
+            if read.error != null {
+                q.failure = q.failure_of(KJQ_ERROR_JSON, q.machine.raised)
+                q.is_done = true
+                q->give_failure()
+                return
+            }
+            if read == null {
+                q.is_done = true
+                return
+            }
+            input = read
+        }
+        let ended: !eval::Stop = q.machine->start(input, take, io)
+        if ended.error == null {
+            continue
+        }
+        if ended.error == eval::Stop.Raised {
+            q.failure = q.failure_of(KJQ_ERROR_RAISED, q.machine.raised)
+        } else if q.machine.halted == null {
+            // The host has stopped it.
+            return
+        } else {
+            q.is_done = true
+            if q.machine.halted.message != null {
+                q.failure = q.failure_of(KJQ_ERROR_HALTED, q.machine.halted.message)
+            }
+        }
+        if !q->give_failure() {
+            return
+        }
+    }
+}
+
+// An `emit` for `start`.
+fn take(m: mut eval::Machine, v: value::Value, _: std::Io) !eval::Stop {
+    let output: mut eval::Output = mut m.output
+    if output.is_raw && v.kind == kind::STRING {
+        output.collected->append(m.heap.text(v))
+    } else {
+        m.heap.write(mut output.collected, v, output.style)
+    }
+    output.ends->push(output.collected.len())
+    if m.host == null {
+        return
+    }
+    let goes_on: bool = give(mut m.host, 0, m.output.collected)
+    m.output.collected->clear()
+    m.output.ends->clear()
+    if !goes_on {
+        return eval::Stop.Halted
+    }
+}
+
+// Whether the host wants to go on.
+#c(thread_bound)
+fn give(host: mut eval::Host, status: i32, text: String) bool {
+    host.answer = ptr::call(host.on_result, host.ctx, status, text)
+    return host.answer == 0
+}
+
+// Whether to go on.
+fn (q: mut Kjq)->give_failure() bool {
+    if q.machine.host == null || q.failure == null {
+        return true
+    }
+    let goes_on: bool = give(mut q.machine.host, q.failure.code, q.failure.message)
+    q.failure = null
+    return goes_on
+}
+
+fn (q: Kjq).failure_of(code: i32, raised: value::Value) Failure {
+    return Failure{ code: code, message: q.machine.shown(raised) }
+}

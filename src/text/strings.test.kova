@@ -1,0 +1,82 @@
+import std::hex
+import std::testing
+
+fn pieces(text: String, separator: String) String {
+    var out = ""
+    for piece in split(text, separator) {
+        out->append("[${piece}]")
+    }
+    return out
+}
+
+fn positions(text: String, part: String) String {
+    var out = ""
+    for i in indices(text, part) {
+        out->append("${i} ")
+    }
+    return out
+}
+
+test "broken UTF-8 is replaced as jq replaces it" {
+    // The bytes in hex, what jq 1.8.2 makes of them with `.` for each U+FFFD.
+    let cases: [_][2]String = [
+        ["61c3a962", "aéb"],
+        ["80", "."],
+        ["c0af", ".."],
+        ["c361", ".a"],
+        ["e08080", "."],
+        ["eda080", "."],
+        ["f4908080", "."],
+        ["f5808080", "...."],
+        ["e282", "."],
+        ["e261", "."],
+        ["e26162", ".ab"],
+        ["f09f9861", ".a"],
+        ["f0616263", ".abc"],
+        ["f06162", "."],
+        ["", ""],
+    ]
+    for c in cases {
+        let bytes: List<u8> = try hex::decode(c[0])
+        var out = ""
+        append_text(mut out, bytes)
+        testing::expect(out.replace_all("\u{FFFD}", ".") == c[1])
+    }
+}
+
+test "split" {
+    testing::expect(pieces("a, b,c, ", ", ") == "[a][b,c][]")
+    testing::expect(pieces("", ",") == "")
+    testing::expect(pieces("", "") == "")
+    testing::expect(pieces("aé😀", "") == "[a][é][😀]")
+}
+
+test "indices count code points and overlap" {
+    testing::expect(positions("a,b, cd, efg", ", ") == "3 7 ")
+    testing::expect(positions("aaaa", "aa") == "0 1 2 ")
+    testing::expect(positions("éaéaé", "éaé") == "0 2 ")
+    testing::expect(positions("abc", "") == "")
+    testing::expect(positions("", "a") == "")
+}
+
+test "slices count code points" {
+    let text: String = "aé😀b"
+    testing::expect(slice(text, 1, 3) == "é😀" && slice(text, 0, 4) == text)
+    testing::expect(slice(text, 3, 9) == "b" && slice(text, 4, 5) == "" && slice(text, 9, 12) == "")
+    testing::expect(slice(text, 2, 2) == "" && slice(text, 3, 1) == "" && slice("", 0, 1) == "")
+}
+
+test "prefixes and suffixes may be empty" {
+    testing::expect(starts_with("abc", "") && ends_with("", ""))
+    testing::expect(starts_with("abc", "ab") && !ends_with("abc", "ab"))
+    testing::expect(trim_prefix("abab", "ab") == "ab" && trim_prefix("ab", "") == "ab")
+    testing::expect(trim_suffix("abab", "ab") == "ab" && trim_suffix("ab", "") == "ab")
+}
+
+test "numbers to characters" {
+    var out = ""
+    for x in [65.9, -0.5, 233.0, 1114111.5, 1114112.0, 55296.0, -1.0, 1e300] {
+        append_code_point(mut out, x)
+    }
+    testing::expect(out == "A\0é\u{10FFFF}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}")
+}

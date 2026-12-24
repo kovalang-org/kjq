@@ -1,0 +1,89 @@
+// Going deeper than one stack holds. A task has a stack of its own, 8 MiB: what is deeper goes on in
+// one, while the caller waits for it.
+//
+// Every recursion goes through `one`, `run` or `emit`, and each of them looks first whether the stack is
+// low. What is left then is enough for one more step and all it calls: a regular expression, say, is
+// read by a recursion of its own.
+
+import kjq::value
+import std
+
+// How many calls inside each other are a few.
+const NESTED: usize = 8
+
+const MAX_STACKS: usize = 512
+
+// Inside another program: a thread that can't be had would end that, too, and it has a use for its own.
+const MAX_EMBEDDED_STACKS: usize = 64
+
+// Whether this is likely to be in a recursion. What calls leave behind at the top goes with the next
+// pass of the loop they are in; moving a large result out of it there would be work for nothing.
+fn (m: Machine).is_nested() bool {
+    // Checked at every call.
+    return value::IS_CHECKED || m.depth >= NESTED || m.stacks > 0
+}
+
+fn (m: mut Machine)->begin_stack() !Stop {
+    if m.stacks == MAX_STACKS || (m.is_embedded && m.stacks == MAX_EMBEDDED_STACKS) {
+        return m->raise("Recursion too deep")
+    }
+    m.stacks += 1
+    m.has_grown = true
+}
+
+fn (m: mut Machine)->end_stack() {
+    m.stacks -= 1
+}
+
+fn (m: mut Machine)->one_on_new_stack(
+    node: u32,
+    frame: u32,
+    input: Value,
+    tracks: bool,
+    io: std::Io,
+) Value!Stop {
+    try m->begin_stack()
+    let result: Value!Stop
+    let cpu: std::Cpu = io.cpu()
+    taskgroup (cpu) {
+        result = spawn m->one(node, frame, input, tracks, io)
+    }
+    m->end_stack()
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (m: mut Machine)->run_on_new_stack(
+    node: u32,
+    frame: u32,
+    input: Value,
+    tracks: bool,
+    next: u32,
+    io: std::Io,
+) !Stop {
+    try m->begin_stack()
+    let ended: !Stop
+    let cpu: std::Cpu = io.cpu()
+    taskgroup (cpu) {
+        ended = spawn m->run(node, frame, input, tracks, next, io)
+    }
+    m->end_stack()
+    if ended.error != null {
+        return ended.error
+    }
+}
+
+fn (m: mut Machine)->emit_on_new_stack(next: u32, result: Value, io: std::Io) !Stop {
+    try m->begin_stack()
+    let ended: !Stop
+    let cpu: std::Cpu = io.cpu()
+    taskgroup (cpu) {
+        ended = spawn m->emit(next, result, io)
+    }
+    m->end_stack()
+    if ended.error != null {
+        return ended.error
+    }
+}

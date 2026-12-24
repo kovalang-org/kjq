@@ -1,0 +1,360 @@
+import kjq::query
+import kjq::value
+import std
+import std::fs
+import std::testing
+
+// What the filter gives for each value in `input`, on one line each: its results, and its error if it
+// ends in one.
+fn run(source: String, input: String, io: std::Io) String {
+    return Machine.new().run_in(source, input, io)
+}
+
+fn (machine: own Machine).run_in(source: String, input: String, io: std::Io) String {
+    var m: Machine = own machine
+    m.output.style = value::COMPACT
+    m.library_paths->push(".")
+    let loaded: !query::Refused = m->load(source, [], [], io)
+    if loaded.error != null {
+        let message: String = loaded.error.messages[0]
+        return "refused: ${message[..<(message.index_of(":\n") ?? message.len())]}"
+    }
+    let inputs: Value!value::JsonError = m.heap->read_all(input)
+    if inputs.error != null {
+        panic("${inputs.error}")
+    }
+    var all = ""
+    let values: Value = m.heap->keep(inputs)
+    var mark: value::Mark = m.heap->mark()
+    for i in 0..<values.len() {
+        if i > 0 {
+            all->append("; ")
+        }
+        m.output.last = null
+        let ended: !Stop = m->start(m.heap.item(values, i), Machine.print, io)
+        all->append(m.output.text.replace_all("\n", " ").trim())
+        m.output.text->clear()
+        if ended.error == Stop.Raised {
+            all->append(" error: ${m.shown(m.raised)}")
+        }
+        m->release(mut mark)
+    }
+    return all.trim().clone()
+}
+
+// Each line is a filter, its input and what `run` gives, with ` => ` between.
+fn expect_all(lines: String, io: std::Io) {
+    for line in lines.trim().split("\n") {
+        var parts = List<String>.new()
+        for part in line.split(" => ") {
+            parts->push(part.clone())
+        }
+        let found: String = run(parts[0], parts[1], io)
+        if found != parts[2] {
+            panic("${parts[0]} on ${parts[1]}: ${found}")
+        }
+    }
+}
+
+test "steps and their order" (sim: testing::World) {
+    expect_all("""
+        .a.b, .["a"]["b"], .c? => {"a":{"b":1}} => 1 1 null
+        [.[] | (. * 2, .)] => [1,2] => [2,1,4,2]
+        (1, 2) + (10, 20) => null => 11 12 21 22
+        [[(1, 2), 3], (4, 5), 6] => null => [[1,2,3],4,5,6]
+        [range(3) | -.], [0, 1 - 1, ([] | length) | -.], -0 => null => [0,-1,-2] [0,-0,-0] 0
+        [range(1.0; 3)], [range(0, 2)] => null => [1.0,2] [0,1]
+        [(1, 2) < (1, 2)] => null => [false,false,true,false]
+        "\\(1, 2)-\\(3, 4)" => null => "1-3" "2-3" "1-4" "2-4"
+        {(("a", "b")): (1, 2)} => null => {"a":1} {"a":2} {"b":1} {"b":2}
+        {a, "b", "c\\(1)", $__loc__, "x": 1} => {"a":1,"b":2,"c1":3} => {"a":1,"b":2,"c1":3,"__loc__":{"file":"<top-level>","line":1},"x":1}
+        {(1): 2, "b": error("late")} => null => refused: jq: error: Cannot use number (1) as object key at <top-level>, line 1, column 3
+        {(.): 2, "b": error("late")} => 1 => error: Cannot use number (1) as object key
+        .[1:], .[:1], .[(0, 1)] => [1,2,3] => [2,3] [1] 1 2
+        if (true, false, null) then 1 else 2 end => null => 1 2 2
+        (false, null, 1, 2) // 3, (empty // 4), (.[] // 5) => [] => 1 2 4 5
+        (true, false) and (true, false), (true, false) or (true, false) => null => true false false true true false
+        -(1, 2), -0 => null => -1 -2 0
+        @base64 "a\\(.)b", @json "\\([.])" => "x" => "aeA==b" "[\\"x\\"]"
+        .. => [1,[2]] => [1,[2]] 1 [2] 2
+        [{a: 1, b: (2, 3), c: 4, d: (5, empty), e: .}] => 0 => [{"a":1,"b":2,"c":4,"d":5,"e":0},{"a":1,"b":3,"c":4,"d":5,"e":0}]
+        [{a: (1, 2), b: empty, c: error}], ["\\(1, 2)\\(3)\\(empty)"] => 0 => [] []
+        """, sim.io())
+}
+
+test "variables and patterns" (sim: testing::World) {
+    expect_all("""
+        . as [$a, {b: $b, $c}] | [$a, $b, $c] => [1,{"b":2,"c":3}] => [1,2,3]
+        (1, 2) as $x | (3, 4) as $y | [$x, $y] => null => [1,3] [1,4] [2,3] [2,4]
+        1 as $x | [$x, (2 as $x | $x), $x] => null => [1,2,1]
+        . as {("a", "b"): $x} | $x => {"a":1,"b":2} => 1 2
+        .[] as [$a] ?// $a | [$a] => [[1],2] => [1] [2]
+        [fromstream(tostream)], [fromstream(1 | truncate_stream([[0], 1], [[1, 0], 2], [[1, 0]]))] => {"a":[1,{"b":2}],"c":[]} => [{"a":[1,{"b":2}],"c":[]}] [[2]]
+        [.[] | try fromstream([., 1]) catch .] => [[],null,["a"],1,true] => [1,1,"array ([\\"x\\"]) and number (1) cannot be added","boolean (true) has no length"]
+        -(0 | length), -(-0 | length), -([] | length) => null => 0 0 -0
+        try ((.[], error) |= 5) catch ., try ((.a.b, error(.a)) = 5) catch . => {"a":{"b":1}} => {"a":{"b":1}} {"b":1}
+        . as {b: $a} ?// $a ?// $b | . % . => {} => error: object ({}) and object ({}) cannot be divided (remainder)
+        [[1]] | .[] as [$a] ?// $b | if $a then error("x") else $b end => null => [1]
+        1 as [$a, $b] | . => null => error: Cannot index number with number (1)
+        $x => null => refused: jq: error: $x is not defined at <top-level>, line 1, column 1
+        """, sim.io())
+}
+
+test "functions" (sim: testing::World) {
+    expect_all("""
+        def f(g): [g, g]; f(1, 2) => null => [1,2,1,2]
+        def f($a; g): $a + g; f(1, 2; 10, 20) => null => 11 21 12 22
+        def f(x): x | x; 3 | f(. * .) => null => 81
+        def f: def g: . + 1; g | g; f => 1 => 3
+        def f($x): def g: $x; def h(y): y | g; h($x + 1); f(1) => null => 1
+        def f(g): def h: g; [h, (5 as $x | h)]; 1 as $x | f($x) => null => [1,1]
+        def fac: if . < 2 then 1 else . * (. - 1 | fac) end; fac => 10 => 3628800
+        def f: if . < 100000 then . + 1 | f else . end; f => 0 => 100000
+        def f(g): if . < 1000 then . + 1 | f(g | g) else . end; f(.) => 990 => 1000
+        [recurse(if . < 3 then . + 1 else empty end)] => 0 => [0,1,2,3]
+        def map(f): 7; map(.) => [1] => 7
+        nope(1) => null => refused: jq: error: nope/1 is not defined at <top-level>, line 1, column 1
+        """, sim.io())
+}
+
+test "folds" (sim: testing::World) {
+    expect_all("""
+        reduce .[] as $x (0; . + $x) => [1,2,3] => 6
+        reduce .[] as [$a, $b] ({}; .[$a] = $b) => [["x",1],["y",2]] => {"x":1,"y":2}
+        reduce range(3) as $x (0; empty) => null => null
+        reduce range(3) as $x (0; ., 10 | . + $x) => null => 12
+        reduce range(3) as $x (0, 1; . + $x) => null => 3 4
+        [., reduce range(2) as $x ((., .); . + [$x]), .] => [1] => [[1],[1,0,1],[1,0,1],[1]]
+        [., foreach range(2) as $x ((., .); . + [$x]), .] => [1] => [[1],[1,0],[1,0,1],[1,0],[1,0,1],[1]]
+        reduce .[] as $x (.; . + [$x]) => [1,2] => [1,2,1,2]
+        [foreach range(4) as $x (0; . + $x)] => null => [0,1,3,6]
+        [foreach range(4) as $x (0; . + $x; select(. % 2 == 1), $x)] => null => [0,1,1,3,2,3]
+        [foreach (1, 2) as $x (0, 10; (., 100) + $x)] => null => [1,101,103,102,11,101,103,102]
+        first(range(10; 0; -3)), last(range(5)), nth(2; range(5)) => null => 10 4 2
+        [limit(3; repeat(1))], [limit(0; error)], [skip(2; range(4))] => null => [1,1,1] [] [2,3]
+        [first(empty)], [last(empty)], isempty(empty), isempty(1, error) => null => [] [] true false
+        any(1, error; . == 1), all(1, error; . == 2) => null => true false
+        """, sim.io())
+}
+
+test "errors and early ends" (sim: testing::World) {
+    expect_all("""
+        try error("x") catch . => null => "x"
+        [.[] | try (if . > 1 then error else . end) catch "e\\(.)"] => [1,2,3] => [1,"e2","e3"]
+        try (1, error("x"), 2) catch . => null => 1 "x"
+        (try (1, 2) catch "inner") | error("outer") => null => error: outer
+        try ((try 1 catch "inner") | error("outer")) catch . => null => "outer"
+        [.[] | tonumber?] => ["1","x","2"] => [1,2]
+        error(null) => null => error: null
+        [.a.b?, (.a | .b?)] => {"a":1} => []
+        label $out | 1, break $out, 2 => null => 1
+        label $a | label $b | 1, break $a, 2 => null => 1
+        [label $f | range(10) | ., if . == 1 then break $f else empty end] => null => [0,1]
+        [label $f | (try (1, break $f) catch 2), 3] => null => [1,2,3]
+        label $f | try (1, break $f, 2) catch error => null => 1
+        [range(3) | first(range(5) | select(. > 1))] => null => [2,2,2]
+        1, halt, 2 => null => 1
+        """, sim.io())
+}
+
+test "paths" (sim: testing::World) {
+    expect_all("""
+        [path(.a.b?, .)], pick(.a.b?, .) => {"a":1} => [[]] {"a":1}
+        [path(.a[].b?)] => {"a":[{"b":1},2]} => [["a",0,"b"]]
+        [paths] => {"a":[1]} => [["a"],["a",0]]
+        [path(.a | if .b then .b else .c end)] => {"a":{"c":1}} => [["a","c"]]
+        [path(.a // .b)], [path(first(.a, .b))], [path(select(.a).b)] => {"a":1} => [["a"]] [["a"]] [["b"]]
+        [path(getpath(["a", "b"]) | .c)] => null => [["a","b","c"]]
+        def f(x): path(x | .z); f(.a, .b) => null => ["a","z"] ["b","z"]
+        [path(..)] => [[1]] => [[],[0],[0,0]]
+        path(1) => null => error: Invalid path expression with result 1
+        path([1] | .[0]) => null => error: Invalid path expression near attempt to access element 0 of [1]
+        path([1] | .[]) => null => error: Invalid path expression near attempt to iterate through [1]
+        [paths(type == "number")], pick(.b[1]) => {"a":1,"b":[2,3]} => [["a"],["b",0],["b",1]] {"b":[null,3]}
+        """, sim.io())
+}
+
+test "assignments" (sim: testing::World) {
+    expect_all("""
+        .e.x |= empty => {} => {}
+        .a = 1 | .b.c[1] = 2 => null => {"a":1,"b":{"c":[null,2]}}
+        .a = (1, 2) => null => {"a":1} {"a":2}
+        .[] |= . + 1 => [1,2] => [2,3]
+        (.[0], .[1], error("late")) |= . + 1 => [1,"x"] => error: string ("x") and number (1) cannot be added
+        (.[], .[0][0]) |= length => [[1,2],3] => error: Cannot index number with number (0)
+        [path(try (.a |= 1) catch empty)], path(empty |= 1) => {"a":1} => [] error: Invalid path expression near attempt to access element 0 of [{"a":1},[]]
+        [range(2500)] | (.[] | select(. % 2 == 0)) |= empty | length, add => null => 1250 1562500
+        reduce range(3) as $i ({}; (.["a\\($i)"], .n) += 1) => null => {"a0":1,"n":3,"a1":1,"a2":1}
+        1 | (., .) |= null, ((., .) |= if . then null else 5 end) => null => null 5
+        (., .) |= -. => 1 "x" 2 {} 3 => 1;  error: string ("x") cannot be negated; 2;  error: object ({}) cannot be negated; 3
+        .[-1][:1] = 1, 2 => null => error: Out of bounds negative array index
+        .a |= (.b = 1), (.a, .b) |= 3 => {} => {"a":{"b":1}} {"a":3,"b":3}
+        .[] |= empty, (.[] | select(. > 1)) |= empty => [1,2,3] => [] [1]
+        .a |= empty, .[1] |= empty => null => null null
+        .a[].b |= empty => {"a":[{"b":1},null]} => {"a":[{},null]}
+        .a += 1, .a -= 1, .a //= 5 => {"a":3} => {"a":4} {"a":2} {"a":3}
+        .[1:] = [9], .[1:] |= map(. * 2) => [1,2,3] => [1,9] [1,4,6]
+        .a += (1, 2) => {"a":1} => {"a":2} {"a":3}
+        . as $old | .a.b |= 5 | [., $old] => {"a":{"b":1}} => [{"a":{"b":5}},{"a":{"b":1}}]
+        del(.[0, 2]), del(.[1:]), del(.[] | select(. == 2)) => [1,2,3] => [2] [1] [1,3]
+        (.a, error("path")) |= error("update") => {} => error: update
+        .[-1] = 1 => [] => error: Out of bounds negative array index
+        [.] | .[0] = . | .[0][0] = 5 => 1 => [[5]]
+        to_entries, with_entries(.value += 1), map_values(. + 1) => {"a":1} => [{"key":"a","value":1}] {"a":2} {"a":2}
+        walk(if type == "number" then . + 1 else . end) => [1,{"a":2}] => [2,{"a":3}]
+        """, sim.io())
+}
+
+// Each repeats a step inside itself without end. None may overflow the stack.
+test "recursion without end is an error" (sim: testing::World) {
+    let steps: [19]String = [
+        "1 + f",
+        "[f]",
+        "(1, 2) + f",
+        "f[]",
+        "(1, f) | f",
+        "reduce (1, 2) as $x (0; f)",
+        "try f catch error",
+        "(.a |= f)",
+        "(.a, .b) |= f",
+        "{a: (f, 1)}",
+        "{a: 1, b: [f, 1]}",
+        "path((.a, .b) | f)",
+        "first(1, 2 | f)",
+        "limit(2; 1, 2 | f)",
+        "\"\\(f)\"",
+        ". as {(1, 2 | f): $a} | 1",
+        "label $a | (1, 2) | f",
+        "range(f; 1)",
+        "f | (1, 2)",
+    ]
+    for step in steps {
+        var m = Machine.new()
+        // All the stacks there can be take long to fill.
+        m.stacks = MAX_STACKS - 3
+        let found: String = (own m).run_in("def f: ${step}; [f]", "null", sim.io())
+        if !found.contains("error: Recursion too deep") {
+            panic("${step}: ${found}")
+        }
+    }
+}
+
+// Results go from one stack to the next, and so do errors and early ends.
+test "many results deeper than one stack holds" (sim: testing::World) {
+    let countdown: String = "def r: if . > 0 then (. - 1 | r), . else 0, error(\"end\") end; "
+    expect_all("""
+        def r: if . > 0 then (. - 1 | r), . else 0 end; [r] | length, add => 5000 => 5001 12502500
+        """, sim.io())
+    // With the path of each, and with what goes on after a stack has ended.
+    let pairs: String = "def r: (.[0] | arrays | r), .[1]; reduce range(5000) as $i (null; [., $i])"
+    testing::expect(run("${pairs} | [path(r)] | map(length) | add", "null", sim.io()) == "12502500")
+    testing::expect(run("${pairs} | (r | select(. > 1)) |= 0 | [r] | add", "null", sim.io()) == "1")
+    // The way back takes stack too, in as many stacks as it needs.
+    for step in [
+        "range(. - 1 | r; 3)",
+        "foreach (. - 1 | r) as $x (0; $x)",
+        "(. - 1 | r) | (., empty) | (., empty)",
+        "(. - 1 | r) | ((., empty | ., empty), empty)",
+        "(. - 1 | r) | (., empty) + (0, empty) * (1, empty)",
+        "(. - 1 | r) | try ((., empty) | (., empty))",
+        "(. - 1 | r) | label $f | (., break $f)",
+        "(. - 1 | r) | foreach (1, 2) as $i (., empty; .; select($i == 2))",
+        "(. - 1 | r) | reduce (1, 2) as $i ((., empty); (., empty))",
+        "(. - 1 | r) | {a: (., empty), b: (1, empty)} | .a",
+        "(. - 1 | r) | limit(1; ., 1)",
+        "(. - 1 | r) | if (true, empty) then (., empty) else 1 end",
+        "(. - 1 | r) | (tostring | match(\"[0-9]+\").string | tonumber), (1 | empty)",
+        "(. - 1 | r) as {(\"a\", empty): $x} ?// $x | $x // 0",
+        "(. - 1 | r) | {a: 0} | (.a, .b) = (0, empty) | .a",
+    ] {
+        let nested: String = "def r: if . > 0 then ${step} else 0 end; first(r)"
+        let found: String = run(nested, "2500", sim.io())
+        if found != "0" {
+            panic("${step}: ${found}")
+        }
+    }
+    testing::expect(run("${countdown}[limit(2; r?)]", "5000", sim.io()) == "[0]")
+    testing::expect(run("${countdown}try r catch .", "5000", sim.io()) == "0 \"end\"")
+    testing::expect(run("${countdown}first(r)", "5000", sim.io()) == "0")
+    testing::expect(run("${countdown}label $f | r | ., break $f", "5000", sim.io()) == "0")
+}
+
+test "values as deep as jq reads them" (sim: testing::World) {
+    let deep: String = "${"[".repeat(9_999)}1${"]".repeat(9_999)}"
+    testing::expect(run("[..] | length", deep, sim.io()) == "10000")
+    testing::expect(run("(.. | numbers) |= 2 | flatten", deep, sim.io()) == "[2]")
+    testing::expect(run("[paths] | length", deep, sim.io()) == "9999")
+    testing::expect(run("tojson | fromjson | flatten", deep, sim.io()) == "[1]")
+    testing::expect(run("[tostream] | length", deep, sim.io()) == "10000")
+    // More than one stack holds.
+    testing::expect(run("walk(.) | flatten", deep[7_000..<12_999], sim.io()) == "[1]")
+}
+
+test "regular expressions" (sim: testing::World) {
+    expect_all("""
+        test("B"; "i"), test("b"), test(["B", "i"]) => "abc" => true true true
+        [match("a(?<x>.)?"; "g") | .offset, .captures[0].string] => "abca" => [0,"b",3,null]
+        [match(("x", "y"); ("g", "n")) | .offset] => "xyz" => [0,1,0,1]
+        [scan("(a)(b)")], [splits(", *")] => "ab, ab" => [["a","b"],["a","b"]] ["ab","ab"]
+        capture("(?<x>a) (?<y>b)") => "a b" => {"x":"a","y":"b"}
+        gsub("(?<d>[0-9])"; "<\\(.d)>") => "a1b2" => "a<1>b<2>"
+        [gsub("(?<l>.)"; .l, "-")], [sub("a"; empty)] => "ab" => ["ab","--"] ["ab"]
+        def f(g): sub("(?<l>.)"; .l + g); f("1") => "ab" => "a1b"
+        split(", *"; null) => "a, b,c" => ["a","b","c"]
+        sub("a"; 1), test(1) => "a" => error: string ("") and number (1) cannot be added
+        _match("a") => "a" => refused: jq: error: _match/1 is not defined at <top-level>, line 1, column 1
+        """, sim.io())
+}
+
+test "modules" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let written: !std::IoError = write_modules(io)
+    testing::expect(written.error == null)
+    expect_all("""
+        import "m" as m; m::f(2) => 3 => 6
+        include "m"; f(.) => 3 => 9
+        import "d" as $d; $d::d, $d => null => [1,2] [1,2]
+        import "m" as m; m::nope => null => refused: jq: error: m::nope/0 is not defined at <top-level>, line 1, column 18
+        "m" | modulemeta | .version, .defs => null => 1 ["f/1"]
+        import "l1" as l; l::f => null => 1
+        """, io)
+    let refused: String = run("import \"l0\" as l; l::f", "null", io)
+    testing::expect(refused.contains("imports nested too deep at /work/l200.jq"))
+}
+
+fn write_modules(io: std::Io) !std::IoError {
+    var module = try fs::FileWriter.open("m.jq", fs::IfExists.Truncate, io)
+    try module->write("module {version: 1}; def f(g): . * g;", io)
+    var data = try fs::FileWriter.open("d.json", fs::IfExists.Truncate, io)
+    try data->write("1 2", io)
+    // Each imports the next.
+    for i in 0..<200 {
+        var link = try fs::FileWriter.open("l${i}.jq", fs::IfExists.Truncate, io)
+        try link->write("import \"l${i + 1}\" as l; def f: l::f;", io)
+    }
+    var end = try fs::FileWriter.open("l200.jq", fs::IfExists.Truncate, io)
+    try end->write("def f: 1;", io)
+}
+
+test "inside another program" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    var m = Machine.new()
+    m.is_embedded = true
+    let refused: !query::Refused = m->load("import \"a\" as a; .", [], [], io)
+    testing::expect(refused.error != null)
+
+    m = Machine.new()
+    m.is_embedded = true
+    try m->load("., (debug | stderr | empty), [inputs]", [], [], io)
+    m.inputs = Inputs.over("[1] 2 3")
+    let first: ?Value = try m->next_input(io)
+    testing::expect(first != null)
+    try m->start(first ?? NULL, Machine.collect_shown, io)
+    testing::expect(m.output.collected == "[1][2,3]")
+    testing::expect(sim.stdout() == "" && sim.stderr() == "")
+}
+
+fn (m: mut Machine)->collect_shown(v: Value, _: std::Io) !Stop {
+    let text: String = m.shown(v)
+    m.output.collected->append(text)
+}

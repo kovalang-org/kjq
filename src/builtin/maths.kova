@@ -1,0 +1,1142 @@
+import std::math
+
+// What jq takes from the C library and std::math lacks. The gamma, error and Bessel functions are
+// those of FreeBSD's msun as musl has them (Copyright 1993 Sun Microsystems, Inc.; permission to
+// use, copy, modify, and distribute this software is freely granted, provided that this notice is
+// preserved), which glibc's come from too; `tgamma` is musl's own.
+// For this source file retain the musl and Sun notices in NOTICES.
+
+fn exp10(x: f64) f64 {
+    return math::pow(10.0, x)
+}
+
+fn fdim(x: f64, y: f64) f64 {
+    if x <= y {
+        return 0.0
+    }
+    return x - y
+}
+
+fn fmax(x: f64, y: f64) f64 {
+    if math::is_nan(x) || x < y {
+        return y
+    }
+    return x
+}
+
+fn fmin(x: f64, y: f64) f64 {
+    if math::is_nan(x) || x > y {
+        return y
+    }
+    return x
+}
+
+fn fmod(x: f64, y: f64) f64 {
+    return x % y
+}
+
+/// `remainder` and `drem`: what is left of `x` after the nearest multiple of `y`.
+fn ieee_remainder(x: f64, y: f64) f64 {
+    let by: f64 = math::abs(y)
+    var left: f64 = math::abs(x)
+    if by <= f64.MAX / 2.0 {
+        left = left % (by + by)
+    }
+    if !(left <= f64.MAX && by > 0.0) {
+        return f64.NAN
+    }
+    // Without rounding, since `by` is at most twice what is left.
+    if left > by - left {
+        left -= by
+        if left >= by - left {
+            left -= by
+        }
+    }
+    if (f64.to_bits(x) >> 63) != 0 {
+        return -left
+    }
+    return left
+}
+
+fn nextafter(x: f64, y: f64) f64 {
+    if math::is_nan(x) || math::is_nan(y) {
+        return f64.NAN
+    }
+    if x == y {
+        return y
+    }
+    if x == 0.0 {
+        return math::copysign(f64.from_bits(1), y)
+    }
+    if (x < y) == (x > 0.0) {
+        return f64.from_bits(f64.to_bits(x) + 1)
+    }
+    return f64.from_bits(f64.to_bits(x) - 1)
+}
+
+fn ldexp(x: f64, n: f64) f64 {
+    return times_power_of_2(x, f64(c_int(n)))
+}
+
+// What doesn't fit C's `long` becomes the least one, as in `c_int`.
+fn scalbln(x: f64, n: f64) f64 {
+    if !(math::abs(n) < 9223372036854775808.0) {
+        return times_power_of_2(x, -2200.0)
+    }
+    return times_power_of_2(x, math::trunc(n))
+}
+
+fn times_power_of_2(x: f64, n: f64) f64 {
+    var left: f64 = math::clamp(n, -2200.0, 2200.0)
+    var scaled: f64 = x
+    for left > 1023.0 {
+        scaled *= 8.98846567431158e307
+        left -= 1023.0
+    }
+    for left < -1022.0 {
+        // 2 to the power of -969, so that a small result is rounded only once.
+        scaled *= 2.004168360008973e-292
+        left += 969.0
+    }
+    return scaled * f64.from_bits(u64(left + 1023.0) << 52)
+}
+
+fn scalb(x: f64, n: f64) f64 {
+    if math::is_inf(n) {
+        if n > 0.0 {
+            return x * n
+        }
+        return x / -n
+    }
+    if math::trunc(n) != n {
+        return f64.NAN
+    }
+    return times_power_of_2(x, n)
+}
+
+// `x` as `part`, at least 0.5 and below 1, times 2 to the power of `power`; 0 and what isn't finite
+// as itself and 0.
+struct Split {
+    part: f64,
+    power: f64,
+}
+
+fn split_number(x: f64) Split {
+    if x == 0.0 || !math::is_finite(x) {
+        return Split{ part: x, power: 0.0 }
+    }
+    var bits: u64 = f64.to_bits(x)
+    var bias: f64 = 1022.0
+    // One below the normal numbers is made larger first.
+    if ((bits >> 52) & 0x7FF) == 0 {
+        bits = f64.to_bits(x * 18014398509481984.0)
+        bias += 54.0
+    }
+    return Split{
+        part: f64.from_bits((bits & 0x800FFFFFFFFFFFFF) | (1022 << 52)),
+        power: f64((bits >> 52) & 0x7FF) - bias,
+    }
+}
+
+fn logb(x: f64) f64 {
+    if x == 0.0 {
+        return -f64.INF
+    }
+    if !math::is_finite(x) {
+        return x * x
+    }
+    return split_number(x).power - 1.0
+}
+
+fn significand(x: f64) f64 {
+    return 2.0 * split_number(x).part
+}
+
+fn polynomial(x: f64, coefficients: []f64) f64 {
+    var y: f64 = 0.0
+    for c in coefficients.reversed() {
+        y = y * x + c
+    }
+    return y
+}
+
+// `sin(pi * x)` for `x` above 0.
+fn sin_pi(x: f64) f64 {
+    var left: f64 = 2.0 * (x * 0.5 - math::floor(x * 0.5))
+    let quarter: f64 = math::floor((math::floor(left * 4.0) + 1.0) / 2.0)
+    left = (left - quarter * 0.5) * math::PI
+    if quarter == 1.0 {
+        return math::cos(left)
+    }
+    if quarter == 2.0 {
+        return math::sin(-left)
+    }
+    if quarter == 3.0 {
+        return -math::cos(left)
+    }
+    return math::sin(left)
+}
+
+// Below 0 where the gamma function is.
+fn gamma_sign(x: f64) f64 {
+    if (f64.to_bits(x) >> 63) != 0 && math::is_finite(x) {
+        if math::abs(x) < 8.470329472543003e-22 || sin_pi(-x) > 0.0 {
+            return -1.0
+        }
+    }
+    return 1.0
+}
+
+/// `lgamma` and `gamma`.
+fn lgamma(x: f64) f64 {
+    if !math::is_finite(x) {
+        return x * x
+    }
+    let size: f64 = math::abs(x)
+    if size < 8.470329472543003e-22 {
+        return -math::log(size)
+    }
+    if x > 0.0 {
+        return lgamma_positive(x)
+    }
+    let sine: f64 = math::abs(sin_pi(size))
+    if sine == 0.0 {
+        return f64.INF
+    }
+    return math::log(math::PI / (sine * size)) - lgamma_positive(size)
+}
+
+// Where the gamma function is least above 0.
+const LEAST: f64 = 1.4616321449683622
+
+fn lgamma_positive(x: f64) f64 {
+    if x == 1.0 || x == 2.0 {
+        return 0.0
+    }
+    if x >= 288230376151711744.0 {
+        return x * (math::log(x) - 1.0)
+    }
+    if x >= 8.0 {
+        let z: f64 = 1.0 / x
+        let w: f64 = 0.4189385332046727 + z * polynomial(z * z, GAMMA_LARGE)
+        return (x - 0.5) * (math::log(x) - 1.0) + w
+    }
+    if x >= 2.0 {
+        let whole_part: f64 = math::floor(x)
+        let y: f64 = x - whole_part
+        let top: f64 = y * polynomial(y, GAMMA_BELOW_8_TOP)
+        let r: f64 = 0.5 * y + top / polynomial(y, GAMMA_BELOW_8_BOTTOM)
+        var product: f64 = 1.0
+        var i: f64 = whole_part - 1.0
+        for i >= 2.0 {
+            product *= y + i
+            i -= 1.0
+        }
+        if whole_part < 3.0 {
+            return r
+        }
+        return r + math::log(product)
+    }
+    // Up to 0.9 by way of `lgamma(x + 1)`.
+    let r: f64
+    let up: f64
+    if x < 0.9000000953674316 {
+        r = -math::log(x)
+        up = 1.0
+    } else {
+        r = 0.0
+        up = 0.0
+    }
+    if x + up >= 1.7316312789916992 {
+        let y: f64 = 2.0 - up - x
+        let z: f64 = y * y
+        let odd: f64 = z * polynomial(z, GAMMA_NEAR_2_ODD)
+        return r + (y * polynomial(z, GAMMA_NEAR_2_EVEN) + odd - 0.5 * y)
+    }
+    if x + up >= 1.2316322326660156 {
+        let y: f64 = x - (LEAST - up)
+        let z: f64 = y * y
+        let w: f64 = z * y
+        let p: f64 = polynomial(w, GAMMA_LEAST_1) + y * polynomial(w, GAMMA_LEAST_2)
+        let rest: f64 = z * polynomial(w, GAMMA_LEAST_0) - (-3.638676997039505e-18 - w * p)
+        return r + (-0.12148629053584961 + rest)
+    }
+    let y: f64 = x - (1.0 - up)
+    let top: f64 = y * polynomial(y, GAMMA_NEAR_1_TOP)
+    return r + (-0.5 * y + top / polynomial(y, GAMMA_NEAR_1_BOTTOM))
+}
+
+// Lanczos's g, less a half.
+const LANCZOS_G: f64 = 5.52468004077673
+
+fn tgamma(x: f64) f64 {
+    if !math::is_finite(x) {
+        return x + f64.INF
+    }
+    let size: f64 = math::abs(x)
+    if size < 5.551115123125783e-17 {
+        return 1.0 / x
+    }
+    if math::floor(x) == x {
+        if x < 0.0 {
+            return f64.NAN
+        }
+        if x <= 23.0 {
+            var product: f64 = 1.0
+            for i in 2..<u32(x) {
+                product *= f64(i)
+            }
+            return product
+        }
+    }
+    if size >= 184.0 {
+        if x > 0.0 {
+            return f64.INF
+        }
+        if math::floor(x) % 2.0 == 0.0 {
+            return 0.0
+        }
+        return -0.0
+    }
+    let y: f64 = size + LANCZOS_G
+    var error_of_y: f64 = y - LANCZOS_G - size
+    if size > LANCZOS_G {
+        error_of_y = y - size - LANCZOS_G
+    }
+    var z: f64 = size - 0.5
+    var r: f64 = lanczos(size) * math::exp(-y)
+    if x < 0.0 {
+        r = -math::PI / (sin_pi(size) * size * r)
+        error_of_y = -error_of_y
+        z = -z
+    }
+    r += error_of_y * (LANCZOS_G + 0.5) * r / y
+    z = math::pow(y, 0.5 * z)
+    return r * z * z
+}
+
+fn lanczos(x: f64) f64 {
+    if x < 8.0 {
+        return polynomial(x, LANCZOS_TOP) / polynomial(x, LANCZOS_BOTTOM)
+    }
+    var top: f64 = 0.0
+    var bottom: f64 = 0.0
+    for i in 0..<LANCZOS_TOP.len() {
+        top = top / x + LANCZOS_TOP[i]
+        bottom = bottom / x + LANCZOS_BOTTOM[i]
+    }
+    return top / bottom
+}
+
+fn erf(x: f64) f64 {
+    let size: f64 = math::abs(x)
+    if size < 0.84375 {
+        if size < 3.725290298461914e-9 {
+            return 0.125 * (8.0 * x + 1.0270333367641007 * x)
+        }
+        return x + x * erf_small(x)
+    }
+    if size < 6.0 {
+        return math::copysign(1.0 - erfc_large(size), x)
+    }
+    if math::is_nan(x) {
+        return x
+    }
+    return math::copysign(1.0, x)
+}
+
+fn erfc(x: f64) f64 {
+    let size: f64 = math::abs(x)
+    if size < 0.84375 {
+        let y: f64 = erf_small(x)
+        if x < 0.25 {
+            return 1.0 - (x + x * y)
+        }
+        return 0.5 - (x - 0.5 + x * y)
+    }
+    if math::is_nan(x) {
+        return x
+    }
+    let y: f64
+    if size < 28.0 {
+        y = erfc_large(size)
+    } else {
+        y = 0.0
+    }
+    if x < 0.0 {
+        return 2.0 - y
+    }
+    return y
+}
+
+fn erf_small(x: f64) f64 {
+    let z: f64 = x * x
+    return polynomial(z, ERF_SMALL_TOP) / polynomial(z, ERF_SMALL_BOTTOM)
+}
+
+fn erfc_large(x: f64) f64 {
+    if x < 1.25 {
+        let s: f64 = x - 1.0
+        let part: f64 = polynomial(s, ERF_NEAR_1_TOP) / polynomial(s, ERF_NEAR_1_BOTTOM)
+        return 1.0 - 0.8450629115104675 - part
+    }
+    let s: f64 = 1.0 / (x * x)
+    let part: f64
+    if x < 2.8571414947509766 {
+        part = polynomial(s, ERF_MIDDLE_TOP) / polynomial(s, ERF_MIDDLE_BOTTOM)
+    } else {
+        part = polynomial(s, ERF_LARGE_TOP) / polynomial(s, ERF_LARGE_BOTTOM)
+    }
+    // Half the digits, so that the square is exact.
+    let z: f64 = f64.from_bits(f64.to_bits(x) & 0xFFFFFFFF00000000)
+    return math::exp(-z * z - 0.5625) * math::exp((z - x) * (z + x) + part) / x
+}
+
+const ONE_OVER_ROOT_PI: f64 = 0.5641895835477563
+const TWO_OVER_PI: f64 = 0.6366197723675814
+
+// The Bessel functions of order 0 and 1, of the first or second kind, from 2 on.
+fn hankel(x: f64, order: usize, is_second: bool) f64 {
+    var s: f64 = math::sin(x)
+    var c: f64 = math::cos(x)
+    if order == 1 {
+        c = -c
+        if is_second {
+            s = -s
+        }
+    } else if is_second {
+        c = -c
+    }
+    // One of the two loses digits; their product is `-cos(2 * x)`.
+    var both: f64 = s + c
+    if x < 8.98846567431158e307 {
+        var difference: f64 = s - c
+        let product: f64 = -math::cos(2.0 * x)
+        if s * c < 0.0 {
+            both = product / difference
+        } else {
+            difference = product / both
+        }
+        if x < 6.80564733841877e38 {
+            if (order == 1) != is_second {
+                difference = -difference
+            }
+            let p: f64 = 1.0 + hankel_part(x, 2 * order)
+            let first: f64 = [2]f64([-0.125, 0.375])[order]
+            both = p * both - (first + hankel_part(x, 2 * order + 1)) / x * difference
+        }
+    }
+    return ONE_OVER_ROOT_PI * both / math::sqrt(x)
+}
+
+fn hankel_part(x: f64, which: usize) f64 {
+    let range: usize
+    if x >= 8.0 {
+        range = 0
+    } else if x >= 4.545452117919922 {
+        range = 1
+    } else if x >= 2.8571414947509766 {
+        range = 2
+    } else {
+        range = 3
+    }
+    let start: usize = (which * 4 + range) * 13
+    let z: f64 = 1.0 / (x * x)
+    let top: f64 = polynomial(z, HANKEL[start..<(start + 6)])
+    return top / polynomial(z, HANKEL[(start + 6)..<(start + 13)])
+}
+
+fn j0(x: f64) f64 {
+    let size: f64 = math::abs(x)
+    if !math::is_finite(x) {
+        return 1.0 / (x * x)
+    }
+    if size >= 2.0 {
+        return hankel(size, 0, false)
+    }
+    let z: f64 = x * x
+    if size < 0.0001220703125 {
+        return 1.0 - 0.25 * z
+    }
+    let rest: f64 = polynomial(z, J0_TOP) / polynomial(z, J0_BOTTOM)
+    return (1.0 + size / 2.0) * (1.0 - size / 2.0) + z * rest
+}
+
+fn j1(x: f64) f64 {
+    if !math::is_finite(x) {
+        return 1.0 / (x * x)
+    }
+    if math::abs(x) >= 2.0 {
+        let y: f64 = hankel(math::abs(x), 1, false)
+        if x < 0.0 {
+            return -y
+        }
+        return y
+    }
+    let z: f64 = x * x
+    return (0.5 + polynomial(z, J1_TOP) / polynomial(z, J1_BOTTOM)) * x
+}
+
+fn y0(x: f64) f64 {
+    if !(x > 0.0 && x < f64.INF) {
+        return y_at_edge(x)
+    }
+    if x >= 2.0 {
+        return hankel(x, 0, true)
+    }
+    let z: f64 = x * x
+    let rest: f64 = polynomial(z, Y0_TOP) / polynomial(z, Y0_BOTTOM)
+    return rest + TWO_OVER_PI * (j0(x) * math::log(x))
+}
+
+fn y1(x: f64) f64 {
+    if !(x > 0.0 && x < f64.INF) {
+        return y_at_edge(x)
+    }
+    if x >= 2.0 {
+        return hankel(x, 1, true)
+    }
+    if x < 5.551115123125783e-17 {
+        return -TWO_OVER_PI / x
+    }
+    let z: f64 = x * x
+    let rest: f64 = x * (polynomial(z, Y1_TOP) / polynomial(z, Y1_BOTTOM))
+    return rest + TWO_OVER_PI * (j1(x) * math::log(x) - 1.0 / x)
+}
+
+fn y_at_edge(x: f64) f64 {
+    if x == 0.0 {
+        return -f64.INF
+    }
+    if x > 0.0 {
+        return 0.0
+    }
+    return f64.NAN
+}
+
+// `n` cut to an `int` as x86 does: the least one stands for what doesn't fit.
+fn c_int(n: f64) i64 {
+    if !(n > -2147483649.0 && n < 2147483648.0) {
+        return -2147483648
+    }
+    return i64(n)
+}
+
+fn jn(n: f64, x: f64) f64 {
+    var order: i64 = c_int(n)
+    if order == 0 {
+        return j0(x)
+    }
+    let z: f64
+    if order < 0 {
+        order = -order
+        z = -x
+    } else {
+        z = x
+    }
+    if order == 1 {
+        return j1(z)
+    }
+    if math::is_nan(x) {
+        return x
+    }
+    let y: f64
+    if z != 0.0 && math::is_finite(z) {
+        if order > i64(i32.MAX) {
+            // What `c_int` makes of a NaN. C's `int` overflows here.
+            return f64.NAN
+        }
+        y = jn_positive(order, math::abs(z))
+    } else {
+        y = 0.0
+    }
+    if z < 0.0 && order % 2 == 1 {
+        return -y
+    }
+    return y
+}
+
+fn jn_positive(order: i64, x: f64) f64 {
+    let n = f64(order)
+    if n - 1.0 < x {
+        return upwards(order, x, j0(x), j1(x))
+    }
+    if x < 1.862645149230957e-9 {
+        if order > 33 {
+            return 0.0
+        }
+        var power: f64 = x * 0.5
+        var factorial: f64 = 1.0
+        for i in 2..=order {
+            factorial *= f64(i)
+            power *= x * 0.5
+        }
+        return power / factorial
+    }
+    // The ratio of this order to the one before it, by a continued fraction as long as it needs.
+    let step: f64 = 2.0 / x
+    var z: f64 = 2.0 * n / x + step
+    var before: f64 = 2.0 * n / x
+    var last: f64 = before * z - 1.0
+    var count: f64 = 1.0
+    for last < 1e9 {
+        count += 1.0
+        z += step
+        let next: f64 = z * last - before
+        before = last
+        last = next
+    }
+    var ratio: f64 = 0.0
+    for count >= 0.0 {
+        ratio = 1.0 / (2.0 * (count + n) / x - ratio)
+        count -= 1.0
+    }
+    // From there down to the orders 0 and 1, which say how large it all is.
+    var a: f64 = ratio
+    var b: f64 = 1.0
+    for i in (1..<order).reversed() {
+        let next: f64 = b * (2.0 * f64(i)) / x - a
+        a = b
+        b = next
+        if b > 3.273390607896142e150 {
+            a /= b
+            ratio /= b
+            b = 1.0
+        }
+    }
+    let zeroth: f64 = j0(x)
+    let first: f64 = j1(x)
+    if math::abs(zeroth) >= math::abs(first) {
+        return ratio * zeroth / b
+    }
+    return ratio * first / a
+}
+
+// From the orders 0 and 1 to `order`.
+fn upwards(order: i64, x: f64, zeroth: f64, first: f64) f64 {
+    // So far out that the order only turns the phase.
+    if x > 8.148143905337944e90 {
+        if order % 4 == 0 {
+            return zeroth
+        }
+        if order % 4 == 1 {
+            return first
+        }
+        if order % 4 == 2 {
+            return -zeroth
+        }
+        return -first
+    }
+    var a: f64 = zeroth
+    var b: f64 = first
+    for i in 1..<order {
+        if b == -f64.INF {
+            break
+        }
+        let next: f64 = 2.0 * f64(i) / x * b - a
+        a = b
+        b = next
+    }
+    return b
+}
+
+fn yn(n: f64, x: f64) f64 {
+    let order: i64 = c_int(n)
+    if order == 0 {
+        return y0(x)
+    }
+    if x < 0.0 || math::is_nan(x) {
+        return f64.NAN
+    }
+    if x == f64.INF {
+        return 0.0
+    }
+    let y: f64 = upwards(math::abs(order), x, y0(x), y1(x))
+    if order < 0 && order % 2 != 0 {
+        return -y
+    }
+    return y
+}
+
+const GAMMA_NEAR_2_EVEN: [6]f64 = [
+    0.07721566490153287,
+    0.06735230105312927,
+    0.007385550860814029,
+    0.0011927076318336207,
+    0.00022086279071390839,
+    2.5214456545125733e-5,
+]
+
+const GAMMA_NEAR_2_ODD: [6]f64 = [
+    0.3224670334241136,
+    0.020580808432516733,
+    0.0028905138367341563,
+    0.0005100697921535113,
+    0.00010801156724758394,
+    4.4864094961891516e-5,
+]
+
+const GAMMA_LEAST_0: [5]f64 = [
+    0.48383612272381005,
+    -0.032788541075985965,
+    0.006100538702462913,
+    -0.0014034646998923284,
+    0.00031563207090362595,
+]
+
+const GAMMA_LEAST_1: [5]f64 = [
+    -0.1475877229945939,
+    0.01797067508118204,
+    -0.0036845201678113826,
+    0.000881081882437654,
+    -0.00031275416837512086,
+]
+
+const GAMMA_LEAST_2: [5]f64 = [
+    0.06462494023913339,
+    -0.010314224129834144,
+    0.0022596478090061247,
+    -0.0005385953053567405,
+    0.0003355291926355191,
+]
+
+const GAMMA_NEAR_1_TOP: [6]f64 = [
+    -0.07721566490153287,
+    0.6328270640250934,
+    1.4549225013723477,
+    0.9777175279633727,
+    0.22896372806469245,
+    0.013381091853678766,
+]
+
+const GAMMA_NEAR_1_BOTTOM: [6]f64 = [
+    1.0,
+    2.4559779371304113,
+    2.128489763798934,
+    0.7692851504566728,
+    0.10422264559336913,
+    0.003217092422824239,
+]
+
+const GAMMA_BELOW_8_TOP: [7]f64 = [
+    -0.07721566490153287,
+    0.21498241596060885,
+    0.325778796408931,
+    0.14635047265246445,
+    0.02664227030336386,
+    0.0018402845140733772,
+    3.194753265841009e-5,
+]
+
+const GAMMA_BELOW_8_BOTTOM: [7]f64 = [
+    1.0,
+    1.3920053346762105,
+    0.7219355475671381,
+    0.17193386563280308,
+    0.01864591917156529,
+    0.0007779424963818936,
+    7.326684307446256e-6,
+]
+
+const GAMMA_LARGE: [6]f64 = [
+    0.08333333333333297,
+    -0.0027777777772877554,
+    0.0007936505586430196,
+    -0.00059518755745034,
+    0.0008363399189962821,
+    -0.0016309293409657527,
+]
+
+const LANCZOS_TOP: [13]f64 = [
+    23531376880.41076,
+    42919803642.6491,
+    35711959237.35567,
+    17921034426.03721,
+    6039542586.352028,
+    1439720407.3117216,
+    248874557.86205417,
+    31426415.585400194,
+    2876370.6289353725,
+    186056.26539522348,
+    8071.672002365816,
+    210.82427775157936,
+    2.5066282746310002,
+]
+
+const LANCZOS_BOTTOM: [13]f64 = [
+    0.0,
+    39916800.0,
+    120543840.0,
+    150917976.0,
+    105258076.0,
+    45995730.0,
+    13339535.0,
+    2637558.0,
+    357423.0,
+    32670.0,
+    1925.0,
+    66.0,
+    1.0,
+]
+
+const ERF_SMALL_TOP: [5]f64 = [
+    0.12837916709551256,
+    -0.3250421072470015,
+    -0.02848174957559851,
+    -0.005770270296489442,
+    -2.3763016656650163e-5,
+]
+
+const ERF_SMALL_BOTTOM: [6]f64 = [
+    1.0,
+    0.39791722395915535,
+    0.0650222499887673,
+    0.005081306281875766,
+    0.00013249473800432164,
+    -3.960228278775368e-6,
+]
+
+const ERF_NEAR_1_TOP: [7]f64 = [
+    -0.0023621185607526594,
+    0.41485611868374833,
+    -0.3722078760357013,
+    0.31834661990116175,
+    -0.11089469428239668,
+    0.035478304325618236,
+    -0.002166375594868791,
+]
+
+const ERF_NEAR_1_BOTTOM: [7]f64 = [
+    1.0,
+    0.10642088040084423,
+    0.540397917702171,
+    0.07182865441419627,
+    0.12617121980876164,
+    0.01363708391202905,
+    0.011984499846799107,
+]
+
+const ERF_MIDDLE_TOP: [8]f64 = [
+    -0.009864944034847148,
+    -0.6938585727071818,
+    -10.558626225323291,
+    -62.375332450326006,
+    -162.39666946257347,
+    -184.60509290671104,
+    -81.2874355063066,
+    -9.814329344169145,
+]
+
+const ERF_MIDDLE_BOTTOM: [9]f64 = [
+    1.0,
+    19.651271667439257,
+    137.65775414351904,
+    434.56587747522923,
+    645.3872717332679,
+    429.00814002756783,
+    108.63500554177944,
+    6.570249770319282,
+    -0.0604244152148581,
+]
+
+const ERF_LARGE_TOP: [7]f64 = [
+    -0.0098649429247001,
+    -0.799283237680523,
+    -17.757954917754752,
+    -160.63638485582192,
+    -637.5664433683896,
+    -1025.0951316110772,
+    -483.5191916086514,
+]
+
+const ERF_LARGE_BOTTOM: [8]f64 = [
+    1.0,
+    30.33806074348246,
+    325.7925129965739,
+    1536.729586084437,
+    3199.8582195085955,
+    2553.0504064331644,
+    474.52854120695537,
+    -22.44095244658582,
+]
+
+const J0_TOP: [5]f64 = [
+    0.0,
+    0.015624999999999995,
+    -0.00018997929423885472,
+    1.8295404953270067e-6,
+    -4.618326885321032e-9,
+]
+
+const J0_BOTTOM: [5]f64 = [
+    1.0,
+    0.015619102946489001,
+    0.00011692678466333745,
+    5.135465502073181e-7,
+    1.1661400333379e-9,
+]
+
+const Y0_TOP: [7]f64 = [
+    -0.07380429510868723,
+    0.17666645250918112,
+    -0.01381856719455969,
+    0.00034745343209368365,
+    -3.8140705372436416e-6,
+    1.9559013703502292e-8,
+    -3.982051941321034e-11,
+]
+
+const Y0_BOTTOM: [5]f64 = [
+    1.0,
+    0.01273048348341237,
+    7.600686273503533e-5,
+    2.591508518404578e-7,
+    4.4111031133267547e-10,
+]
+
+const J1_TOP: [5]f64 = [
+    0.0,
+    -0.0625,
+    0.001407056669551897,
+    -1.599556310840356e-5,
+    4.9672799960958445e-8,
+]
+
+const J1_BOTTOM: [6]f64 = [
+    1.0,
+    0.019153759953836346,
+    0.00018594678558863092,
+    1.1771846404262368e-6,
+    5.0463625707621704e-9,
+    1.2354227442613791e-11,
+]
+
+const Y1_TOP: [5]f64 = [
+    -0.19605709064623894,
+    0.05044387166398113,
+    -0.0019125689587576355,
+    2.352526005616105e-5,
+    -9.190991580398789e-8,
+]
+
+const Y1_BOTTOM: [6]f64 = [
+    1.0,
+    0.01991673182366499,
+    0.00020255258102513517,
+    1.3560880109751623e-6,
+    6.227414523646215e-9,
+    1.6655924620799208e-11,
+]
+
+// For each order, for P and then Q, for each of the ranges of `hankel_part`: 6 coefficients of the
+// top, 7 of the bottom.
+const HANKEL: [208]f64 = [
+    0.0,
+    -0.07031249999999004,
+    -8.081670412753498,
+    -257.06310567970485,
+    -2485.216410094288,
+    -5253.043804907295,
+    1.0,
+    116.53436461966818,
+    3833.7447536412183,
+    40597.857264847255,
+    116752.97256437592,
+    47627.728414673096,
+    0.0,
+    -1.141254646918945e-11,
+    -0.07031249408735993,
+    -4.159610644705878,
+    -67.67476522651673,
+    -331.23129964917297,
+    -346.4333883656049,
+    1.0,
+    60.753938269230034,
+    1051.2523059570458,
+    5978.970943338558,
+    9625.445143577745,
+    2406.058159229391,
+    0.0,
+    -2.547046017719519e-9,
+    -0.07031196163814817,
+    -2.409032215495296,
+    -21.96597747348831,
+    -58.07917047017376,
+    -31.44794705948885,
+    1.0,
+    35.85603380552097,
+    361.51398305030386,
+    1193.6078379211153,
+    1127.9967985690741,
+    173.58093081333575,
+    0.0,
+    -8.875343330325264e-8,
+    -0.07030309954836247,
+    -1.4507384678095299,
+    -7.635696138235278,
+    -11.193166886035675,
+    -3.2336457935133534,
+    1.0,
+    22.22029975320888,
+    136.2067942182152,
+    270.4702786580835,
+    153.87539420832033,
+    14.65761769482562,
+    0.0,
+    0.0,
+    0.0732421874999935,
+    11.76820646822527,
+    557.6733802564019,
+    8859.197207564686,
+    37014.62677768878,
+    1.0,
+    163.77602689568982,
+    8098.344946564498,
+    142538.29141912048,
+    803309.2571195144,
+    840501.5798190605,
+    -343899.2935378666,
+    1.8408596359451553e-11,
+    0.07324217666126848,
+    5.8356350896205695,
+    135.11157728644983,
+    1027.243765961641,
+    1989.9778586460538,
+    1.0,
+    82.77661022365378,
+    2077.81416421393,
+    18847.28877857181,
+    56751.11228949473,
+    35976.75384251145,
+    -5354.342756019448,
+    4.377410140897386e-9,
+    0.07324111800429114,
+    3.344231375161707,
+    42.621844074541265,
+    170.8080913405656,
+    166.73394869665117,
+    1.0,
+    48.75887297245872,
+    709.689221056606,
+    3704.1482262011136,
+    6460.425167525689,
+    2516.3336892036896,
+    -149.2474518361564,
+    1.5044444488698327e-7,
+    0.07322342659630793,
+    1.99819174093816,
+    14.495602934788574,
+    31.666231750478154,
+    16.252707571092927,
+    1.0,
+    30.36558483552192,
+    269.34811860804984,
+    844.7837575953201,
+    882.9358451124886,
+    212.66638851179883,
+    -5.3109549388266695,
+    0.0,
+    0.11718749999998865,
+    13.239480659307358,
+    412.05185430737856,
+    3874.7453891396053,
+    7914.479540318917,
+    1.0,
+    114.20737037567841,
+    3650.9308342085346,
+    36956.206026903346,
+    97602.79359349508,
+    30804.27206278888,
+    0.0,
+    1.3199051955624352e-11,
+    0.1171874931906141,
+    6.802751278684329,
+    108.30818299018911,
+    517.6361395331998,
+    528.7152013633375,
+    1.0,
+    59.28059872211313,
+    991.4014187336144,
+    5353.26695291488,
+    7844.690317495512,
+    1504.0468881036106,
+    0.0,
+    3.025039161373736e-9,
+    0.11718686556725359,
+    3.9329775003331564,
+    35.11940355916369,
+    91.05501107507813,
+    48.55906851973649,
+    1.0,
+    34.79130950012515,
+    336.76245874782575,
+    1046.8713997577513,
+    890.8113463982564,
+    103.78793243963928,
+    0.0,
+    1.0771083010687374e-7,
+    0.11717621946268335,
+    2.368514966676088,
+    12.242610914826123,
+    17.693971127168773,
+    5.073523125888185,
+    1.0,
+    21.43648593638214,
+    125.29022716840275,
+    232.2764690571628,
+    117.6793732871471,
+    8.364638933716183,
+    0.0,
+    0.0,
+    -0.10253906249999271,
+    -16.271753454459,
+    -759.6017225139501,
+    -11849.806670242959,
+    -48438.512428575035,
+    1.0,
+    161.3953697007229,
+    7825.385999233485,
+    133875.33628724958,
+    719657.7236832409,
+    666601.2326177764,
+    -294490.26430383464,
+    -2.089799311417641e-11,
+    -0.10253905024137543,
+    -8.05644828123936,
+    -183.66960747488838,
+    -1373.1937606550816,
+    -2612.4444045321566,
+    1.0,
+    81.27655013843358,
+    1991.7987346048596,
+    17468.48519249089,
+    49851.42709103523,
+    27948.075163891812,
+    -4719.183547951285,
+    -5.078312264617666e-9,
+    -0.10253782982083709,
+    -4.610115811394734,
+    -57.847221656278364,
+    -228.2445407376317,
+    -219.21012847890933,
+    1.0,
+    47.66515503237295,
+    673.8651126766997,
+    3380.1528667952634,
+    5547.729097207228,
+    1903.119193388108,
+    -135.20119144430734,
+    -1.7838172751095887e-7,
+    -0.10251704260798555,
+    -2.7522056827818746,
+    -19.663616264370372,
+    -42.32531333728305,
+    -21.371921170370406,
+    1.0,
+    29.533362906052385,
+    252.98154998219053,
+    757.5028348686454,
+    739.3932053204672,
+    155.94900333666612,
+    -4.959498988226282,
+]

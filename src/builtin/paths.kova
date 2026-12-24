@@ -1,0 +1,405 @@
+import kjq::kind
+import kjq::text
+import kjq::value
+import std::math
+import std::utf8
+
+/// `v[key]`, for a key of any type; the value is lent. A slice's key is its object of `start` and
+/// `end`.
+pub fn index(h: mut value::Heap, v: value::Value, key: value::Value) value::Value!Raised {
+    match key.kind {
+        STRING_KIND => {
+            if v.kind == kind::OBJECT {
+                return h.member(v, h.text(key)) ?? value::NULL
+            }
+            if v.kind == kind::NULL {
+                return v
+            }
+        }
+        NUMBER_KIND => {
+            if v.kind == kind::ARRAY {
+                let i: f64 = place(v, h.number(key))
+                if !(i >= 0.0 && i < f64(v.len())) {
+                    return value::NULL
+                }
+                return h.item(v, usize(i))
+            }
+            if v.kind == kind::NULL {
+                return v
+            }
+        }
+        OBJECT_KIND => {
+            match v.kind {
+                NULL_KIND => return v
+                ARRAY_KIND => {
+                    let range: Range = try range_of(mut h, v.len(), key)
+                    return h->slice(v, range.from, range.to)
+                }
+                STRING_KIND => {
+                    let count: usize = utf8::count(h.text(v))
+                    let range: Range = try range_of(mut h, count, key)
+                    return part_of(h, v, range)
+                }
+                _ => {}
+            }
+        }
+        ARRAY_KIND => {
+            if v.kind == kind::ARRAY {
+                return try places(mut h, v, key)
+            }
+        }
+        _ => {}
+    }
+    return complaint(mut h, "Cannot index %t with %v", [v, key], "")
+}
+
+/// `v[from:to]`, with null for a bound that isn't given.
+pub fn slice(
+    h: mut value::Heap,
+    v: value::Value,
+    from: value::Value,
+    to: value::Value,
+) value::Value!Raised {
+    let key: value::Value = slice_key(mut h, from, to)
+    return try index(mut h, v, key)
+}
+
+/// What stands for `[from:to]` in a path.
+pub fn slice_key(h: mut value::Heap, from: value::Value, to: value::Value) value::Value {
+    var pairs: [4]value::Value = [h->string("start"), from, h->string("end"), to]
+    return h->object(mut pairs)
+}
+
+fn part_of(h: value::Heap, v: value::Value, range: Range) value::Value {
+    let whole_text: String = h.text(v)
+    let start: usize = text::slice(whole_text, 0, range.from).len()
+    let size: usize = text::slice(whole_text[start..], 0, range.to - range.from).len()
+    return v.part(start, start + size)
+}
+
+// Which item of the array the number means: below 0 or a NaN if none.
+fn place(v: value::Value, key: f64) f64 {
+    let i: f64 = math::trunc(math::clamp(key, f64(i32.MIN), f64(i32.MAX)))
+    if i < 0.0 {
+        return i + f64(v.len())
+    }
+    return i
+}
+
+// The item to write to.
+fn place_to_set(h: mut value::Heap, v: value::Value, key: f64) usize!Raised {
+    if math::is_nan(key) {
+        return raise(mut h, "Cannot set array element at NaN index")
+    }
+    let i: f64 = place(v, key)
+    if i < 0.0 {
+        return raise(mut h, "Out of bounds negative array index")
+    }
+    if i > f64(i32.MAX >> 2) {
+        return raise(mut h, "Array index too large")
+    }
+    return usize(i)
+}
+
+struct Range {
+    from: usize,
+    to: usize,
+}
+
+// What a slice's key means for `len` items. Both of its members must be there.
+fn range_of(h: mut value::Heap, len: usize, key: value::Value) Range!Raised {
+    let from: value::Value = h.member(key, "start") ?? value::FALSE
+    let to: value::Value = h.member(key, "end") ?? value::FALSE
+    if !is_bound(from) || !is_bound(to) {
+        return raise(mut h, "Array/string slice indices must be integers")
+    }
+    let count: f64 = f64(len)
+    var start: f64 = 0.0
+    if from.kind == kind::NUMBER {
+        start = h.number(from)
+    }
+    if math::is_nan(start) {
+        start = 0.0
+    }
+    if start < 0.0 {
+        start += count
+    }
+    var end: f64 = count
+    if to.kind == kind::NUMBER {
+        end = h.number(to)
+    }
+    if math::is_nan(end) {
+        end = count
+    }
+    if end < 0.0 {
+        end += count
+    }
+    let first: usize = usize(math::clamp(start, 0.0, count))
+    let last: usize = usize(math::ceil(math::clamp(end, 0.0, count)))
+    return Range{ from: first, to: math::max(first, last) }
+}
+
+fn is_bound(v: value::Value) bool {
+    return v.kind == kind::NULL || v.kind == kind::NUMBER
+}
+
+// `.[[1, 2]]`: where the items of `part` start in those of `v`.
+fn places(h: mut value::Heap, v: value::Value, part: value::Value) value::Value!Raised {
+    var found = List<value::Value>.new()
+    if part.len() > 0 {
+        for i in 0..<v.len() {
+            var same: usize = 0
+            for same < part.len() && i + same < v.len() {
+                if !(try equal(mut h, h.item(v, i + same), h.item(part, same))) {
+                    break
+                }
+                same += 1
+            }
+            if same == part.len() {
+                found->push(value::Value.number(f64(i)))
+            }
+        }
+    }
+    return h->array(found)
+}
+
+/// `v` with `item` at `key`, which is as for `index`.
+pub fn set(
+    h: mut value::Heap,
+    v: value::Value,
+    key: value::Value,
+    item: value::Value,
+) value::Value!Raised {
+    let is_null: bool = v.kind == kind::NULL
+    let is_array: bool = is_null || v.kind == kind::ARRAY
+    var changed: value::Value = v
+    if key.kind == kind::STRING && (is_null || v.kind == kind::OBJECT) {
+        if is_null {
+            changed = value::EMPTY_OBJECT
+        }
+        return h->put(changed, key, item)
+    }
+    if is_null {
+        changed = value::EMPTY_ARRAY
+    }
+    if key.kind == kind::NUMBER && is_array {
+        let i: usize = try place_to_set(mut h, changed, h.number(key))
+        return h->set_item(changed, i, item)
+    }
+    if key.kind == kind::OBJECT && is_array {
+        let range: Range = try range_of(mut h, changed.len(), key)
+        if item.kind != kind::ARRAY {
+            return raise(mut h, "A slice of an array can only be assigned another array")
+        }
+        let head: value::Value = h->slice(changed.lent(), 0, range.from)
+        let tail: value::Value = h->slice(changed.lent(), range.to, changed.len())
+        let start: value::Value = h->join_arrays(head, item.lent())
+        return h->join_arrays(start, tail)
+    }
+    if key.kind == kind::OBJECT && v.kind == kind::STRING {
+        return raise(mut h, "Cannot update string slices")
+    }
+    return complaint(mut h, "Cannot update field at %t index of %t", [key, v], "")
+}
+
+/// `v[key]` to be changed and given back with `set`: taken out of `v`, so that it can be changed in
+/// place, if `v` can. An error if either `index` or `set` would give one.
+pub fn take(h: mut value::Heap, v: value::Value, key: value::Value) value::Value!Raised {
+    if key.kind == kind::STRING && v.kind == kind::OBJECT {
+        return h->take_member(v, key) ?? value::NULL
+    }
+    if key.kind == kind::NUMBER && (v.kind == kind::ARRAY || v.kind == kind::NULL) {
+        let i: usize = try place_to_set(mut h, v, h.number(key))
+        return h->take_item(v, i)
+    }
+    let item: value::Value = try index(mut h, v.lent(), key)
+    if key.kind == kind::ARRAY {
+        // Something can be found at one, but nothing set.
+        try set(mut h, v, key, value::NULL)
+    }
+    return item
+}
+
+fn check_path(h: mut value::Heap, path: value::Value) !Raised {
+    if path.kind != kind::ARRAY {
+        return raise(mut h, "Path must be specified as an array")
+    }
+    if path.len() > MAX_DEPTH {
+        return raise(mut h, "Path too deep")
+    }
+}
+
+/// `getpath`.
+pub fn get_path(h: mut value::Heap, v: value::Value, path: value::Value) value::Value!Raised {
+    try check_path(mut h, path)
+    var at: value::Value = v
+    for i in 0..<path.len() {
+        at = try index(mut h, at, h.item(path, i))
+    }
+    return at
+}
+
+/// `setpath`.
+pub fn set_path(
+    h: mut value::Heap,
+    v: value::Value,
+    path: value::Value,
+    item: value::Value,
+) value::Value!Raised {
+    try check_path(mut h, path)
+    // What the path goes through, each without the next.
+    var parents = List<value::Value>.new()
+    var at: value::Value = v
+    for i in 0..<path.len() {
+        let next: value::Value = try take(mut h, at, h.item(path, i))
+        parents->push(at)
+        at = next
+    }
+    at = item
+    for i in (0..<path.len()).reversed() {
+        at = try set(mut h, parents[i], h.item(path, i), at)
+    }
+    return at
+}
+
+// A value some paths go into: those at `next..<end`, of which it has `key`.
+struct Pruned {
+    v: value::Value,
+    key: value::Value,
+    next: usize,
+    end: usize,
+    // Where its keys start among those to delete.
+    keys: usize,
+}
+
+/// `delpaths`.
+pub fn delete_paths(h: mut value::Heap, v: value::Value, paths: value::Value) value::Value!Raised {
+    if paths.kind != kind::ARRAY {
+        return raise(mut h, "Paths must be specified as an array")
+    }
+    let keys: Keys = Keys.new(h, paths)
+    let entries: List<Entry> = try keys.sorted(mut h)
+    var sorted = List<value::Value>.new()
+    for entry in entries {
+        let path: value::Value = h.item(paths, usize(entry.place))
+        if path.kind != kind::ARRAY {
+            return complaint(mut h, "Path must be specified as array, not %t", [path], "")
+        }
+        try check_path(mut h, path)
+        sorted->push(path)
+    }
+    if sorted.len() == 0 {
+        return v
+    }
+    if sorted[0].len() == 0 {
+        return value::NULL
+    }
+    var doomed = List<value::Value>.new()
+    var open = List<Pruned>.from([
+        Pruned{ v: v, key: value::NULL, next: 0, end: sorted.len(), keys: 0 },
+    ])
+    for {
+        let depth: usize = open.len() - 1
+        let level: mut Pruned = mut open[depth]
+        if level.next == level.end {
+            let pruned: value::Value = try delete_at(mut h, level.v, doomed[level.keys..])
+            doomed->keep_first(level.keys)
+            open->pop()
+            if depth == 0 {
+                return pruned
+            }
+            let outer: mut Pruned = mut open[depth - 1]
+            outer.v = try set(mut h, outer.v, outer.key, pruned)
+            continue
+        }
+        // All paths that go on with the same key.
+        let start: usize = level.next
+        level.key = h.item(sorted[start], depth)
+        level.next += 1
+        for level.next < level.end {
+            let other: value::Value = h.item(sorted[level.next], depth)
+            if is_equal(h, level.key, other) != true {
+                break
+            }
+            level.next += 1
+        }
+        if sorted[start].len() == depth + 1 {
+            doomed->push(level.key)
+            continue
+        }
+        let item: value::Value = try index(mut h, level.v.lent(), level.key)
+        if item.kind != kind::NULL {
+            var inner_v: value::Value = item
+            // Nothing can be set at an array: the error comes after those of the paths further in.
+            if level.key.kind != kind::ARRAY {
+                inner_v = try take(mut h, level.v, level.key)
+            }
+            let inner = Pruned{
+                v: inner_v,
+                key: value::NULL,
+                next: start,
+                end: level.next,
+                keys: doomed.len(),
+            }
+            open->push(inner)
+        }
+    }
+}
+
+// `v` without what is at `doomed`, all of which mean places in `v` as it is.
+fn delete_at(h: mut value::Heap, v: value::Value, doomed: []value::Value) value::Value!Raised {
+    if v.kind == kind::NULL || doomed.len() == 0 {
+        return v
+    }
+    let is_object: bool = v.kind == kind::OBJECT
+    if !is_object && v.kind != kind::ARRAY {
+        return complaint(mut h, "Cannot delete fields from %t", [v], "")
+    }
+    if is_object {
+        var left: value::Value = v
+        for key in doomed {
+            if key.kind != kind::STRING {
+                return complaint(mut h, "Cannot delete %t field of object", [key], "")
+            }
+            left = h->remove(left, key)
+        }
+        return left
+    }
+    var is_doomed = List<bool>.filled(v.len(), false)
+    for key in doomed {
+        var range = Range{ from: 0, to: 0 }
+        if key.kind == kind::OBJECT {
+            range = try range_of(mut h, v.len(), key)
+        } else if key.kind == kind::NUMBER {
+            // Unlike elsewhere, -0.5 counts from the end.
+            var i: f64 = math::trunc(h.number(key))
+            if h.number(key) < 0.0 {
+                i += f64(v.len())
+            }
+            if i >= 0.0 && i < f64(v.len()) {
+                range = Range{ from: usize(i), to: usize(i) + 1 }
+            }
+        } else {
+            return complaint(mut h, "Cannot delete %t element of array", [key], "")
+        }
+        for i in range.from..<range.to {
+            is_doomed[i] = true
+        }
+    }
+    return h->without(v, is_doomed)
+}
+
+/// `has`.
+pub fn has(h: mut value::Heap, v: value::Value, key: value::Value) value::Value!Raised {
+    if v.kind == kind::NULL {
+        return value::FALSE
+    }
+    if v.kind == kind::OBJECT && key.kind == kind::STRING {
+        return value::Value.boolean(h.member(v, h.text(key)) != null)
+    }
+    if v.kind == kind::ARRAY && key.kind == kind::NUMBER {
+        let i: f64 = math::trunc(h.number(key))
+        return value::Value.boolean(i >= 0.0 && i < f64(v.len()))
+    }
+    return complaint(mut h, "Cannot check whether %t has a %t key", [v, key], "")
+}

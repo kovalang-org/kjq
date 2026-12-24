@@ -1,0 +1,467 @@
+import kjq::builtin
+import kjq::kind
+import kjq::query
+import kjq::value
+import std
+import std::stack
+
+// Goes on with `rests[next]` for each result of a node. Never ends in `Stop.None`.
+fn (m: mut Machine)->run(
+    node: u32,
+    frame: u32,
+    input: Value,
+    tracks: bool,
+    next: u32,
+    io: std::Io,
+) !Stop {
+    if stack::is_low() {
+        try m->run_on_new_stack(node, frame, input, tracks, next, io)
+        return
+    }
+    let depth: usize = m.depth
+    m.depth += 1
+    let ended: !Stop
+    if m.is_single(node, frame) {
+        ended = m->run_one(node, frame, input, tracks, next, io)
+    } else {
+        ended = m->run_many(node, frame, input, tracks, next, io)
+    }
+    m.depth = depth
+    if ended.error != null {
+        return ended.error
+    }
+}
+
+fn (m: mut Machine)->run_one(
+    node: u32,
+    frame: u32,
+    input: Value,
+    tracks: bool,
+    next: u32,
+    io: std::Io,
+) !Stop {
+    let trail: Trail = m.trail()
+    let result: Value!Stop = m->one(node, frame, input, tracks, io)
+    if result.error == null {
+        try m->emit(next, result, io)
+    } else if result.error != Stop.None {
+        return result.error
+    }
+    if tracks {
+        // One without a result may have gone a few steps, as `.a.b?`.
+        m->go_back(trail)
+    }
+}
+
+fn (m: mut Machine)->run_many(
+    node: u32,
+    frame: u32,
+    input: Value,
+    tracks: bool,
+    next: u32,
+    io: std::Io,
+) !Stop {
+    let frames: usize = m.frames.len()
+    let kept: usize = m.kept.len()
+    let trail: Trail = m.trail()
+    let ended: !Stop = m->follow_each(node, frame, input, tracks, next, io)
+    m.kept->keep_first(kept)
+    m->leave(frames)
+    if ended.error != null && ended.error != Stop.None {
+        return ended.error
+    }
+    if tracks {
+        m->go_back(trail)
+    }
+}
+
+// As `follow`: the last step of a node takes its place.
+fn (m: mut Machine)->follow_each(
+    first: u32,
+    first_frame: u32,
+    first_input: Value,
+    tracks: bool,
+    next: u32,
+    io: std::Io,
+) !Stop {
+    let frames: usize = m.frames.len()
+    var id: u32 = first
+    var frame: u32 = first_frame
+    var input: Value = first_input
+    var rounds = Rounds{ .. }
+    for {
+        if m.is_single(id, frame) {
+            try m->run(id, frame, input, tracks, next, io)
+            return
+        }
+        let node: Node = m.program.nodes[usize(id)]
+        match node {
+            Node.Pipe => {
+                if !m.is_single(node.left, frame) {
+                    let rest = Rest{
+                        step: Step.Then{ node: node.right },
+                        next: next,
+                        frame: frame,
+                        tracks: tracks,
+                        ..
+                    }
+                    try m->run_with(node.left, frame, input, tracks, rest, io)
+                    return
+                }
+                let left: Value = try m->one(node.left, frame, input, tracks, io)
+                input = left
+                id = node.right
+            }
+            Node.Comma => {
+                let count: usize = m.program.list(node.items).len()
+                for i in 0..<(count - 1) {
+                    let item: u32 = m.program.list(node.items)[i]
+                    try m->run(item, frame, input.lent(), tracks, next, io)
+                }
+                id = m.program.list(node.items)[count - 1]
+            }
+            Node.If => {
+                if !m.is_single(node.condition, frame) {
+                    try m->branch(id, node, frame, input.lent(), tracks, next, io)
+                    return
+                }
+                let holds: Value = try m->one(node.condition, frame, input.lent(), false, io)
+                if holds.is_truthy() {
+                    id = node.then
+                } else {
+                    id = node.otherwise
+                }
+            }
+            Node.Bind => {
+                if !m.is_single(node.source, frame) || !m.is_simple(node.pattern, frame) {
+                    try m->branch(id, node, frame, input.lent(), tracks, next, io)
+                    return
+                }
+                let v: Value = try m->one(node.source, frame, input.lent(), false, io)
+                try m->bind(node.pattern, frame, v, io)
+                rounds->bind(frame)
+                id = node.body
+            }
+            Node.Call => {
+                frame = m->enter(node.function, node.arguments, node.levels, frame, frames)
+                rounds.calls += 1
+                if rounds.calls > 1 {
+                    input = m->next_round(mut rounds, node.function, frame, tracks, input)
+                }
+                id = m.program.functions[usize(node.function)].body
+            }
+            Node.Parameter => {
+                let argument: Argument = m.argument(frame, node.levels, node.index)
+                id = argument.node
+                frame = argument.frame
+            }
+            Node.Scope => {
+                frame = m->open_scope(frame, node.slots)
+                id = node.body
+            }
+            _ => {
+                try m->branch(id, node, frame, input, tracks, next, io)
+                return
+            }
+        }
+    }
+}
+
+// A node with a part that may have many results: the rest runs inside, for each.
+fn (m: mut Machine)->branch(
+    id: u32,
+    node: Node,
+    frame: u32,
+    input: Value,
+    tracks: bool,
+    next: u32,
+    io: std::Io,
+) !Stop {
+    let seen: Value = input.lent()
+    // The step is put in below.
+    var rest = Rest{ step: Step.Pass, next: next, frame: frame, tracks: tracks, input: seen }
+    match node {
+        Node.Iterate => {
+            if m.is_single(node.of, frame) {
+                let of: Value = try m->one(node.of, frame, input, tracks, io)
+                try m->each(of, tracks, node.optional, next, io)
+                return
+            }
+            rest.step = Step.Iterate{ optional: node.optional }
+            try m->run_with(node.of, frame, input, tracks, rest, io)
+        }
+        Node.If => {
+            rest.step = Step.Choose{ then: node.then, otherwise: node.otherwise }
+            try m->run_with(node.condition, frame, seen, false, rest, io)
+        }
+        Node.And => {
+            rest.step = Step.Decide{ right: node.right, decisive: false }
+            try m->run_with(node.left, frame, seen, false, rest, io)
+        }
+        Node.Or => {
+            rest.step = Step.Decide{ right: node.right, decisive: true }
+            try m->run_with(node.left, frame, seen, false, rest, io)
+        }
+        Node.Alternative => {
+            let is_found: usize = m.kept.len()
+            m.kept->push(value::FALSE)
+            rest.step = Step.Found{ place: u32(is_found) }
+            try m->run_with(node.left, frame, seen, tracks, rest, io)
+            let found: Value = m.kept[is_found]
+            m.kept->keep_first(is_found)
+            if !found.is_truthy() {
+                try m->run(node.right, frame, seen, tracks, next, io)
+            }
+        }
+        Node.Bind => {
+            rest.step = Step.Also{ node: node.body }
+            try m->bind_all(node.source, node.pattern, frame, seen, false, rest, io)
+        }
+        Node.Reduce => {
+            let fold: query::Fold = m.program.folds[usize(node.fold)]
+            var initial_input: Value = seen
+            // As in jq only the first state gets it: with `0, 1` the second loop runs over `null`.
+            let place: usize = m.kept.len()
+            if m.ignores_input(fold.source) {
+                initial_input = input
+                m.kept->push(NULL)
+            } else {
+                m.kept->push(seen)
+            }
+            rest.step = Step.Reduce{ fold: node.fold, place: u32(place) }
+            try m->run_with(fold.initial, frame, initial_input, tracks, rest, io)
+        }
+        Node.Foreach => {
+            let fold: query::Fold = m.program.folds[usize(node.fold)]
+            var initial_input: Value = seen
+            if m.ignores_input(fold.source) {
+                initial_input = input
+                rest.input = NULL
+            }
+            rest.step = Step.Foreach{ fold: node.fold }
+            try m->run_with(fold.initial, frame, initial_input, tracks, rest, io)
+        }
+        Node.Try => {
+            let trail: Trail = m.trail()
+            let ended: !Stop = m->run_with(node.body, frame, input, tracks, rest, io)
+            if ended.error == null {
+                return
+            }
+            if ended.error != Stop.Raised {
+                return ended.error
+            }
+            if m.passing > 0 {
+                m.passing -= 1
+                return ended.error
+            }
+            m->go_back(trail)
+            let raised: Value = m.raised
+            try m->run(node.handler, frame, raised, tracks, next, io)
+        }
+        Node.Label => {
+            let label: u64 = m->new_label()
+            m.slots[m.slot(frame, 0, node.slot)] = Value.number(f64(label))
+            let ended: !Stop = m->run(node.body, frame, input, tracks, next, io)
+            if ended.error != null && !m.is_break(ended.error, label) {
+                return ended.error
+            }
+        }
+        Node.Assign => {
+            rest.step = Step.Assign{ node: id }
+            try m->run_with(node.value, frame, seen, false, rest, io)
+        }
+        Node.Update => {
+            rest.step = Step.Assign{ node: id }
+            try m->run_with(node.value, frame, seen, false, rest, io)
+        }
+        Node.UpdateAlternative => {
+            rest.step = Step.Assign{ node: id }
+            try m->run_with(node.value, frame, seen, false, rest, io)
+        }
+        Node.Builtin => {
+            match node.id {
+                PATH => {
+                    let path: u32 = m.program.list(node.arguments)[0]
+                    try m->paths_of(path, frame, input, next, io)
+                }
+                RECURSE => try m->recurse(input, tracks, next, io)
+                TOSTREAM => try m->stream(input, next, io)
+                FROMSTREAM => {
+                    let events: u32 = m.program.list(node.arguments)[0]
+                    try m->from_stream(events, frame, input, tracks, next, io)
+                }
+                INPUTS => try m->each_input(next, io)
+                LIMIT => {
+                    rest.step = Step.Limit{ node: m.program.list(node.arguments)[1] }
+                    let count: u32 = m.program.list(node.arguments)[0]
+                    try m->run_with(count, frame, seen, false, rest, io)
+                }
+                _ => try m->each_operand(id, 0, value::EMPTY_ARRAY, frame, seen, tracks, next, io)
+            }
+        }
+        _ => try m->each_operand(id, 0, value::EMPTY_ARRAY, frame, seen, tracks, next, io)
+    }
+}
+
+// Evaluates the operands from `first` on, and goes on with what `combine` makes of each set: after
+// one that may have many results the next are evaluated inside it. `given` is an array of those
+// before `first`.
+fn (m: mut Machine)->each_operand(
+    id: u32,
+    first: usize,
+    given: Value,
+    frame: u32,
+    input: Value,
+    tracks: bool,
+    next: u32,
+    io: std::Io,
+) !Stop {
+    let node: Node = m.program.nodes[usize(id)]
+    let count: usize = m.operand_count(node)
+    var step: usize = first
+    var found: Value = given.lent()
+    for step + 1 < count && m.is_single(m.operand(node, step).node, frame) {
+        let operand: Operand = m.operand(node, step)
+        let result: Value = try m->one(operand.node, frame, input, false, io)
+        let v: Value = try m->shape(node, step, m.operand_before(found, step), input, result)
+        found = m.heap->set_item(found, operand.place, v)
+        step += 1
+    }
+    let operand: Operand = m.operand(node, step)
+    let place: usize = m.kept.len()
+    m.kept->push(found.lent())
+    let rest = Rest{
+        step: Step.Operand{ node: id, step: u32(step), place: u32(place) },
+        next: next,
+        frame: frame,
+        tracks: tracks,
+        input: input,
+    }
+    try m->run_with(operand.node, frame, input, tracks && operand.is_path, rest, io)
+    m.kept->keep_first(place)
+}
+
+fn (m: mut Machine)->add_operand(
+    rest: Rest,
+    id: u32,
+    step: usize,
+    place: usize,
+    result: Value,
+    io: std::Io,
+) !Stop {
+    let node: Node = m.program.nodes[usize(id)]
+    let operand: Operand = m.operand(node, step)
+    let operands: Value = m.kept[place]
+    let v: Value = try m->shape(node, step, m.operand_before(operands, step), rest.input, result)
+    let count: usize = m.operand_count(node)
+    if step + 1 == count {
+        try m->finish(node, operands, count, operand.place, v, rest, io)
+        return
+    }
+    let more: Value = m.heap->set_item(operands, operand.place, v)
+    try m->each_operand(id, step + 1, more, rest.frame, rest.input, rest.tracks, rest.next, io)
+}
+
+fn (m: Machine).operand_before(operands: Value, step: usize) Value {
+    if step == 0 {
+        return NULL
+    }
+    return m.heap.item(operands, step - 1)
+}
+
+// `last` is the operand that belongs at `place`; it isn't put into `operands`, see `compute`.
+fn (m: mut Machine)->finish(
+    node: Node,
+    operands: Value,
+    count: usize,
+    place: usize,
+    last: Value,
+    rest: Rest,
+    io: std::Io,
+) !Stop {
+    let trail: Trail = m.trail()
+    let base: usize = m.kept.len()
+    for i in 0..<count {
+        m.kept->push(m.heap.item(operands, i))
+    }
+    m.kept[base + place] = last
+    match node {
+        Node.Builtin => {
+            if node.id == RANGE {
+                let from: Value = m.kept[base]
+                let to: Value = m.kept[base + 1]
+                m.kept->keep_first(base)
+                try m->range(from, to, rest.next, io)
+                return
+            }
+        }
+        _ => {}
+    }
+    let result: Value!Stop = m->combine(node, base, rest.input, rest.tracks, io)
+    m.kept->keep_first(base)
+    if result.error == null {
+        try m->emit(rest.next, result, io)
+        m->go_back(trail)
+    } else if result.error != Stop.None {
+        return result.error
+    }
+}
+
+fn (m: mut Machine)->range(from: Value, to: Value, rest: u32, io: std::Io) !Stop {
+    if from.kind != kind::NUMBER || to.kind != kind::NUMBER {
+        return m->raise("Range bounds must be numeric")
+    }
+    var mark: value::Mark = m.heap->mark()
+    let end: f64 = m.heap.number(to)
+    var x: f64 = m.heap.number(from)
+    // The first is `from` as it was written.
+    var next: Value = from
+    for x < end {
+        try m->emit(rest, next, io)
+        m.heap->release(mut mark, mut m.kept)
+        x += 1.0
+        next = Value.number(x)
+    }
+}
+
+// `.[]`
+fn (m: mut Machine)->each(v: Value, tracks: bool, optional: bool, next: u32, io: std::Io) !Stop {
+    let trail: Trail = m.trail()
+    if tracks && !v.is_same(trail.at) {
+        let shown: String = builtin::brief(m.heap, v)
+        return m->raise("Invalid path expression near attempt to iterate through ${shown}")
+    }
+    if v.kind != kind::ARRAY && v.kind != kind::OBJECT {
+        if optional {
+            return
+        }
+        return m->fail(builtin::not_iterable(mut m.heap, v))
+    }
+    var mark: value::Mark = m.heap->mark()
+    for i in 0..<v.len() {
+        let item: Value = m.child(v, i)
+        if tracks {
+            m->go_to(m.child_key(v, i), item)
+        }
+        try m->emit(next, item, io)
+        if tracks {
+            m->go_back(trail)
+        }
+        m.heap->release(mut mark, mut m.kept)
+    }
+}
+
+// The item at `i`, or the value of the member there, lent.
+fn (m: Machine).child(v: Value, i: usize) Value {
+    if v.kind == kind::OBJECT {
+        return m.heap.member_at(v, i)
+    }
+    return m.heap.item(v, i)
+}
+
+fn (m: Machine).child_key(v: Value, i: usize) Value {
+    if v.kind == kind::OBJECT {
+        return m.heap.key_at(v, i)
+    }
+    return Value.number(f64(i))
+}

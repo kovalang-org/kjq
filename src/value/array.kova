@@ -1,0 +1,209 @@
+import kjq::kind
+import std::math
+
+/// The item at `i`, lent.
+pub fn (h: Heap).item(v: Value, i: usize) Value {
+    if i >= usize(v.size) {
+        return NULL
+    }
+    h.check(v)
+    let item: Value = h.cells[usize(v.at) +% i]
+    h.check(item)
+    return item.lent()
+}
+
+/// All items, for one who only looks at them: they aren't marked as lent.
+pub fn (h: Heap).items(v: Value) []Value in h {
+    h.check(v)
+    return h.cells[usize(v.at)..<v.end()]
+}
+
+pub fn (h: mut Heap)->array(items: []Value) Value {
+    return h->add_run(kind::ARRAY, items, true)
+}
+
+/// An array of the items at `places`.
+pub fn (h: mut Heap)->selection(v: Value, places: []u32) Value {
+    if places.len() == 0 {
+        return EMPTY_ARRAY
+    }
+    var all: Value = EMPTY_ARRAY
+    all.at = u64(h->open_run(kind::ARRAY, places.len()))
+    all.size = u32(places.len())
+    for i in places {
+        h.cells->push(h->keep(h.item(v, usize(i))))
+    }
+    return all
+}
+
+/// Begins an array whose items come one by one, from a loop that releases what it leaves behind.
+/// `gather` adds an item, and `gathered_array` makes the array of all since `start`. Other arrays may
+/// be made so in between.
+pub fn (h: Heap).start_array() usize {
+    return h.gathered.len()
+}
+
+pub fn (h: mut Heap)->gather(item: Value) {
+    h.gathered->push(h->keep(item))
+}
+
+pub fn (h: mut Heap)->gathered_array(start: usize) Value {
+    let count: usize = h.gathered.len() - start
+    if count == 0 {
+        return EMPTY_ARRAY
+    }
+    let at: usize = h->open_run(kind::ARRAY, count)
+    h.cells->append(h.gathered[start..])
+    h->drop_gathered(start)
+    var all: Value = EMPTY_ARRAY
+    all.size = u32(count)
+    all.at = u64(at)
+    return all
+}
+
+const MANY: usize = 1 << 16
+
+/// Gives up an array that was begun.
+pub fn (h: mut Heap)->drop_gathered(start: usize) {
+    if start == 0 && h.gathered.len() > MANY {
+        // A long list isn't kept for the next array.
+        h.gathered = List<Value>.new()
+    } else {
+        h.gathered->keep_first(start)
+    }
+}
+
+/// The array with `item` after its last. In place, with room for as many again, if it can.
+pub fn (h: mut Heap)->push(v: Value, item: Value) Value {
+    let kept: Value = h->keep(item)
+    var longer: Value = h->with_room(v, usize(v.size) + 1)
+    h.cells[usize(longer.at) + usize(longer.size)] = kept
+    longer.size += 1
+    return longer
+}
+
+/// The items of `a`, then those of `b`.
+pub fn (h: mut Heap)->join_arrays(a: Value, b: Value) Value {
+    if b.size == 0 {
+        return a
+    }
+    var longer: Value = h->with_room(a, usize(a.size) + usize(b.size))
+    for i in 0..<usize(b.size) {
+        let kept: Value = h->keep(h.cells[usize(b.at) + i].lent())
+        h.cells[usize(longer.at) + usize(longer.size)] = kept
+        longer.size += 1
+    }
+    return longer
+}
+
+/// The array with `item` at `i`, and `null` where that leaves a gap.
+pub fn (h: mut Heap)->set_item(v: Value, i: usize, item: Value) Value {
+    let kept: Value = h->keep(item)
+    var changed: Value = h->with_room(v, math::max(usize(v.size), i + 1))
+    for usize(changed.size) <= i {
+        h.cells[usize(changed.at) + usize(changed.size)] = NULL
+        changed.size += 1
+    }
+    h.cells[usize(changed.at) + i] = kept
+    return changed
+}
+
+/// The item at `i` to be changed and given back with `set_item`. Taken out of the array, so that it
+/// can be changed in place, if the array itself can.
+pub fn (h: mut Heap)->take_item(v: Value, i: usize) Value {
+    if i >= usize(v.size) {
+        return NULL
+    }
+    return h->take(v, i)
+}
+
+fn (h: mut Heap)->take(v: Value, i: usize) Value {
+    let at: usize = usize(v.at) + i
+    h.check(v)
+    let item: Value = h.cells[at]
+    h.check(item)
+    if !h.is_own(v) {
+        return item.lent()
+    }
+    if CHECKED && item.kind != kind::NULL {
+        h.cells[at] = GONE
+    } else {
+        h.cells[at] = NULL
+    }
+    return item
+}
+
+// A slice up to this long is copied. Sharing the cells marks the array as shared for good, so that
+// its holder has to copy all of it to change it again: too much for a loop that looks at the last
+// two items and adds one.
+const SHORT_SLICE: usize = 16
+
+/// The items `from..<to`. What nobody else holds is cut down where it is, else the slice is a part
+/// of `v` unless it is short.
+pub fn (h: mut Heap)->slice(v: Value, from: usize, to: usize) Value {
+    if from >= to {
+        return EMPTY_ARRAY
+    }
+    h.check(v)
+    let len = usize(v.size)
+    if from == 0 && to == len {
+        return v
+    }
+    let at = usize(v.at)
+    var part: Value = v
+    part.at = u64(at + from)
+    part.size = u32(to - from)
+    if !h.is_own(v) {
+        // A checked heap shares even these: no test's array would be long enough otherwise.
+        if to - from <= SHORT_SLICE && !h.is_moving() {
+            return h->copy_run(v, from, to - from, to - from, false)
+        }
+        if !v.is_part {
+            h.cells[at - 1].is_lent = true
+        }
+        part.is_lent = false
+        part.is_part = true
+        return part
+    }
+    let room: usize = h.room_of(v)
+    if h.is_moving() {
+        let moved: Value = h->copy_run(v, from, to - from, to - from, true)
+        h->wipe_cells(at - 1, at + room)
+        return moved
+    }
+    // The last item cut off makes place for the header.
+    var header: Value = h.cells[at - 1]
+    header.size = u32(room - from)
+    h.cells[at + from - 1] = header
+    // `release` looks at all the room there is.
+    for i in to..<len {
+        h.cells[at + i] = FREE
+    }
+    return part
+}
+
+/// The array without the items that `is_gone` says, one for each.
+pub fn (h: mut Heap)->without(v: Value, is_gone: []bool) Value {
+    if is_gone.index_of(true) == null {
+        return v
+    }
+    var left: Value = h->with_room(v, usize(v.size))
+    let start = usize(left.at)
+    var to: usize = start
+    for i in 0..<usize(v.size) {
+        if !is_gone[i] {
+            h.cells[to] = h.cells[start + i]
+            to += 1
+        }
+    }
+    // Nothing may be left past the end: `release` would keep it alive.
+    for i in to..<left.end() {
+        h.cells[i] = FREE
+    }
+    left.size = u32(to - start)
+    if to == start {
+        // Its place may be past the end soon.
+        left.at = 0
+    }
+    return left
+}

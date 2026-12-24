@@ -1,0 +1,1181 @@
+import std
+import std::mem
+import std::utf8
+
+// jq's grammar (parser.y), by descent: `query` for what binds weaker than operators, `expression`
+// for the operators, `term` for the rest. Only definitions and what stands in brackets of some kind
+// nest on the stack; chains are loops, with what is still open in the parser's lists.
+
+// How deep brackets, `if`, `def`, `-` and `try` may nest: about 5 MB of stack in a development
+// build. jq stops between 3,000 and 10,000.
+const MAX_DEPTH: usize = 1000
+
+// Why is in `Parser.messages`.
+enum Failed implements std::Error {
+    Failed,
+}
+
+struct Parser {
+    source: String,
+    file: String,
+    // The end of `token`.
+    at: usize = 0,
+    token: Token = Token{ kind: TokenKind.End, start: 0, end: 0 },
+    previous_end: usize = 0,
+    // Where the last thing read began, spaces and comments too.
+    last: usize = 0,
+    brackets: Brackets = Brackets{ .. },
+    program: Program,
+    messages: List<String> = List<String>.new(),
+    // Whether the error was explained by what it was in.
+    is_explained: bool = false,
+    // Where the filter itself begins. For jq a token that can't begin it follows an empty one.
+    body_start: usize = 0,
+    depth: usize = 0,
+    // An index in `frames`.
+    frame: usize = 0,
+    frames: List<Frame>,
+    // The function being defined, or `MAIN`.
+    function: u32 = MAIN,
+    names: List<Name> = List<Name>.new(),
+    // The variables of patterns that aren't in scope yet.
+    declared: List<Name> = List<Name>.new(),
+    // Whether the current pattern has a variable twice.
+    has_repeated: bool = false,
+    references: List<Reference> = List<Reference>.new(),
+    // Items of lists that are still open. Each user takes its own off the end.
+    scratch: List<u32> = List<u32>.new(),
+    operators: List<PendingOperator> = List<PendingOperator>.new(),
+    pending: List<Pending> = List<Pending>.new(),
+}
+
+// What waits for the rest of a query.
+enum Pending {
+    Pipe {
+        left: u32,
+    },
+    Bind {
+        source: u32,
+        pattern: u32,
+    },
+    Label {
+        slot: u32,
+    },
+    // The items before the rest are in `Parser.scratch` from `base` on.
+    Comma {
+        base: usize,
+    },
+}
+
+struct PendingOperator {
+    left: u32,
+    kind: TokenKind,
+    level: u32,
+}
+
+// Adds a text as the last of `Program.units`, the main filter before its libraries. `link` then
+// connects them. After an error the program is of no more use.
+pub fn (program: mut Program)->parse(file: own String, source: String, part: Part) !Refused {
+    var parser = Parser{
+        // As jq's strings, which never hold broken UTF-8.
+        source: utf8::replace_invalid(source),
+        file: own file,
+        program: mem::replace(mut program, Program.new()),
+        frames: List<Frame>.from([Frame{ parent: 0, is_real: true, .. }]),
+        ..
+    }
+    let result: Unit!Failed = parser->unit(part)
+    if result.error != null || parser.messages.len() > 0 {
+        return Refused{ messages: own parser.messages }
+    }
+    parser->count_levels()
+    program.* = own parser.program
+    var unit: Unit = own result
+    unit.file = own parser.file
+    unit.source = own parser.source
+    program.units->push(own unit)
+}
+
+// Leaves `file` and `source` empty.
+fn (parser: mut Parser)->unit(part: Part) Unit!Failed {
+    parser->advance()
+    let metadata: u32
+    if parser.token.kind == TokenKind.Module {
+        parser->advance()
+        metadata = try parser->metadata()
+    } else {
+        metadata = NULL
+    }
+    var imports = List<Import>.new()
+    for parser.token.kind == TokenKind.Import || parser.token.kind == TokenKind.Include {
+        let import_: Import = try parser->import_()
+        imports->push(import_)
+    }
+
+    parser.body_start = parser.token.start
+    var functions = List<u32>.new()
+    for parser.token.kind == TokenKind.Def {
+        let function: u32 = try parser->definition()
+        functions->push(function)
+        parser.body_start = parser.token.start
+    }
+    let body: u32
+    let has_body: bool = parser.token.kind != TokenKind.End
+    if has_body {
+        body = try parser->query()
+        if parser.token.kind != TokenKind.End {
+            return parser->unexpected("end of file")
+        }
+    } else {
+        body = EMPTY
+    }
+    match part {
+        Part.Main => {
+            if !has_body && parser.messages.len() == 0 {
+                parser.messages->push("jq: error: Top-level program not given (try \".\")")
+            }
+        }
+        Part.Library => {
+            if has_body {
+                parser.messages->push(
+                    "jq: error: library should only have function definitions, not a main expression",
+                )
+            }
+        }
+    }
+    return Unit{
+        file: "",
+        source: "",
+        metadata: metadata,
+        imports: own imports,
+        functions: own functions,
+        body: body,
+        slots: parser.frames[0].slots,
+    }
+}
+
+// The constant object before a `;`.
+fn (parser: mut Parser)->metadata() u32!Failed {
+    let start: usize = parser.token.start
+    let id: u32 = try parser->query()
+    let end: usize = parser.previous_end
+    try parser->expect(TokenKind.Semicolon, "'|' or ',' or ';'")
+    let kind: ?Kind = parser.program.constant_kind(id, 0)
+    if kind == null {
+        parser->report(start, end, "Module metadata must be constant")
+    } else if kind != Kind.Object {
+        parser->report(start, end, "Module metadata must be an object")
+    }
+    return id
+}
+
+fn (parser: mut Parser)->import_() Import!Failed {
+    let is_import: bool = parser.token.kind == TokenKind.Import
+    parser->advance()
+    let token: Token = parser.token
+    let format: ?Format = try parser->string_start("FORMAT or QQSTRING_START")
+    let path_node: u32 = try parser->string(format ?? Format.Text)
+    var path: u32 = 0
+    let node: Node = parser.program.nodes[usize(path_node)]
+    match node {
+        Node.String => path = node.text
+        _ => parser->report(token.start, parser.previous_end, "Import path must be constant")
+    }
+
+    let alias: ?u32
+    let is_data: bool
+    if is_import {
+        try parser->expect(TokenKind.As, "as")
+        let name: Token = parser.token
+        is_data = name.kind == TokenKind.Binding
+        if !is_data && name.kind != TokenKind.Ident {
+            return parser->unexpected("IDENT or BINDING")
+        }
+        parser->advance()
+        let text: String = parser.source[(name.start + usize(is_data))..<name.end].clone()
+        alias = parser->add_string(own text)
+    } else {
+        alias = null
+        is_data = false
+    }
+    var metadata: u32 = NULL
+    if parser.token.kind == TokenKind.Semicolon {
+        parser->advance()
+    } else {
+        metadata = try parser->metadata()
+    }
+    return Import{ path: path, alias: alias, is_data: is_data, metadata: metadata }
+}
+
+// `def name(parameters): body;`. The name stays in scope.
+fn (parser: mut Parser)->definition() u32!Failed {
+    try parser->nest()
+    parser->advance()
+    let token: Token = parser.token
+    try parser->expect(TokenKind.Ident, "IDENT")
+    let id: u32 = u32(parser.program.functions.len())
+    let name: u32 = parser->add_string(parser.source[token.start..<token.end].clone())
+    parser.program.functions->push(Function{ name: name, parameters: 0, slots: 0, body: EMPTY })
+
+    let outer: u32 = parser.function
+    let own_name: usize = parser.names.len()
+    parser->define(NameKind.Function, token.start, token.end, id)
+    parser->open_frame()
+    parser.function = id
+    var parameters: u32 = 0
+    // The parameters written `$name`, with their slots.
+    var values = List<Pending>.new()
+    if parser.token.kind == TokenKind.OpenParen {
+        for {
+            parser->advance()
+            let parameter: Token = parser.token
+            var start: usize = parameter.start
+            if parameter.kind == TokenKind.Binding {
+                start += 1
+                let slot: u32 = parser->new_slot()
+                parser->define(NameKind.Variable, start, parameter.end, slot)
+                values->push(
+                    Pending.Bind{
+                        source: parser->add(Node.Parameter{ levels: 0, index: parameters }),
+                        pattern: parser->add_pattern(Pattern.Variable{ slot: slot }),
+                    },
+                )
+            } else if parameter.kind != TokenKind.Ident {
+                return parser->unexpected("IDENT or BINDING")
+            }
+            parser->define(NameKind.Parameter, start, parameter.end, parameters)
+            parameters += 1
+            parser->advance()
+            if parser.token.kind != TokenKind.Semicolon {
+                break
+            }
+        }
+        try parser->expect(TokenKind.CloseParen, "';' or ')'")
+        parser.names[own_name].parameters = usize(parameters)
+        try parser->expect(TokenKind.Colon, "':'")
+    } else {
+        try parser->expect(TokenKind.Colon, "':' or '('")
+    }
+
+    var body: u32 = try parser->query()
+    try parser->expect(TokenKind.Semicolon, "'|' or ',' or ';'")
+    for value in values.reversed() {
+        body = parser->finish(value, body)
+    }
+    let slots: u32 = parser->close_frame(parameters)
+    parser.names->keep_first(own_name + 1)
+    parser.depth -= 1
+    parser.function = outer
+    parser.program.functions[usize(id)] = Function{
+        name: name,
+        parameters: parameters,
+        slots: slots,
+        body: body,
+    }
+    return id
+}
+
+fn (parser: mut Parser)->finish(pending: Pending, rest: u32) u32 {
+    match pending {
+        Pending.Pipe => {
+            if pending.left == IDENTITY {
+                return rest
+            }
+            if rest == IDENTITY {
+                return pending.left
+            }
+            return parser->add(Node.Pipe{ left: pending.left, right: rest })
+        }
+        Pending.Bind => {
+            return parser->add(
+                Node.Bind{ source: pending.source, pattern: pending.pattern, body: rest },
+            )
+        }
+        Pending.Label => return parser->add(Node.Label{ slot: pending.slot, body: rest })
+        Pending.Comma => {
+            parser.scratch->push(rest)
+            return parser->comma(pending.base)
+        }
+    }
+}
+
+// The items in `Parser.scratch` from `base` on as one node.
+fn (parser: mut Parser)->comma(base: usize) u32 {
+    if parser.scratch.len() == base + 1 {
+        return parser.scratch->pop() ?? EMPTY
+    }
+    return parser->add(Node.Comma{ items: parser->take_list(base) })
+}
+
+// Definitions, `label` and `as` reach to the end of the query. `,` binds tighter than `|`.
+fn (parser: mut Parser)->query() u32!Failed {
+    let first_pending: usize = parser.pending.len()
+    let first_name: usize = parser.names.len()
+    var base: usize = parser.scratch.len()
+    for {
+        let kind: TokenKind = parser.token.kind
+        let has_no_source: bool = kind == TokenKind.Def || kind == TokenKind.Label
+        let source: u32
+        if has_no_source {
+            source = EMPTY
+        } else {
+            source = try parser->expression()
+        }
+        if has_no_source || parser.token.kind == TokenKind.As {
+            if parser.scratch.len() > base {
+                parser.pending->push(Pending.Comma{ base: base })
+                base = parser.scratch.len()
+            }
+            if kind == TokenKind.Def {
+                try parser->definition()
+                continue
+            }
+            if kind == TokenKind.Label {
+                parser->advance()
+                let token: Token = parser.token
+                try parser->expect(TokenKind.Binding, "BINDING")
+                let slot: u32 = parser->new_slot()
+                parser->define(NameKind.Label, token.start + 1, token.end, slot)
+                parser.pending->push(Pending.Label{ slot: slot })
+            } else {
+                parser->advance()
+                let mark: usize = parser.declared.len()
+                let pattern: u32 = try parser->patterns()
+                parser->enter(mark)
+                parser.pending->push(Pending.Bind{ source: source, pattern: pattern })
+            }
+            try parser->expect(TokenKind.Pipe, "'|'")
+            continue
+        }
+        parser.scratch->push(source)
+        if parser.token.kind == TokenKind.Comma {
+            parser->advance()
+            continue
+        }
+        let items: u32 = parser->comma(base)
+        if parser.token.kind == TokenKind.Pipe {
+            parser->advance()
+            parser.pending->push(Pending.Pipe{ left: items })
+            continue
+        }
+        parser.names->keep_first(first_name)
+        return parser->finish_from(first_pending, items)
+    }
+}
+
+fn (parser: mut Parser)->finish_from(first_pending: usize, last: u32) u32 {
+    var node: u32 = last
+    for parser.pending.len() > first_pending {
+        let pending: ?Pending = parser.pending->pop()
+        if pending != null {
+            node = parser->finish(pending, node)
+        }
+    }
+    return node
+}
+
+// How tight an operator binds; 0 for other tokens.
+fn (kind: TokenKind).level() u32 {
+    match kind {
+        TokenKind.DefinedOr => return 1
+        TokenKind.Assign, TokenKind.SetPipe, TokenKind.SetPlus, TokenKind.SetMinus => return 2
+        TokenKind.SetStar, TokenKind.SetSlash, TokenKind.SetPercent => return 2
+        TokenKind.SetDefinedOr => return 2
+        TokenKind.Or => return 3
+        TokenKind.And => return 4
+        TokenKind.Equal, TokenKind.NotEqual, TokenKind.Less, TokenKind.Greater => return 5
+        TokenKind.LessEqual, TokenKind.GreaterEqual => return 5
+        TokenKind.Plus, TokenKind.Minus => return 6
+        TokenKind.Star, TokenKind.Slash, TokenKind.Percent => return 7
+        _ => return 0
+    }
+}
+
+fn (parser: mut Parser)->expression() u32!Failed {
+    let base: usize = parser.operators.len()
+    for {
+        var node: u32 = try parser->term()
+        let kind: TokenKind = parser.token.kind
+        let level: u32 = kind.level()
+        for parser.operators.len() > base {
+            let top: PendingOperator = parser.operators[parser.operators.len() - 1]
+            // `//` goes to the right. Assignments and comparisons don't chain.
+            if top.level < level || (level == 1 && top.level == 1) {
+                break
+            }
+            if top.level == level && (level == 2 || level == 5) {
+                return parser->unexpected("")
+            }
+            parser.operators->pop()
+            node = parser->add(top.kind.combine(top.left, node))
+        }
+        if level == 0 {
+            return node
+        }
+        parser.operators->push(PendingOperator{ left: node, kind: kind, level: level })
+        parser->advance()
+    }
+}
+
+fn (kind: TokenKind).combine(left: u32, right: u32) Node {
+    let operator: Operator
+    match kind {
+        TokenKind.DefinedOr => return Node.Alternative{ left: left, right: right }
+        TokenKind.Or => return Node.Or{ left: left, right: right }
+        TokenKind.And => return Node.And{ left: left, right: right }
+        TokenKind.Assign => return Node.Assign{ path: left, value: right }
+        TokenKind.SetPipe => return Node.Modify{ path: left, update: right }
+        TokenKind.SetDefinedOr => return Node.UpdateAlternative{ path: left, value: right }
+        TokenKind.Plus, TokenKind.SetPlus => operator = Operator.Add
+        TokenKind.Minus, TokenKind.SetMinus => operator = Operator.Subtract
+        TokenKind.Star, TokenKind.SetStar => operator = Operator.Multiply
+        TokenKind.Slash, TokenKind.SetSlash => operator = Operator.Divide
+        TokenKind.Percent, TokenKind.SetPercent => operator = Operator.Modulo
+        TokenKind.Equal => operator = Operator.Equal
+        TokenKind.NotEqual => operator = Operator.NotEqual
+        TokenKind.Less => operator = Operator.Less
+        TokenKind.LessEqual => operator = Operator.LessOrEqual
+        TokenKind.Greater => operator = Operator.Greater
+        _ => operator = Operator.GreaterOrEqual
+    }
+    if kind.level() == 2 {
+        return Node.Update{ operator: operator, path: left, value: right }
+    }
+    return Node.Binary{ operator: operator, left: left, right: right }
+}
+
+fn (parser: mut Parser)->nest() !Failed {
+    if parser.depth == MAX_DEPTH {
+        parser->report(parser.token.start, parser.token.end, "memory exhausted")
+        parser.is_explained = true
+        return Failed.Failed
+    }
+    parser.depth += 1
+}
+
+fn (parser: mut Parser)->term() u32!Failed {
+    try parser->nest()
+    var node: u32 = try parser->primary()
+    var is_after_dot = false
+    for {
+        let token: Token = parser.token
+        match token.kind {
+            TokenKind.Field => {
+                parser->advance()
+                let name: u32 = parser->add_string(
+                    parser.source[(token.start + 1)..<token.end].clone(),
+                )
+                node = parser->add(
+                    Node.Field{ of: node, name: name, optional: parser->take_optional() },
+                )
+            }
+            TokenKind.Dot => {
+                parser->advance()
+                is_after_dot = parser.token.kind == TokenKind.OpenBracket
+                if !is_after_dot {
+                    node = try parser->string_index(node, "FORMAT or QQSTRING_START or '['")
+                }
+            }
+            TokenKind.OpenBracket => {
+                parser->advance()
+                let step: u32!Failed = parser->brackets_after(node, is_after_dot)
+                if step.error != null {
+                    parser.is_explained = true
+                    return step.error
+                }
+                node = step
+                is_after_dot = false
+            }
+            TokenKind.Question => {
+                parser->advance()
+                // `a??` is `a?`.
+                let body: Node = parser.program.nodes[usize(node)]
+                match body {
+                    Node.Try => {
+                        if body.handler == EMPTY {
+                            continue
+                        }
+                    }
+                    _ => {}
+                }
+                node = parser->add(Node.Try{ body: node, handler: EMPTY })
+            }
+            _ => {
+                parser.depth -= 1
+                return node
+            }
+        }
+    }
+}
+
+fn (parser: mut Parser)->take_optional() bool {
+    if parser.token.kind == TokenKind.Question {
+        parser->advance()
+        return true
+    }
+    return false
+}
+
+// `."name"`, after the dot.
+fn (parser: mut Parser)->string_index(of: u32, expecting: String) u32!Failed {
+    let format: ?Format = try parser->string_start(expecting)
+    let key: u32 = try parser->string(format ?? Format.Text)
+    return parser->index(of, key)
+}
+
+fn (parser: mut Parser)->index(of: u32, key: u32) u32 {
+    let optional: bool = parser->take_optional()
+    let node: Node = parser.program.nodes[usize(key)]
+    match node {
+        Node.String => return parser->add(Node.Field{ of: of, name: node.text, optional: optional })
+        _ => return parser->add(Node.Index{ of: of, key: key, optional: optional })
+    }
+}
+
+// What follows a term's `[`. jq has no slices in `a.[b]`.
+fn (parser: mut Parser)->brackets_after(of: u32, is_after_dot: bool) u32!Failed {
+    if parser.token.kind == TokenKind.CloseBracket {
+        parser->advance()
+        return parser->add(Node.Iterate{ of: of, optional: parser->take_optional() })
+    }
+    var from: u32 = NULL
+    if is_after_dot || parser.token.kind != TokenKind.Colon {
+        from = try parser->query()
+        if is_after_dot {
+            try parser->expect(TokenKind.CloseBracket, "'|' or ',' or ']'")
+            return parser->index(of, from)
+        }
+        if parser.token.kind != TokenKind.Colon {
+            try parser->expect(TokenKind.CloseBracket, "'|' or ',' or ':' or ']'")
+            return parser->index(of, from)
+        }
+        parser->advance()
+        if parser.token.kind == TokenKind.CloseBracket {
+            parser->advance()
+            return parser->add(
+                Node.Slice{ of: of, from: from, to: NULL, optional: parser->take_optional() },
+            )
+        }
+    } else {
+        parser->advance()
+    }
+    let to: u32 = try parser->query()
+    try parser->expect(TokenKind.CloseBracket, "'|' or ',' or ']'")
+    return parser->add(Node.Slice{ of: of, from: from, to: to, optional: parser->take_optional() })
+}
+
+// A term without what may follow it.
+fn (parser: mut Parser)->primary() u32!Failed {
+    let token: Token = parser.token
+    match token.kind {
+        TokenKind.Field => return IDENTITY
+        TokenKind.Quote => return try parser->string(Format.Text)
+        TokenKind.OpenBrace => return try parser->object()
+        TokenKind.Reduce, TokenKind.Foreach => return try parser->fold()
+        _ => parser->advance()
+    }
+    match token.kind {
+        TokenKind.Dot => return try parser->after_dot(token.start)
+        // Also if the filter defines that itself.
+        TokenKind.Recurse => {
+            return parser->call("recurse", token, parser->take_list(parser.scratch.len()))
+        }
+        TokenKind.Literal => {
+            return parser->add_number(parser.source[token.start..<token.end].clone())
+        }
+        TokenKind.Format => {
+            let format: Format = parser->format_of(token)
+            if parser.token.kind == TokenKind.Quote {
+                return try parser->string(format)
+            }
+            return parser->add(Node.Format{ format: format })
+        }
+        TokenKind.Ident => return try parser->identifier(token)
+        TokenKind.Binding => return parser->variable(NameKind.Variable, token.start, token)
+        TokenKind.Location => return parser->location(token)
+        TokenKind.Minus => {
+            let of: u32 = try parser->term()
+            return parser->negate(of)
+        }
+        TokenKind.OpenParen => {
+            let body: u32!Failed = parser->query_until(TokenKind.CloseParen, "'|' or ',' or ')'")
+            if body.error != null {
+                parser.is_explained = true
+                return body.error
+            }
+            return body
+        }
+        TokenKind.OpenBracket => {
+            if parser.token.kind == TokenKind.CloseBracket {
+                parser->advance()
+                return parser->add(Node.Array{ body: EMPTY })
+            }
+            let body: u32!Failed = parser->query_until(TokenKind.CloseBracket, "'|' or ',' or ']'")
+            if body.error != null {
+                parser.is_explained = true
+                return body.error
+            }
+            return parser->add(Node.Array{ body: body })
+        }
+        TokenKind.If => {
+            let condition: u32 = try parser->query_until(TokenKind.Then, "then or '|' or ','")
+            let node: u32!Failed = parser->branches(condition)
+            if node.error != null {
+                parser->explain(token.start, "Possibly unterminated 'if' statement")
+                return node.error
+            }
+            return node
+        }
+        TokenKind.Try => {
+            let body: u32 = try parser->term()
+            let handler: u32
+            if parser.token.kind == TokenKind.Catch {
+                parser->advance()
+                let caught: u32!Failed = parser->term()
+                if caught.error != null {
+                    parser->explain(token.start, "Possibly unterminated 'try' statement")
+                    return caught.error
+                }
+                handler = caught
+            } else {
+                handler = EMPTY
+            }
+            return parser->add(Node.Try{ body: body, handler: handler })
+        }
+        TokenKind.Break => {
+            let name: Token = parser.token
+            if name.kind != TokenKind.Binding {
+                parser->unexpected_token("BINDING")
+                parser->explain(token.start, "break requires a label to break to")
+                return Failed.Failed
+            }
+            parser->advance()
+            return parser->variable(NameKind.Label, token.start, name)
+        }
+        TokenKind.Dollar => return parser->unexpected("'$'")
+        _ => {}
+    }
+    // Back to the token that begins no term.
+    parser.token = token
+    if token.start == parser.body_start && token.kind != TokenKind.End {
+        return parser->unexpected("end of file")
+    }
+    return parser->unexpected("")
+}
+
+fn (parser: mut Parser)->query_until(closing: TokenKind, expecting: String) u32!Failed {
+    let node: u32 = try parser->query()
+    try parser->expect(closing, expecting)
+    return node
+}
+
+// `.` alone, or `."name"`.
+fn (parser: mut Parser)->after_dot(start: usize) u32!Failed {
+    match parser.token.kind {
+        TokenKind.Quote, TokenKind.Format => {
+            let node: u32!Failed = parser->string_index(IDENTITY, "QQSTRING_START")
+            if node.error == null {
+                return node
+            }
+        }
+        TokenKind.Ident => {
+            parser->advance()
+            parser->unexpected_token("")
+        }
+        TokenKind.Literal, TokenKind.Binding, TokenKind.OpenParen => parser->unexpected_token("")
+        _ => return IDENTITY
+    }
+    parser->explain(start, "try .[\"field\"] instead of .field for unusually named fields")
+    return Failed.Failed
+}
+
+fn (parser: mut Parser)->identifier(token: Token) u32!Failed {
+    let base: usize = parser.scratch.len()
+    if parser.token.kind == TokenKind.OpenParen {
+        for {
+            parser->advance()
+            let argument: u32 = try parser->argument()
+            parser.scratch->push(argument)
+            if parser.token.kind != TokenKind.Semicolon {
+                break
+            }
+        }
+        try parser->expect(TokenKind.CloseParen, "';' or ')'")
+    } else {
+        match parser.source[token.start..<token.end] {
+            "null" => return NULL
+            "true" => return parser->add(Node.Boolean{ value: true })
+            "false" => return parser->add(Node.Boolean{ value: false })
+            _ => {}
+        }
+    }
+    let name: String = parser.source[token.start..<token.end].clone()
+    return parser->call(own name, token, parser->take_list(base))
+}
+
+fn (parser: mut Parser)->argument() u32!Failed {
+    parser->open_frame()
+    let body: u32 = try parser->query()
+    let slots: u32 = parser->close_frame(0)
+    if slots == 0 {
+        return body
+    }
+    return parser->add(Node.Scope{ slots: slots, body: body })
+}
+
+fn (parser: mut Parser)->location(token: Token) u32 {
+    let base: usize = parser.scratch.len()
+    let line: usize = parser.source[..<token.start].count("\n") + 1
+    parser.scratch->push(parser->text_node("file"))
+    parser.scratch->push(parser->text_node(parser.file.clone()))
+    parser.scratch->push(parser->text_node("line"))
+    parser.scratch->push(parser->add_number("${line}"))
+    return parser->add(Node.Object{ entries: parser->take_list(base) })
+}
+
+fn (parser: mut Parser)->negate(of: u32) u32 {
+    let node: Node = parser.program.nodes[usize(of)]
+    match node {
+        Node.Number => {
+            let text: String = parser.program.numbers[usize(node.text)]
+            // jq's minus gives 0 for 0, where `-0` as text is another number.
+            if !text.starts_with("-") && (f64.parse(text) ?? 0) != 0 {
+                return parser->add_number("-${text}")
+            }
+        }
+        _ => {}
+    }
+    return parser->add(Node.Negate{ of: of })
+}
+
+// After `then`.
+fn (parser: mut Parser)->branches(first_condition: u32) u32!Failed {
+    let base: usize = parser.scratch.len()
+    var condition: u32 = first_condition
+    for {
+        parser.scratch->push(condition)
+        let then: u32 = try parser->query()
+        parser.scratch->push(then)
+        if parser.token.kind != TokenKind.Elif {
+            break
+        }
+        parser->advance()
+        condition = try parser->query_until(TokenKind.Then, "then or '|' or ','")
+    }
+    var node: u32 = IDENTITY
+    if parser.token.kind == TokenKind.Else {
+        parser->advance()
+        node = try parser->query_until(TokenKind.EndWord, "end or '|' or ','")
+    } else {
+        try parser->expect(TokenKind.EndWord, "")
+    }
+    for parser.scratch.len() > base {
+        let then: u32 = parser.scratch->pop() ?? EMPTY
+        node = parser->add(
+            Node.If{ condition: parser.scratch->pop() ?? EMPTY, then: then, otherwise: node },
+        )
+    }
+    return node
+}
+
+// `reduce` and `foreach`.
+fn (parser: mut Parser)->fold() u32!Failed {
+    let is_reduce: bool = parser.token.kind == TokenKind.Reduce
+    parser->advance()
+    let source: u32 = try parser->expression()
+    try parser->expect(TokenKind.As, "")
+    let mark: usize = parser.declared.len()
+    let pattern: u32 = try parser->patterns()
+    try parser->expect(TokenKind.OpenParen, "'('")
+    // The first part doesn't see the pattern's variables.
+    let initial: u32 = try parser->query_until(TokenKind.Semicolon, "'|' or ',' or ';'")
+    let first_name: usize = parser.names.len()
+    parser->enter(mark)
+    let update: u32 = try parser->query()
+    let extract: u32
+    if !is_reduce && parser.token.kind == TokenKind.Semicolon {
+        parser->advance()
+        extract = try parser->query()
+    } else if !is_reduce && parser.token.kind != TokenKind.CloseParen {
+        return parser->unexpected("'|' or ',' or ';' or ')'")
+    } else {
+        extract = IDENTITY
+    }
+    try parser->expect(TokenKind.CloseParen, "'|' or ',' or ')'")
+    parser.names->keep_first(first_name)
+    let fold: u32 = u32(parser.program.folds.len())
+    parser.program.folds->push(
+        Fold{
+            source: source,
+            pattern: pattern,
+            initial: initial,
+            update: update,
+            extract: extract,
+            state: parser->new_slot(),
+        },
+    )
+    if is_reduce {
+        return parser->add(Node.Reduce{ fold: fold })
+    }
+    return parser->add(Node.Foreach{ fold: fold })
+}
+
+fn (parser: mut Parser)->object() u32!Failed {
+    let base: usize = parser.scratch.len()
+    parser->advance()
+    let first: usize = parser.token.start
+    for parser.token.kind != TokenKind.CloseBrace {
+        let start: usize = parser.token.start
+        let entry: !Failed = parser->object_entry()
+        if entry.error != null {
+            parser->explain_key(start, false)
+            return entry.error
+        }
+        if parser.token.kind == TokenKind.Comma {
+            parser->advance()
+        } else if parser.token.kind != TokenKind.CloseBrace {
+            parser->unexpected_token("'}'")
+            parser->explain_key(first, false)
+            return Failed.Failed
+        }
+    }
+    parser->advance()
+    return parser->add(Node.Object{ entries: parser->take_list(base) })
+}
+
+// Leaves a key and its value in `Parser.scratch`.
+fn (parser: mut Parser)->object_entry() !Failed {
+    let token: Token = parser.token
+    if token.kind == TokenKind.Location {
+        parser->advance()
+        parser.scratch->push(parser->text_node("__loc__"))
+        parser.scratch->push(parser->location(token))
+    } else {
+        let found: ?u32 = try parser->key()
+        let key_end: usize = parser.previous_end
+        var key: u32 = 0
+        if found == null {
+            parser->advance()
+        } else {
+            key = found
+        }
+        if parser.token.kind == TokenKind.Colon {
+            if found == null {
+                key = parser->variable(NameKind.Variable, token.start, token)
+            }
+            parser->advance()
+            parser.scratch->push(key)
+            let value: u32 = try parser->object_value()
+            parser.scratch->push(value)
+            parser->check_key(key, token, key_end)
+        } else if token.kind == TokenKind.OpenParen {
+            return parser->unexpected("':'")
+        } else if found == null {
+            parser.scratch->push(parser->name_node(token.start + 1, token.end))
+            parser.scratch->push(parser->variable(NameKind.Variable, token.start, token))
+        } else {
+            parser.scratch->push(key)
+            let node: Node = parser.program.nodes[usize(key)]
+            var value: Node = Node.SameKey
+            match node {
+                Node.String => value = Node.Field{ of: IDENTITY, name: node.text, optional: false }
+                _ => {}
+            }
+            parser.scratch->push(parser->add(value))
+        }
+    }
+}
+
+// Expressions with pipes between them, but no commas.
+fn (parser: mut Parser)->object_value() u32!Failed {
+    let first_pending: usize = parser.pending.len()
+    for {
+        let node: u32 = try parser->expression()
+        if parser.token.kind != TokenKind.Pipe {
+            return parser->finish_from(first_pending, node)
+        }
+        parser->advance()
+        parser.pending->push(Pending.Pipe{ left: node })
+    }
+}
+
+// The key of an entry in an object or a pattern. Null for `$name`, which is left to the caller.
+fn (parser: mut Parser)->key() ?u32!Failed {
+    let token: Token = parser.token
+    match token.kind {
+        TokenKind.Binding => return null
+        TokenKind.Quote, TokenKind.Format => {
+            let format: ?Format = try parser->string_start("QQSTRING_START")
+            return try parser->string(format ?? Format.Text)
+        }
+        TokenKind.OpenParen => {
+            parser->advance()
+            let key: u32!Failed = parser->query()
+            if key.error != null {
+                parser.is_explained = true
+                return key.error
+            }
+            try parser->expect(TokenKind.CloseParen, "'|' or ',' or ')'")
+            return key
+        }
+        _ => {
+            if token.kind == TokenKind.End || !is_word_start(parser.source[token.start]) {
+                return parser->unexpected("")
+            }
+            parser->advance()
+            return parser->name_node(token.start, token.end)
+        }
+    }
+}
+
+// Refuses a constant in brackets that is no string, from the `(` at `open` to `end`. jq shows its
+// value; this shows how it is written.
+fn (parser: mut Parser)->check_key(key: u32, open: Token, end: usize) {
+    if open.kind != TokenKind.OpenParen {
+        return
+    }
+    let kind: ?Kind = parser.program.constant_kind(key, 0)
+    if kind == null || kind == Kind.String {
+        return
+    }
+    let source: String = parser.source[open.end..<(end - 1)].trim()
+    let start: usize = open.end + (parser.source[open.end..<end].index_of(source) ?? 0)
+    parser->report(
+        start,
+        start + source.len(),
+        "Cannot use ${kind.name()} (${source}) as object key",
+    )
+}
+
+// Moves from a format, if there is one, to the string it is for.
+fn (parser: mut Parser)->string_start(expecting: String) ?Format!Failed {
+    let token: Token = parser.token
+    if token.kind == TokenKind.Format {
+        parser->advance()
+        if parser.token.kind != TokenKind.Quote {
+            return parser->unexpected("QQSTRING_START")
+        }
+        return parser->format_of(token)
+    }
+    if token.kind != TokenKind.Quote {
+        return parser->unexpected(expecting)
+    }
+    return null
+}
+
+fn (parser: mut Parser)->format_of(token: Token) Format {
+    match parser.source[(token.start + 1)..<token.end] {
+        "text" => return Format.Text
+        "json" => return Format.Json
+        "csv" => return Format.Csv
+        "tsv" => return Format.Tsv
+        "html" => return Format.Html
+        "uri" => return Format.Uri
+        "urid" => return Format.Urid
+        "sh" => return Format.Sh
+        "base64" => return Format.Base64
+        "base64d" => return Format.Base64d
+        _ => {}
+    }
+    let name: String = parser.source[(token.start + 1)..<token.end].clone()
+    return Format.Unknown{ name: parser->add_string(own name) }
+}
+
+// The string whose opening quote is `Parser.token`.
+fn (parser: mut Parser)->string(format: Format) u32!Failed {
+    let expecting: String = "QQSTRING_TEXT or QQSTRING_INTERP_START or QQSTRING_END"
+    let size: usize = parser.source.len()
+    let base: usize = parser.scratch.len()
+    var text = ""
+    for {
+        let start: usize = parser.at
+        if start == size {
+            parser->advance()
+            return parser->unexpected(expecting)
+        }
+        parser.last = start
+        let b: u8 = parser.source[start]
+        if b == '"' {
+            parser.at = start + 1
+            break
+        }
+        if b != '\\' {
+            var end: usize = start
+            for end < size && parser.source[end] != '"' && parser.source[end] != '\\' {
+                end += 1
+            }
+            text->append(parser.source[start..<end])
+            parser.at = end
+        } else if parser.source[(start + 1)..].starts_with("(") {
+            try parser->nest()
+            parser.scratch->push(parser->add_string(own text))
+            text = ""
+            parser.brackets.open->push(TokenKind.InterpolationEnd)
+            parser.at = start + 2
+            parser.token = Token{ kind: TokenKind.Invalid, start: start, end: start + 2 }
+            parser->advance()
+            let node: u32 = try parser->query()
+            if parser.token.kind != TokenKind.InterpolationEnd {
+                return parser->unexpected("QQSTRING_INTERP_END or '|' or ','")
+            }
+            parser.scratch->push(node)
+            parser.depth -= 1
+        } else {
+            let end: usize = skip_escapes(parser.source, start)
+            if end == start {
+                parser.token = Token{ kind: TokenKind.Invalid, start: start, end: start + 1 }
+                return parser->unexpected(expecting)
+            }
+            let run: String = parser.source[start..<end]
+            let wrong: ?String = decode_escapes(run, mut text)
+            if wrong != null {
+                // Counted as jq's reader of JSON does, to the quote it adds.
+                let message: String = "${wrong} at line 1, column ${run.len() + 2} (while parsing '\"${run}\"')"
+                parser->report(start, end, message)
+            }
+            parser.at = end
+        }
+    }
+    parser.token.end = parser.at
+    parser->advance()
+    if parser.scratch.len() == base {
+        return parser->text_node(own text)
+    }
+    parser.scratch->push(parser->add_string(own text))
+    return parser->add(Node.Interpolation{ format: format, parts: parser->take_list(base) })
+}
+
+// The end of the escapes from `start` on: a backslash with the byte after it, or `\u` with up to
+// four letters or digits.
+fn skip_escapes(source: String, start: usize) usize {
+    var at: usize = start
+    for at + 1 < source.len() && source[at] == '\\' && source[at + 1] != '(' {
+        let is_unicode: bool = source[at + 1] == 'u'
+        at += 2
+        if is_unicode {
+            let limit: usize = at + 4
+            for at < limit && at < source.len() && source[at] != '_' && is_word_part(source[at]) {
+                at += 1
+            }
+        }
+    }
+    return at
+}
+
+fn (parser: mut Parser)->add(node: Node) u32 {
+    parser.program.nodes->push(node)
+    return u32(parser.program.nodes.len() - 1)
+}
+
+fn (parser: mut Parser)->add_pattern(pattern: Pattern) u32 {
+    parser.program.patterns->push(pattern)
+    return u32(parser.program.patterns.len() - 1)
+}
+
+fn (parser: mut Parser)->add_string(text: own String) u32 {
+    parser.program.strings->push(own text)
+    return u32(parser.program.strings.len() - 1)
+}
+
+fn (parser: mut Parser)->text_node(text: own String) u32 {
+    return parser->add(Node.String{ text: parser->add_string(own text) })
+}
+
+fn (parser: mut Parser)->name_node(start: usize, end: usize) u32 {
+    return parser->text_node(parser.source[start..<end].clone())
+}
+
+fn (parser: mut Parser)->add_number(text: own String) u32 {
+    parser.program.numbers->push(own text)
+    return parser->add(Node.Number{ text: u32(parser.program.numbers.len() - 1) })
+}
+
+// Moves the items of `Parser.scratch` from `base` on to a list.
+fn (parser: mut Parser)->take_list(base: usize) u32 {
+    let list: u32 = parser.program->add_list(parser.scratch[base..])
+    parser.scratch->keep_first(base)
+    return list
+}
+
+fn (parser: mut Parser)->expect(kind: TokenKind, expecting: String) !Failed {
+    if parser.token.kind != kind {
+        return parser->unexpected(expecting)
+    }
+    parser->advance()
+}
+
+fn (parser: mut Parser)->unexpected(expecting: String) Failed {
+    parser->unexpected_token(expecting)
+    return Failed.Failed
+}
+
+// `expecting` names tokens as bison does, which lists them only if they are few.
+fn (parser: mut Parser)->unexpected_token(expecting: String) {
+    let token: Token = parser.token
+    let source: String = parser.source[token.start..<token.end]
+    var name: String = source.clone()
+    match token.kind {
+        TokenKind.End => name = "end of file"
+        TokenKind.Invalid => name = "INVALID_CHARACTER"
+        TokenKind.Ident => name = "IDENT"
+        TokenKind.Field => name = "FIELD"
+        TokenKind.Binding => name = "BINDING"
+        TokenKind.Literal => name = "LITERAL"
+        TokenKind.Format => name = "FORMAT"
+        TokenKind.Quote => name = "QQSTRING_START"
+        TokenKind.InterpolationEnd => name = "QQSTRING_INTERP_END"
+        _ => {
+            if source.len() == 1 {
+                name = "'${source}'"
+            }
+        }
+    }
+    var message: String = "syntax error, unexpected ${name}"
+    if expecting.len() > 0 {
+        message->append(", expecting ${expecting}")
+    }
+    parser->report(token.start, token.end, message)
+}
+
+fn (parser: mut Parser)->report(start: usize, end: usize, message: String) {
+    parser.messages->push(locate(parser.file, parser.source, start, end, message))
+}
+
+// Adds what jq says about the innermost thing around a syntax error, if it says something.
+fn (parser: mut Parser)->explain(start: usize, message: String) {
+    if !parser.is_explained {
+        parser->report(start, parser.token.end, message)
+        parser.is_explained = true
+    }
+}
+
+// The same for an error in an object, which is about the key if a `:` with a value follows.
+// `start` is where the entry with the error begins.
+fn (parser: mut Parser)->explain_key(start: usize, is_pattern: bool) {
+    if parser.is_explained {
+        return
+    }
+    parser.is_explained = true
+    var end: usize = parser.token.end
+    for parser.token.kind != TokenKind.Colon {
+        if parser.token.kind == TokenKind.End || parser.token.kind == TokenKind.CloseBrace {
+            return
+        }
+        end = parser.token.end
+        parser->advance()
+    }
+    parser->advance()
+    let count: usize = parser.messages.len()
+    let value: u32!Failed
+    if is_pattern {
+        value = parser->pattern(parser.declared.len())
+        end = parser.previous_end
+    } else {
+        value = parser->object_value()
+    }
+    if value.error != null {
+        parser.messages->keep_first(count)
+        return
+    }
+    parser->report(start, end, "May need parentheses around object key expression")
+}

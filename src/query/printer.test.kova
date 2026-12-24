@@ -1,0 +1,326 @@
+// Writes the tree of the main filter back as a filter in which everything has its brackets and
+// each variable, parameter and function a name of its own. A function is defined where it is
+// called, since the tree doesn't say where that was.
+struct Printer {
+    out: String = "",
+    // The parent of each frame opened so far, and which one is current.
+    frames: List<usize>,
+    frame: usize = 0,
+    // The functions whose body is being printed, with the number each has in its name.
+    open: List<OpenFunction> = List<OpenFunction>.new(),
+    function_count: usize = 0,
+}
+
+struct OpenFunction {
+    id: u32,
+    number: usize,
+}
+
+fn (program: Program).print() String {
+    var printer = Printer{ frames: List<usize>.from([0]), .. }
+    printer->node(program, program.units[0].body)
+    return printer.out
+}
+
+fn (printer: Printer).frame_out(levels: u32) usize {
+    var frame: usize = printer.frame
+    for _ in 0..<levels {
+        frame = printer.frames[frame]
+    }
+    return frame
+}
+
+fn (printer: mut Printer)->enter_frame(parent: usize) {
+    printer.frames->push(parent)
+    printer.frame = printer.frames.len() - 1
+}
+
+// Nodes and texts between them.
+fn (printer: mut Printer)->join(program: Program, texts: []String, nodes: []u32) {
+    for i, node in nodes {
+        printer.out->append(texts[i])
+        printer->node(program, node)
+    }
+    printer.out->append(texts[nodes.len()])
+}
+
+fn (printer: mut Printer)->step(
+    program: Program,
+    of: u32,
+    texts: []String,
+    nodes: []u32,
+    optional: bool,
+) {
+    printer->node(program, of)
+    printer->join(program, texts, nodes)
+    if optional {
+        printer.out->append("?")
+    }
+}
+
+fn (operator: Operator).text() String {
+    match operator {
+        Operator.Add => return "+"
+        Operator.Subtract => return "-"
+        Operator.Multiply => return "*"
+        Operator.Divide => return "/"
+        Operator.Modulo => return "%"
+        Operator.Equal => return "=="
+        Operator.NotEqual => return "!="
+        Operator.Less => return "<"
+        Operator.LessOrEqual => return "<="
+        Operator.Greater => return ">"
+        Operator.GreaterOrEqual => return ">="
+    }
+}
+
+fn escape(text: String) String {
+    return text.replace_all("\\", "\\\\").replace_all("\"", "\\\"").replace_all("\0", "\\u0000")
+}
+
+fn (printer: mut Printer)->print_format(program: Program, format: Format) {
+    match format {
+        Format.Unknown => printer.out->append("@${program.strings[usize(format.name)]}")
+        Format.Text => printer.out->append("@text")
+        Format.Json => printer.out->append("@json")
+        Format.Csv => printer.out->append("@csv")
+        Format.Tsv => printer.out->append("@tsv")
+        Format.Html => printer.out->append("@html")
+        Format.Uri => printer.out->append("@uri")
+        Format.Urid => printer.out->append("@urid")
+        Format.Sh => printer.out->append("@sh")
+        Format.Base64 => printer.out->append("@base64")
+        Format.Base64d => printer.out->append("@base64d")
+    }
+}
+
+fn (printer: mut Printer)->arguments(program: Program, list: u32) {
+    for i, argument in program.list(list) {
+        printer.out->append([_]String(["; ", "("])[usize(i == 0)])
+        printer->node(program, argument)
+    }
+    if program.list(list).len() > 0 {
+        printer.out->append(")")
+    }
+}
+
+fn (printer: mut Printer)->call(program: Program, id: u32, levels: u32, arguments: u32) {
+    for i in 0..<printer.open.len() {
+        let known: OpenFunction = printer.open[i]
+        if known.id == id {
+            printer.out->append("f${known.number}")
+            printer->arguments(program, arguments)
+            return
+        }
+    }
+    let number: usize = printer.function_count
+    printer.function_count += 1
+    let function: Function = program.functions[usize(id)]
+    let caller: usize = printer.frame
+    let definer: usize = printer.frame_out(levels)
+    printer.frame = definer
+    if function.parameters + function.slots > 0 {
+        printer->enter_frame(definer)
+    }
+    printer.out->append("(def f${number}")
+    for i in 0..<function.parameters {
+        printer.out->append("${[_]String(["; ", "("])[usize(i == 0)]}p${printer.frame}_${i}")
+    }
+    printer.out->append([_]String([")", ""])[usize(function.parameters == 0)])
+    printer.open->push(OpenFunction{ id: id, number: number })
+    printer->join(program, [": ", "; "], [function.body])
+    printer.open->pop()
+    printer.frame = caller
+    printer.out->append("f${number}")
+    printer->arguments(program, arguments)
+    printer.out->append(")")
+}
+
+fn (printer: mut Printer)->pattern(program: Program, id: u32) {
+    let pattern: Pattern = program.patterns[usize(id)]
+    match pattern {
+        Pattern.Variable => printer.out->append("$v${printer.frame}_${pattern.slot}")
+        Pattern.Array => {
+            for i, item in program.list(pattern.items) {
+                printer.out->append([_]String([", ", "["])[usize(i == 0)])
+                printer->pattern(program, item)
+            }
+            printer.out->append("]")
+        }
+        Pattern.Object => {
+            for i, item in program.list(pattern.entries) {
+                if i % 2 == 0 {
+                    printer.out->append([_]String([", ", "{"])[usize(i == 0)])
+                    printer->join(program, ["(", "): "], [item])
+                } else {
+                    printer->pattern(program, item)
+                }
+            }
+            printer.out->append("}")
+        }
+        Pattern.Alternatives => {
+            for i, item in program.list(pattern.items) {
+                printer.out->append([_]String([" ?// ", ""])[usize(i == 0)])
+                printer->pattern(program, item)
+            }
+        }
+    }
+}
+
+fn (printer: mut Printer)->fold(program: Program, word: String, id: u32, has_extract: bool) {
+    let fold: Fold = program.folds[usize(id)]
+    printer->join(program, ["(${word} ", " as "], [fold.source])
+    printer->pattern(program, fold.pattern)
+    if has_extract {
+        printer->join(program, [" (", "; ", "; ", "))"], [fold.initial, fold.update, fold.extract])
+    } else {
+        printer->join(program, [" (", "; ", "))"], [fold.initial, fold.update])
+    }
+}
+
+fn (printer: mut Printer)->node(program: Program, id: u32) {
+    let node: Node = program.nodes[usize(id)]
+    match node {
+        Node.Identity => printer.out->append(".")
+        Node.Empty => printer.out->append("MISPLACED EMPTY")
+        Node.Null => printer.out->append("null")
+        Node.Boolean => printer.out->append("${node.value}")
+        Node.Number => {
+            let text: String = program.numbers[usize(node.text)]
+            if text.starts_with("-") {
+                printer.out->append("(${text})")
+            } else {
+                printer.out->append(text)
+            }
+        }
+        Node.String => printer.out->append("\"${escape(program.strings[usize(node.text)])}\"")
+        Node.Format => printer->print_format(program, node.format)
+        Node.Interpolation => {
+            printer->print_format(program, node.format)
+            printer.out->append(" \"")
+            for i, part in program.list(node.parts) {
+                if i % 2 == 0 {
+                    printer.out->append(escape(program.strings[usize(part)]))
+                } else {
+                    printer->join(program, ["\\(", ")"], [part])
+                }
+            }
+            printer.out->append("\"")
+        }
+        Node.Array => {
+            if node.body == EMPTY {
+                printer.out->append("[]")
+            } else {
+                printer->join(program, ["[", "]"], [node.body])
+            }
+        }
+        Node.Object => {
+            printer.out->append("{")
+            for i, item in program.list(node.entries) {
+                let item_node: Node = program.nodes[usize(item)]
+                match item_node {
+                    Node.SameKey => continue
+                    _ => {}
+                }
+                if i % 2 == 1 {
+                    printer->join(program, [": (", ")"], [item])
+                    continue
+                }
+                if i > 0 {
+                    printer.out->append(", ")
+                }
+                match item_node {
+                    Node.Interpolation => printer->node(program, item)
+                    _ => printer->join(program, ["(", ")"], [item])
+                }
+            }
+            printer.out->append("}")
+        }
+        Node.SameKey => printer.out->append("MISPLACED KEY")
+        Node.Field => {
+            let text: String = "[\"${escape(program.strings[usize(node.name)])}\"]"
+            printer->step(program, node.of, [text], [], node.optional)
+        }
+        Node.Index => printer->step(program, node.of, ["[", "]"], [node.key], node.optional)
+        Node.Slice => {
+            printer->step(program, node.of, ["[", ":", "]"], [node.from, node.to], node.optional)
+        }
+        Node.Iterate => printer->step(program, node.of, ["[]"], [], node.optional)
+        Node.Pipe => printer->join(program, ["(", " | ", ")"], [node.left, node.right])
+        Node.Comma => {
+            for i, item in program.list(node.items) {
+                printer.out->append([_]String([", ", "("])[usize(i == 0)])
+                printer->node(program, item)
+            }
+            printer.out->append(")")
+        }
+        Node.Negate => printer->join(program, ["(-", ")"], [node.of])
+        Node.Binary => {
+            let text: String = " ${node.operator.text()} "
+            printer->join(program, ["(", text, ")"], [node.left, node.right])
+        }
+        Node.And => printer->join(program, ["(", " and ", ")"], [node.left, node.right])
+        Node.Or => printer->join(program, ["(", " or ", ")"], [node.left, node.right])
+        Node.Alternative => printer->join(program, ["(", " // ", ")"], [node.left, node.right])
+        Node.Assign => printer->join(program, ["(", " = ", ")"], [node.path, node.value])
+        Node.Modify => printer->join(program, ["(", " |= ", ")"], [node.path, node.update])
+        Node.Update => {
+            let text: String = " ${node.operator.text()}= "
+            printer->join(program, ["(", text, ")"], [node.path, node.value])
+        }
+        Node.UpdateAlternative => {
+            printer->join(program, ["(", " //= ", ")"], [node.path, node.value])
+        }
+        Node.If => {
+            printer->join(
+                program,
+                ["if ", " then ", " else ", " end"],
+                [node.condition, node.then, node.otherwise],
+            )
+        }
+        Node.Try => {
+            if node.handler == EMPTY {
+                printer->join(program, ["(try (", "))"], [node.body])
+            } else {
+                printer->join(program, ["(try (", ") catch (", "))"], [node.body, node.handler])
+            }
+        }
+        Node.Reduce => printer->fold(program, "reduce", node.fold, false)
+        Node.Foreach => printer->fold(program, "foreach", node.fold, true)
+        Node.Bind => {
+            printer->join(program, ["(", " as "], [node.source])
+            printer->pattern(program, node.pattern)
+            printer->join(program, [" | ", ")"], [node.body])
+        }
+        Node.Label => {
+            printer.out->append("(label $v${printer.frame}_${node.slot}")
+            printer->join(program, [" | ", ")"], [node.body])
+        }
+        Node.Break => {
+            let frame: usize = printer.frame_out(node.levels)
+            printer.out->append("(break $v${frame}_${node.slot})")
+        }
+        Node.Variable => {
+            let frame: usize = printer.frame_out(node.levels)
+            printer.out->append("$v${frame}_${node.slot}")
+        }
+        Node.Parameter => {
+            let frame: usize = printer.frame_out(node.levels)
+            printer.out->append("p${frame}_${node.index}")
+        }
+        Node.Call => printer->call(program, node.function, node.levels, node.arguments)
+        Node.Scope => {
+            let outer: usize = printer.frame
+            printer->enter_frame(outer)
+            printer->node(program, node.body)
+            printer.frame = outer
+        }
+        Node.UnknownFunction => {
+            printer.out->append(program.strings[usize(node.name)])
+            printer->arguments(program, node.arguments)
+        }
+        Node.UnknownVariable => printer.out->append("$${program.strings[usize(node.name)]}")
+        Node.Builtin => printer.out->append("<${node.id}>")
+        Node.Global => printer.out->append("<${node.id}>")
+    }
+}

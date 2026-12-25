@@ -27,7 +27,7 @@ printf '%s\n' '"pear,apple"' | kjq 'split(",") | sort[]'
 Each [release](https://github.com/kovalang-org/kjq/releases) has a `kjq-<version>-<platform>.tar.gz` archive with `kjq.h`, static and shared libraries and a `pkg-config` file. You can link it without installing Kova.
 
 ```sh
-v=0.1.0 p=linux-x86_64   # or linux-arm64, macos-arm64
+v=0.1.1 p=linux-x86_64   # or linux-arm64, macos-arm64
 d=kjq-$v-$p
 curl -fLO https://github.com/kovalang-org/kjq/releases/download/v$v/$d.tar.gz
 curl -fLO https://github.com/kovalang-org/kjq/releases/download/v$v/SHA256SUMS
@@ -73,7 +73,7 @@ cc -std=c11 -I"$d" main.c "$d/libkjq.a" -lm -pthread -o app
 In a Kova v0.2.0 package, add the dependency, save the example as `src/main.kova` and run `kova run`.
 
 ```sh
-kova add https://github.com/kovalang-org/kjq@0.1.0
+kova add https://github.com/kovalang-org/kjq@0.1.1
 ```
 
 ```kova
@@ -171,7 +171,18 @@ The names starting with `zq` and `blood` are queries on JSON files. The others a
 
 ## Compatibility
 
-kjq passes all 879 cases in [jq 1.8.2's `.test` files](https://github.com/jqlang/jq/tree/jq-1.8.2/tests). This count excludes the shell scripts. `utf8test` passes and `shtest` fails. [Known failures](tools/known-failures) lists the exception.
+kjq passes all 879 cases in [jq 1.8.2's `.test` files](https://github.com/jqlang/jq/tree/jq-1.8.2/tests). On the same cases:
+
+| Program | Right results |
+|---|--:|
+| **kjq 0.1.1** | **879** |
+| bjq 0.1.2 | 831 |
+| gojq 0.12.21 | 770 |
+| jaq 3.2.0 | 658 |
+
+A result is right when its values equal those the case expects, or when a filter that jq refuses is refused. Error wording, formatting and exit status don't count. Some of the others' differences from jq are deliberate. Measured on 25 December 2026 with `tools/conformance --values PROGRAM`.
+
+The cases don't include jq's shell scripts: kjq passes `utf8test` and fails `shtest`, which needs jq's bytecode dump and dates in other languages. Beyond jq's tests, some things differ:
 
 - Regular expressions use Kova's linear-time engine. Look-ahead works at the end of a pattern, as in `a(?=b)`. There's no other look-ahead, look-behind or backreference support.
 - Very small numbers can compare differently. For instance, `1e-400 == 0` is true in kjq and false in jq.

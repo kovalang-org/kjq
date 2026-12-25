@@ -8,6 +8,8 @@ that the test expects.
 
 tools/known-failures lists the tests that kjq fails. It may only shrink: a test that fails and isn't listed is an error,
 and so is a listed one that passes, until --update takes it out.
+--values is for a fair count of another program: only the .test files, and only whether the values are right, or a filter
+that jq refuses is refused. Other wording, spacing and exit statuses pass.
 Exit status: 0 as listed, 1 not, 2 can't run.
 """
 
@@ -31,6 +33,7 @@ TESTS = oracle.TESTS.resolve()  # module diagnostics use the real path even thro
 SCRIPTS = "shtest", "utf8test"  # the others only run the .test files
 SECONDS = 10
 WIDTH = 300
+FORM = "other compile message", "other text", "other exit status", "other message"  # failures that --values forgives
 
 
 def values(text):
@@ -111,14 +114,15 @@ def check_script(name):
         return "script stops", "\n".join(["it stops at the first failure; its last lines:", *lines[-12:]])
 
 
-def start_worker(arguments):
-    global program
-    program = arguments
+def start_worker(arguments, only_values):
+    global program, forgiven
+    program, forgiven = arguments, FORM if only_values else ()
     oracle.start_worker()
 
 
 def job(test):
-    return check_script(test) if isinstance(test, str) else check(test)
+    problem = check_script(test) if isinstance(test, str) else check(test)
+    return None if problem and problem[0] in forgiven else problem
 
 
 def label(test):
@@ -131,6 +135,7 @@ def main():
     parser.add_argument("program", nargs="?", default=str(oracle.KJQ),
                         help="the program to test, with any arguments (default: kova-out/release/kjq)")
     parser.add_argument("--no-known", action="store_true", help="for a program that isn't kjq: leave the list alone, count all")
+    parser.add_argument("--values", action="store_true", help="count right values alone, in the .test files; implies --no-known")
     parser.add_argument("--update", action="store_true", help="take the tests that pass out of the list")
     parser.add_argument("--show", type=int, default=10, metavar="N", help="failures to print in full (default: 10)")
     parser.add_argument("--list", action="store_true", help="print a line for every failure, listed ones too")
@@ -138,7 +143,8 @@ def main():
     parser.add_argument("--jobs", type=int, default=4, help="programs to run at once (default: 4)")
     args = parser.parse_args()
     command = oracle.program(args.program)
-    cases = [*oracle.tests(), *SCRIPTS]
+    args.no_known |= args.values
+    cases = [*oracle.tests(), *(() if args.values else SCRIPTS)]
     if args.only:
         cases = [test for test in cases if args.only in (test if isinstance(test, str) else f"{label(test)} {test.filter}")]
         args.show = len(cases)
@@ -150,7 +156,7 @@ def main():
 
     passed, total, kinds = collections.Counter(), collections.Counter(), collections.defaultdict(collections.Counter)
     new, fixed = [], []
-    with multiprocessing.Pool(args.jobs, start_worker, (command,)) as pool:
+    with multiprocessing.Pool(args.jobs, start_worker, (command, args.values)) as pool:
         for test, problem in zip(cases, pool.imap(job, cases, chunksize=4)):
             name = label(test)
             group = name.split(":")[0]

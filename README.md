@@ -109,17 +109,17 @@ Median of three runs on an AMD Ryzen 5 8600G running Linux, 24 December 2026. To
 
 Further right means faster to build and higher means faster to run, both relative to jq (C) on logarithmic scales.
 
-Run speed is the geometric mean across the 38 benchmarks published by the authors of other jq implementations: 30 from [jaq](https://github.com/01mf02/jaq), 5 from zq and 3 from Blood. A wrong answer costs at least as much CPU time as the slowest correct answer. gojq and bjq each hit the 120-second CPU limit once, so their run speeds are upper bounds.
+Run time is the geometric mean across the 38 benchmarks published by the authors of other jq implementations: 30 from [jaq](https://github.com/01mf02/jaq), 5 from zq and 3 from Blood. A wrong answer costs at least as much CPU time as the slowest correct answer. gojq and bjq each hit the 120-second CPU limit once, so their run times are lower bounds.
 
-| Program | Language | Compile time | Run speed | Compile memory | Right / 38 |
+| Program | Language | Compile time | Run time | Compile memory | Right / 38 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **kjq** | Kova | **0.31 s** (1×) | **7.25×** | **114 MB** (1×) | 38 |
-| [jaq](https://github.com/01mf02/jaq) | Rust | 53.0 s (172×) | 2.12× | 428 MB (3.75×) | 38 |
-| [bjq](https://github.com/anomalyco/blood/tree/v0.0.19/apps/bjq) | Blood | 34.4 s (112×) | ≤ 2.07× | 673 MB (5.90×) | 32 |
-| [jq](https://github.com/jqlang/jq) | C | 12.2 s (40×) | 1.00× | 96 MB (0.84×) | 37 |
-| [gojq](https://github.com/itchyny/gojq) | Go | 3.33 s (11×) | ≤ 0.99× | 207 MB (1.82×) | 37 |
+| **kjq** | Kova | **0.31 s** (1×) | **0.050 s** (1×) | **114 MB** (1×) | 38 |
+| [jaq](https://github.com/01mf02/jaq) | Rust | 53.0 s (172×) | 0.172 s (3.43×) | 428 MB (3.75×) | 38 |
+| [bjq](https://github.com/anomalyco/blood/tree/v0.0.19/apps/bjq) | Blood | 34.4 s (112×) | ≥ 0.176 s (3.51×) | 673 MB (5.90×) | 32 |
+| [jq](https://github.com/jqlang/jq) | C | 12.2 s (40×) | 0.365 s (7.25×) | 96 MB (0.84×) | 37 |
+| [gojq](https://github.com/itchyny/gojq) | Go | 3.33 s (11×) | ≥ 0.368 s (7.30×) | 207 MB (1.82×) | 37 |
 
-Compile time is the CPU time of a clean release build, and compile memory the peak of its largest process; in brackets, how many times kjq's. Run speed is jq's CPU time divided by the program's, so higher is faster. jq's `configure` step isn't counted.
+Times are CPU time, and lower is better; in brackets, how many times kjq's. Compile time is a clean release build, and compile memory the peak of its largest process. jq's `configure` step isn't counted.
 
 <details>
 <summary>CPU time of each of the 38 benchmarks, in milliseconds</summary>

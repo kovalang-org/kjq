@@ -1,0 +1,84 @@
+import std
+import std::fs
+import std::testing
+
+// Each line is the arguments, with ` ; ` between, and what they print, a space for each new line.
+// All of it is what jq 1.8.2 prints.
+fn expect_all(lines: String, sim: testing::World) {
+    for line in lines.trim().split("\n") {
+        var parts = List<String>.new()
+        for part in line.split(" => ") {
+            parts->push(part.clone())
+        }
+        var arguments = List<String>.from(["kjq", "-n", "-c"])
+        for argument in parts[0].split(" ; ") {
+            arguments->push(argument.clone())
+        }
+        let before: usize = sim.stdout().len()
+        let status: u8!std::IoError = main(arguments, sim.io())
+        let found: String = sim.stdout()[before..].trim().replace_all("\n", " ")
+        if status.error != null || status != 0 || found != parts[1] {
+            panic("${line}: ${found} ${sim.stderr()}")
+        }
+    }
+}
+
+fn write(file: String, text: String, io: std::Io) !std::IoError {
+    var writer = try fs::FileWriter.open(file, fs::IfExists.Truncate, io)
+    try writer->write(text, io)
+}
+
+test "every way to the environment" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    sim.set_env("A", "b")
+    try write("f.jq", "def f($x): $x; f($ENV.A), env.A", io)
+    try write("m.jq", "def f: $ENV.A; def g: env.A;", io)
+    try write("n.jq", "import \"m\" as m; def h: m::f;", io)
+    expect_all("""
+        $ENV.A => "b"
+        env.A => "b"
+        env == $ENV, $ENV.none, ({$ENV} | .ENV.A) => true null "b"
+        def f(g): g; f(env).A => "b"
+        -f ; f.jq => "b" "b"
+        -L ; . ; import "m" as m; m::f => "b"
+        -L ; . ; import "m" as m; m::g => "b"
+        -L ; . ; include "m"; f => "b"
+        -L ; . ; import "n" as n; n::h => "b"
+        """, sim)
+}
+
+test "the environment in ~/.jq" (sim: testing::World) {
+    sim.set_env("A", "b")
+    sim.set_env("HOME", "/work")
+    try write(".jq", "def f: $ENV.A; def env: \"mine\";", sim.io())
+    expect_all("""
+        f => "b"
+        env => "mine"
+        """, sim)
+}
+
+test "a changed environment is whole again for the next input" (sim: testing::World) {
+    sim.set_env("A", "b")
+    try write("in.json", "1 2 3", sim.io())
+    let filter: String = "$ENV.A, ($ENV | .A += \"c\" | .A), (env | del(.A) | .A)"
+    let status: u8 = try main(["kjq", "-c", filter, "in.json"], sim.io())
+    testing::expect(status == 0)
+    testing::expect(sim.stdout().replace_all("\n", " ") == "\"b\" \"bc\" null ".repeat(3))
+}
+
+test "names that shadow the environment, and those that don't" (sim: testing::World) {
+    sim.set_env("A", "b")
+    try write("d.json", "3", sim.io())
+    expect_all("""
+        --arg ; ENV ; x ; $ENV.A, env.A, $ARGS.named => "b" "b" {"ENV":"x"}
+        --arg ; env ; x ; $env, env.A => "x" "b"
+        1 as $ENV | $ENV, env.A => 1 "b"
+        (1 as $ENV | $ENV), $ENV.A => 1 "b"
+        def f($ENV): $ENV, env.A; f(2) => 2 "b"
+        {"ENV": 3} as {$ENV} | $ENV => 3
+        def env: 7; env, $ENV.A => 7 "b"
+        def env(f): f; env(1), env.A => 1 "b"
+        -L ; . ; import "d" as $ENV; $ENV, env.A => [3] "b"
+        -L ; . ; import "d" as $d; $d, $ENV.A => [3] "b"
+        """, sim)
+}

@@ -77,6 +77,8 @@ pub struct Machine {
     pattern_counts: List<Count>,
     // Whether the program has `input`, `debug` or `stderr`.
     reads_or_prints: bool,
+    /// Whether the program or a library has `$ENV` or `env`.
+    pub reads_environment: bool,
     // The program's constants.
     numbers: List<Value>,
     strings: List<Value>,
@@ -133,6 +135,7 @@ pub fn Machine.new() Machine {
         counts: List<Count>.new(),
         pattern_counts: List<Count>.new(),
         reads_or_prints: false,
+        reads_environment: false,
         numbers: List<Value>.new(),
         strings: List<Value>.new(),
         globals: List<Value>.new(),

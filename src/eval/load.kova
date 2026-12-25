@@ -8,7 +8,7 @@ import std::fs
 import std::path
 
 /// Reads the filter and the libraries it imports. `names` are its variables from outside, without
-/// the `$`; their values are `globals`.
+/// the `$`; their values are `globals`. The first is the environment, which `env` gives too.
 pub fn (m: mut Machine)->load(
     source: String,
     names: []String,
@@ -28,6 +28,15 @@ pub fn (m: mut Machine)->load(
     m->open(Frame{ parent: 0, slots: 0, arguments: 0, is_single: true }, m.program.units[0].slots)
 }
 
+/// Between `load`, which looks at no value of a variable, and the first `start`. Only needed if
+/// `reads_environment`.
+pub fn (m: mut Machine)->set_environment(v: Value) {
+    m.globals[usize(ENVIRONMENT)] = v
+}
+
+// The `id` of its `Node.Global`.
+const ENVIRONMENT: u32 = 0
+
 // A library that has been read, by its path.
 struct Loaded {
     path: String,
@@ -38,7 +47,7 @@ struct Loaded {
 // How many libraries may import each other in a row: each is read inside the one before.
 const MAX_IMPORTS: usize = 200
 
-// The program's constants as values, and how many results its nodes have.
+// The program's constants as values, how many results its nodes have, and what it looks at outside.
 fn (m: mut Machine)->prepare() {
     for i in m.numbers.len()..<m.program.numbers.len() {
         let literal: Value = m.heap->number_from(m.program.numbers[i]) ?? NULL
@@ -58,11 +67,17 @@ fn (m: mut Machine)->prepare() {
     }
     m->count_results()
     m.reads_or_prints = false
+    m.reads_environment = false
     for node in m.program.nodes {
         match node {
             Node.Builtin => {
                 if node.id == INPUT || node.id == DEBUG || node.id == STDERR {
                     m.reads_or_prints = true
+                }
+            }
+            Node.Global => {
+                if node.id == ENVIRONMENT {
+                    m.reads_environment = true
                 }
             }
             _ => {}

@@ -174,7 +174,7 @@ fn (m: mut Machine)->find_builtin(
     // Those that are only another way to write something.
     match name {
         "empty/0" => return Node.Empty
-        "env/0" => return Node.Global{ id: 0 }
+        "env/0" => return Node.Global{ id: ENVIRONMENT }
         "select/1" => {
             return Node.If{
                 condition: m.program.list(arguments)[0],

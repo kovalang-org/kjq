@@ -60,6 +60,9 @@ fn (command: mut Command)->run(io: std::Io) u8 {
         stderr::print("jq: ${count} compile error${ending}\n", io)
         return REFUSED
     }
+    if m.reads_environment {
+        m->set_environment(environment(mut m, io))
+    }
     m.inputs.files->append(options.files.clone())
     m.output = options.output.clone()
     m.inputs.is_raw = options.is_raw_input
@@ -83,7 +86,16 @@ fn real(file: String, io: std::Io) String {
     return found.clone()
 }
 
-// Fills in the variables from outside: `$ENV`, those named by options, and `$ARGS`.
+fn environment(m: mut eval::Machine, io: std::Io) value::Value {
+    var pairs = List<value::Value>.new()
+    for entry in env::all(io).entries() {
+        pairs->push(m->string(entry.key))
+        pairs->push(m->string(entry.value))
+    }
+    return m.heap->object(mut pairs)
+}
+
+// Fills in the variables from outside: `$ENV`, still empty, those named by options, and `$ARGS`.
 fn read_arguments(
     m: mut eval::Machine,
     options: Options,
@@ -91,14 +103,8 @@ fn read_arguments(
     globals: mut List<value::Value>,
     io: std::Io,
 ) !Usage {
-    var environment: value::Value = value::EMPTY_OBJECT
-    for entry in env::all(io).entries() {
-        let name: value::Value = m->string(entry.key)
-        let text: value::Value = m->string(entry.value)
-        environment = m.heap->put(environment, name, text)
-    }
     names->push("ENV")
-    globals->push(environment)
+    globals->push(value::EMPTY_OBJECT)
     // Before the named ones, as no option replaces it.
     names->push("ARGS")
     globals->push(value::NULL)

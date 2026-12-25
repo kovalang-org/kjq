@@ -265,7 +265,7 @@ fn problem_of(e: regex::SyntaxError) String {
             return "target of repeat operator is not specified"
         }
         regex::SyntaxErrorKind.TooManyGroups => {
-            return "more than 32 captures, each $ counting as one"
+            return "more than 32 captures, each $ and (?= counting as one"
         }
         _ => {}
     }
@@ -285,52 +285,69 @@ fn (p: Pattern).search(s: String, is_global: bool, spans: mut List<Span>) {
         }
         return
     }
+    // Where jq goes on.
+    var at: usize = 0
     for m in p.regex.all_groups(s) {
-        p.add(s, m, mut spans)
-        if !is_global && spans.len() > 0 {
-            spans->keep_first(p.groups.names.len())
-            return
+        if m.start >= at {
+            at = p.add(s, m, mut spans)
+            if !is_global && spans.len() > 0 {
+                return
+            }
+        }
+        // What jq finds and std passes over: a match that begins in what this one gave back, and an
+        // empty one that touches it.
+        for at < m.end || (at == m.end && p.can_be_empty) {
+            let next: ?regex::Groups = p.regex.groups_at(s, at)
+            if at == m.end && (next == null || next.end > at) {
+                break
+            }
+            if next == null {
+                at = after(s, at)
+                continue
+            }
+            at = p.add(s, next, mut spans)
+            if !is_global && spans.len() > 0 {
+                return
+            }
         }
     }
 }
 
-// Adds a match, and those right after it that jq finds and std passes over: an empty one that
-// touches it, and what begins at the line feed a `$` stood before.
-fn (p: Pattern).add(s: String, m: regex::Groups, spans: mut List<Span>) {
-    var end: usize = m.end
-    for g in p.groups.ends {
-        if m.numbered(g) != null {
-            end = m.end - 1
-        }
-    }
+// Adds a match, and returns where jq goes on: at its end, a character further if it is empty.
+fn (p: Pattern).add(s: String, m: regex::Groups, spans: mut List<Span>) usize {
+    let end: usize = p.groups.end_of(m, 0)
     if m.start < end || !p.skips_empty {
         for g in p.groups.numbers {
             let group: ?regex::Match = m.numbered(g)
             if group == null {
                 spans->push(NOWHERE)
             } else {
+                // In an empty match jq has every group empty.
+                let limit: usize
+                if m.start < end {
+                    limit = p.groups.end_of(m, g)
+                } else {
+                    limit = end
+                }
                 spans->push(
-                    Span{ from: math::min(group.start, end), to: math::min(group.end, end) },
+                    Span{ from: math::min(group.start, limit), to: math::min(group.end, limit) },
                 )
             }
         }
     }
-    // Where jq goes on. After an empty match that is a character further, as in std.
-    let at: usize
     if m.start < end {
-        at = end
-    } else if end < m.end {
-        at = m.end
-    } else {
-        return
+        return end
     }
-    if at == m.end && !p.can_be_empty {
-        return
+    return after(s, end)
+}
+
+// Where the character at `at` ends; past the end of the text, one further.
+fn after(s: String, at: usize) usize {
+    var next: usize = at + 1
+    for next < s.len() && (s[next] & 0xC0) == 0x80 {
+        next += 1
     }
-    let next: ?regex::Groups = p.regex.groups_at(s, at)
-    if next != null && (next.end == at || at < m.end) {
-        p.add(s, next, mut spans)
-    }
+    return next
 }
 
 // The objects of `match`.
@@ -522,6 +539,27 @@ struct Captures {
     names: List<String>,
     // Those that hold the line feed after a `$`.
     ends: List<usize>,
+    // Those that hold what a lookahead read.
+    aheads: List<usize>,
+}
+
+// Where the group `number` of a match has to end, for what is given back: the line feed after a `$`,
+// and what a lookahead read, but for the groups inside the lookahead.
+fn (g: Captures).end_of(m: regex::Groups, number: usize) usize {
+    var end: usize = m.end
+    for i in g.ends {
+        let group: ?regex::Match = m.numbered(i)
+        if group != null {
+            end = math::min(end, group.start)
+        }
+    }
+    for i in g.aheads {
+        let group: ?regex::Match = m.numbered(i)
+        if group != null && number < i {
+            end = math::min(end, group.start)
+        }
+    }
+    return end
 }
 
 fn (g: mut Captures)->add(name: String) {
@@ -543,6 +581,19 @@ fn (g: mut Captures)->add_named(rest: String) usize!BadPattern {
     return end + 1
 }
 
+struct Open {
+    // Whether it is a lookahead, or an alternative of it ends with one.
+    has_ahead: bool = false,
+    // Whether `x` is on around it.
+    is_extended: bool,
+    // Whether a `$` stands before it.
+    follows_end: bool = false,
+    // How many `$` the pattern has before the alternative that is being read.
+    ends_before: usize = 0,
+}
+
+const AHEAD_INSIDE: String = "(?= before the end of the pattern is not supported"
+
 // Writes a pattern in the syntax of `std::regex`. Most of Oniguruma's, `ONIG_SYNTAX_PERL_NG`, is the
 // same there, or an error; this rewrites what isn't.
 fn translate(source: String, out: mut String) Captures!BadPattern {
@@ -551,8 +602,14 @@ fn translate(source: String, out: mut String) Captures!BadPattern {
         numbers: List<usize>.from([0]),
         names: List<String>.from([""]),
         ends: List<usize>.new(),
+        aheads: List<usize>.new(),
     }
     var is_extended: bool = out.contains("x")
+    // The groups that are open, the pattern itself first.
+    var open: List<Open> = List<Open>.from([Open{ is_extended: is_extended, .. }])
+    // Whether a lookahead has just ended: only the end of an alternative, a group or the pattern can
+    // follow it.
+    var is_ahead = false
     var is_in_class = false
     var at: usize = 0
     for at < source.len() {
@@ -561,6 +618,17 @@ fn translate(source: String, out: mut String) Captures!BadPattern {
         // How much of `rest` this pass reads, and what it becomes, if not itself.
         var len: usize = 1
         var other = ""
+        if is_ahead && !is_in_class {
+            match rest[0] {
+                '|', ')' => {}
+                ' ', '\t', '\n', '\r', 0x0B, 0x0C, '#' => {
+                    if !is_extended {
+                        return bad(AHEAD_INSIDE)
+                    }
+                }
+                _ => return bad(AHEAD_INSIDE)
+            }
+        }
         match rest[0] {
             '\\' => {
                 len = math::min(2, rest.len())
@@ -614,22 +682,74 @@ fn translate(source: String, out: mut String) Captures!BadPattern {
                 }
             }
             '(' => {
+                // What stands after a `$` in the same alternative, or after a group with one.
+                let around: Open = open[open.len() - 1]
+                let ends: usize = groups.ends.len()
+                let follows_end: bool = around.follows_end || ends > around.ends_before
+                if !is_in_class {
+                    open->push(
+                        Open{
+                            is_extended: is_extended,
+                            follows_end: follows_end,
+                            ends_before: ends,
+                            ..
+                        },
+                    )
+                }
                 if is_in_class {
                     // A bracket is itself there.
                 } else if next != '?' {
                     groups->add("")
+                } else if rest.starts_with("(?=") {
+                    // std can't look ahead: it reads on, in a group that `add` gives back.
+                    if follows_end {
+                        // The `$` may have taken the line feed to look at.
+                        return bad("(?= after $ is not supported")
+                    }
+                    len = 3
+                    other = "("
+                    groups.count += 1
+                    groups.aheads->push(groups.count)
+                    open[open.len() - 1].has_ahead = true
                 } else if rest.starts_with("(?<") && rest.get(3) != '=' && rest.get(3) != '!' {
                     len = try groups->add_named(rest)
                     other = "("
                 } else if rest.get(2) == 'P' {
                     return bad("undefined group option")
                 } else {
+                    len = 2
+                    var is_on = true
                     for c in rest[2..].bytes() {
-                        if !ascii::is_letter(c) {
+                        if c == '-' {
+                            is_on = false
+                        } else if c == 'x' {
+                            is_extended = is_on
+                        } else if !ascii::is_letter(c) {
                             break
                         }
-                        is_extended = is_extended || c == 'x'
+                        len += 1
                     }
+                    if rest.get(len) == ')' {
+                        // `(?x)` is no group: it holds until the one around it ends.
+                        len += 1
+                        open->keep_first(open.len() - 1)
+                    }
+                }
+            }
+            '|' => {
+                if !is_in_class {
+                    let last: usize = open.len() - 1
+                    open[last].has_ahead = open[last].has_ahead || is_ahead
+                    open[last].ends_before = groups.ends.len()
+                    is_ahead = false
+                }
+            }
+            ')' => {
+                // One too many is an error of std's.
+                if !is_in_class && open.len() > 1 {
+                    is_ahead = open[open.len() - 1].has_ahead || is_ahead
+                    is_extended = open[open.len() - 1].is_extended
+                    open->keep_first(open.len() - 1)
                 }
             }
             _ => {}

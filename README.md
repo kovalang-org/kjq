@@ -2,7 +2,7 @@
 
 **jq in pure Kova, 7x faster than the original, with a C ABI.**
 
-Filters JSON with the jq language, and passes 878 of the 879 cases in jq's `.test` files. The command reads one value at a time by default, so a file of JSON records needn't fit in memory. From C, compile a filter once and reuse it.
+Filters JSON with the jq language, and passes all 879 cases in jq's `.test` files. The command reads one value at a time by default, so a file of JSON records needn't fit in memory. From C, compile a filter once and reuse it.
 
 ## Quick Start
 
@@ -171,9 +171,9 @@ The names starting with `zq` and `blood` are queries on JSON files. The others a
 
 ## Compatibility
 
-kjq passes 878 of the 879 cases in [jq 1.8.2's `.test` files](https://github.com/jqlang/jq/tree/jq-1.8.2/tests). This count excludes the shell scripts. `utf8test` passes and `shtest` fails. [Known failures](tools/known-failures) lists the exceptions.
+kjq passes all 879 cases in [jq 1.8.2's `.test` files](https://github.com/jqlang/jq/tree/jq-1.8.2/tests). This count excludes the shell scripts. `utf8test` passes and `shtest` fails. [Known failures](tools/known-failures) lists the exception.
 
-- Regular expressions use Kova's linear-time engine. There's no look-behind, look-ahead or backreference support.
+- Regular expressions use Kova's linear-time engine. Look-ahead works at the end of a pattern, as in `a(?=b)`. There's no other look-ahead, look-behind or backreference support.
 - Very small numbers can compare differently. For instance, `1e-400 == 0` is true in kjq and false in jq.
 - The command supports local time and deep recursion, but not every date format or nesting depth that jq accepts. [PORTING.md](PORTING.md) also covers maths, malformed input, filter semantics and diagnostics.
 

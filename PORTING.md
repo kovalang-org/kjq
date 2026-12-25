@@ -51,16 +51,16 @@ jq leaves dates to the C library. kjq has the fields and results that filters us
 
 jq searches with Oniguruma, which goes back and tries again; kjq with `std::regex`, whose time is linear in the text. What needs going back is an error, and so is what filters hardly use. "… is not supported" names it:
 
-- Lookahead and lookbehind, back references, atomic groups and possessive repeats (`a++`), conditions, calls of groups, `\G`, `\K`, `\X`.
+- Lookahead with more of the pattern after it (`(?=a)b`, `(?:a(?=b))+`; at the end of the pattern or of an alternative that ends it, `a(?=b)|c`, it works), any lookahead after a `$` or `\Z` (`a$(?=\n)`), negative lookahead and lookbehind, back references, atomic groups and possessive repeats (`a++`), conditions, calls of groups, `\G`, `\K`, `\X`.
 - `(?'name'…)`, `(?#…)`, `\N`, `\O`, `\c`, `\o{…}`, a backslash before a letter without a meaning, a repeat of a repeat without a group between (`a**`), `{,3}`, `[[:^alpha:]]`, and POSIX names as properties (`\p{Alpha}`).
-- More than 32 captures, each `$` counting as one, and a pattern too large once its counted repeats are written out.
+- More than 32 captures, each `$` and `(?=` counting as one, and a pattern too large once its counted repeats are written out.
 - The flag `l` is no valid modifier: `std::regex` has no search for the longest match.
 
 What gives another result:
 
 - After an empty match jq goes on by one byte, and finds it again inside a character of several: `"é" | gsub(""; "-")` is `-é--`. Here it is `-é-`.
 - `\xE9` is the character U+00E9, not a byte: `\xC3\xA9` is two characters.
-- `$` and `\Z` match before a line feed at the end, but nothing in the pattern after them can then match that line feed (`$\n`).
+- `$` and `\Z` match before a line feed at the end, but what follows them in the pattern is then tried after that line feed: `$\n` doesn't match it, and `$\B` looks at what is beside its end.
 - The flag `n` skips empty matches. Where a pattern can match nothing or something and prefers nothing (`a??`, `|a`), jq then takes the something.
 - In a repeat that can go round without matching anything, a capture keeps the text of its last round that did; jq may give the empty one after it.
 - `^` under `(?m)` also matches after a line feed that ends the text.

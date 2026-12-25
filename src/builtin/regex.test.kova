@@ -70,7 +70,17 @@ test "what std::regex has not" {
     var h = value::Heap.new()
     let input: value::Value = h->string("aa")
     for pattern in [
-        "(?=a)",
+        "(?=a)a",
+        "(?=a)*",
+        "((?=a)|b)a",
+        "(?=a)(?=a)",
+        "(?x:a)(?=a) ",
+        "(?x)(?-x:a(?=a) )",
+        "a$(?=\\n)",
+        "(a|b\\Z)(?=\\n)",
+        "a$(?:b|(?=\\n))",
+        "(?=a$(?=\\n))",
+        "(?!a)",
         "(?<!a)",
         "(?>a)",
         "a*+",

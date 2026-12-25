@@ -1,6 +1,6 @@
 # kjq
 
-**jq in pure Kova, 7x faster than the original, with a C ABI.**
+**jq in pure Kova, 7x faster than the original on 38 public benchmarks, with a C ABI.**
 
 Filters JSON with the jq language, and passes all 879 cases in jq's `.test` files. The command reads one value at a time by default, so a file of JSON records needn't fit in memory. From C, compile a filter once and reuse it.
 
@@ -109,9 +109,9 @@ Median of three runs on an AMD Ryzen 5 8600G running Linux, 24 December 2026. To
 
 Further right means faster to build and higher means faster to run, both relative to jq (C) on logarithmic scales.
 
-Run time is the geometric mean across the 38 benchmarks published by the authors of other jq implementations: 30 from [jaq](https://github.com/01mf02/jaq), 5 from zq and 3 from Blood. A wrong answer costs at least as much CPU time as the slowest correct answer. gojq and bjq each hit the 120-second CPU limit once, so their run times are lower bounds.
+Run time is the geometric mean across the 38 benchmarks published by the authors of other jq implementations: 30 from [jaq](https://github.com/01mf02/jaq), 5 from zq and 3 from Blood. gojq and bjq each hit the 120-second CPU limit once, so their run times are lower bounds.
 
-| Program | Language | Compile time | Run time | Compile memory | Right / 38 |
+| Program | Language | Compile time | Run time[^wrong] | Compile memory | Correct / 38 |
 | --- | --- | ---: | ---: | ---: | ---: |
 | **kjq** | Kova | **0.31 s** (1×) | **0.050 s** (1×) | **114 MB** (1×) | 38 |
 | [jaq](https://github.com/01mf02/jaq) | Rust | 53.0 s (172×) | 0.172 s (3.43×) | 428 MB (3.75×) | 38 |
@@ -120,6 +120,8 @@ Run time is the geometric mean across the 38 benchmarks published by the authors
 | [gojq](https://github.com/itchyny/gojq) | Go | 3.33 s (11×) | ≥ 0.368 s (7.30×) | 207 MB (1.82×) | 37 |
 
 Times are CPU time, and lower is better; in brackets, how many times kjq's. Compile time is a clean release build, and compile memory the peak of its largest process. jq's `configure` step isn't counted.
+
+[^wrong]: A wrong answer counts as the slowest correct time for that test, so skipping hard tests doesn't help. If we only count the 31 tests everyone gets right, kjq is still the fastest: 2.6× faster than bjq and 7× faster than jq.
 
 <details>
 <summary>CPU time of each of the 38 benchmarks, in milliseconds</summary>

@@ -50,14 +50,6 @@ cc -std=c11 -Wall -Wextra -Werror -Wno-unused-function -I"$out" "$work/example.c
 block python | sed "s/libkjq\\.so/libkjq.$ext/" > "$work/example.py"
 printf 'ann\nbob\nCannot index number with string ("age")\n' | diff - <(python3 "$work/example.py")
 
-# On macOS errno is in a thread's pthread_t, whose memory a new thread takes over from one that has ended. TSan isn't
-# told, and calls the two threads' uses of errno a race. Kova 0.2.0 saves errno in kova_stack_find, which touches
-# nothing that threads share; only reports with that function itself on top are dropped.
-if [[ $(uname) == Darwin ]]; then
-  echo 'race_top:^kova_stack_find$' > "$work/suppressions"
-  export TSAN_OPTIONS="suppressions=$work/suppressions print_suppressions=0"
-fi
-
 for sanitizer in address,undefined thread; do
   echo "sanitizer: $sanitizer"
   case $sanitizer in thread) flag=--sanitize=thread out=kova-out/dev-sanitize-thread ;; *) flag=--sanitize out=kova-out/dev-sanitize ;; esac

@@ -1,6 +1,6 @@
 # kjq
 
-**jq in pure Kova, 7x faster than the original on 38 public benchmarks, with a C ABI.**
+**jq in pure Kova, 7.4x faster than jq on 38 public benchmarks, with a C ABI.**
 
 Filters JSON with the jq language, and passes all 879 cases in jq's `.test` files. The command reads one value at a time by default, so a file of JSON records needn't fit in memory. From C, compile a filter once and reuse it.
 
@@ -27,7 +27,7 @@ printf '%s\n' '"pear,apple"' | kjq 'split(",") | sort[]'
 Each [release](https://github.com/kovalang-org/kjq/releases) has a `kjq-<version>-<platform>.tar.gz` archive with `kjq.h`, static and shared libraries and a `pkg-config` file. You can link it without installing Kova.
 
 ```sh
-v=0.1.1 p=linux-x86_64   # or linux-arm64, macos-arm64
+v=0.2.0 p=linux-x86_64   # or linux-arm64, macos-arm64
 d=kjq-$v-$p
 curl -fLO https://github.com/kovalang-org/kjq/releases/download/v$v/$d.tar.gz
 curl -fLO https://github.com/kovalang-org/kjq/releases/download/v$v/SHA256SUMS
@@ -70,10 +70,10 @@ cc -std=c11 -I"$d" main.c "$d/libkjq.a" -lm -pthread -o app
 
 ### From Kova
 
-In a Kova v0.2.0 package, add the dependency, save the example as `src/main.kova` and run `kova run`.
+In a Kova v0.3.0 package, add the dependency, save the example as `src/main.kova` and run `kova run`.
 
 ```sh
-kova add https://github.com/kovalang-org/kjq@0.1.1
+kova add https://github.com/kovalang-org/kjq@0.2.0
 ```
 
 ```kova
@@ -98,76 +98,76 @@ fn main(io: std::Io) u8 {
 
 ## Benchmarks
 
-Median of three runs on an AMD Ryzen 5 8600G running Linux, 24 December 2026. To run them yourself, use [`bench/build_vs_run`](https://github.com/kovalang-org/kova/tree/main/bench/build_vs_run) in the Kova repository.
+kjq 0.2.0 with Kova 0.3.0, 27 December 2026. Median of three measurements on an AMD Ryzen 5 8600G running Linux. Wall time with 4 CPUs allowed for builds and 1 CPU for runs. To run them yourself, use [`bench/build_vs_run`](https://github.com/kovalang-org/kova/tree/main/bench/build_vs_run) in the Kova repository.
 
 <p align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/pareto-dark.svg">
-  <img src="docs/pareto-light.svg" width="640" alt="Release build and run speeds relative to jq. Figures in the table below.">
+  <img src="docs/pareto-light.svg" width="640" alt="Release build and run speeds by wall time (4 CPUs to build, 1 CPU to run) relative to jq. Figures in the table below.">
 </picture>
 </p>
 
 Further right means faster to build and higher means faster to run, both relative to jq (C) on logarithmic scales.
 
-Run time is the geometric mean across the 38 benchmarks published by the authors of other jq implementations: 30 from [jaq](https://github.com/01mf02/jaq), 5 from zq and 3 from Blood. gojq and bjq each hit the 120-second CPU limit once, so their run times are lower bounds.
+Run time is the geometric mean across the 38 benchmarks published by the authors of other jq implementations: 30 from [jaq](https://github.com/01mf02/jaq), 5 from zq and 3 from Blood. gojq and bjq each hit the CPU limit (120 seconds) once, so their run times are lower bounds.
 
-| Program | Language | Compile time | Run time[^wrong] | Compile memory | Correct / 38 |
+| Program | Language | Build wall time | Run wall time[^wrong] | Compile memory | Correct / 38 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **kjq** | Kova | **0.31 s** (1×) | **0.050 s** (1×) | **114 MB** (1×) | 38 |
-| [jaq](https://github.com/01mf02/jaq) | Rust | 53.0 s (172×) | 0.172 s (3.43×) | 428 MB (3.75×) | 38 |
-| [bjq](https://github.com/anomalyco/blood/tree/v0.0.19/apps/bjq) | Blood | 34.4 s (112×) | ≥ 0.176 s (3.51×) | 673 MB (5.90×) | 32 |
-| [jq](https://github.com/jqlang/jq) | C | 12.2 s (40×) | 0.365 s (7.25×) | 96 MB (0.84×) | 37 |
-| [gojq](https://github.com/itchyny/gojq) | Go | 3.33 s (11×) | ≥ 0.368 s (7.30×) | 207 MB (1.82×) | 37 |
+| **kjq** | Kova | **0.185 s** (1×) | **0.0496 s** (1×) | 146 MB (1×) | 38 |
+| [jaq](https://github.com/01mf02/jaq) | Rust | 23.7 s (128×) | 0.174 s (3.51×) | 431 MB (2.94×) | 38 |
+| [bjq](https://github.com/anomalyco/blood/tree/v0.0.19/apps/bjq) | Blood | 16.1 s (87.1×) | ≥ 0.180 s (3.62×) | 669 MB (4.57×) | 32 |
+| [jq](https://github.com/jqlang/jq) | C | 12.2 s (65.8×) | 0.369 s (7.44×) | **96 MB** (0.658×) | 37 |
+| [gojq](https://github.com/itchyny/gojq) | Go | 1.06 s (5.73×) | ≥ 0.372 s (7.5×) | 217 MB (1.49×) | 37 |
 
-Times are CPU time, and lower is better; in brackets, how many times kjq's. Compile time is a clean release build, and compile memory the peak of its largest process. jq's `configure` step isn't counted.
+Lower is better; in brackets, how many times kjq's. Compile time is a clean release build, and compile memory the peak of its largest process. jq's `configure` step isn't counted.
 
-[^wrong]: A wrong answer counts as the slowest correct time for that test, so skipping hard tests doesn't help. If we only count the 31 tests everyone gets right, kjq is still the fastest: 2.6× faster than bjq and 7× faster than jq.
+[^wrong]: A wrong answer costs at least as much wall time as the slowest correct answer for that test, so skipping hard tests doesn't help. If we only count the 31 tests everyone gets right, kjq is still the fastest: 2.7× faster than bjq and 7.2× faster than jq.
 
 <details>
-<summary>CPU time of each of the 38 benchmarks, in milliseconds</summary>
+<summary>Wall time of each of the 38 benchmarks, in milliseconds</summary>
 
 The names starting with `zq` and `blood` are queries on JSON files. The others are from jaq.
 
 | Test | kjq | jaq | bjq | jq | gojq |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `empty` | **116** | 483 | 222 | 605 | 570 |
-| `bf-fib` | **79** | 328 | 358 | 560 | 321 |
-| `defs` | **19** | 28 | 33 | failed | 402 |
-| `upto` | **1** | 5 | failed | 351 | 124 |
-| `reduce-update` | **4** | 8 | 175 | 753 | 556 |
-| `reverse` | **15** | 26 | 79 | 362 | 177 |
-| `sort` | 95 | **79** | 178 | 407 | 341 |
-| `group-by` | **152** | 217 | 453 | 1,483 | 805 |
-| `min-max` | **23** | 120 | 111 | 177 | 192 |
-| `add` | **113** | 332 | 401 | 411 | 386 |
-| `kv` | **35** | 77 | 54 | 105 | 100 |
-| `kv-update` | **44** | 94 | 68 | 284 | 221 |
-| `kv-entries` | **66** | 367 | 112 | 609 | 528 |
-| `ex-implode` | **87** | 456 | failed | 632 | 388 |
-| `reduce` | **184** | 505 | >120,000 | 479 | >120,000 |
-| `try-catch` | **73** | 204 | 194 | 176 | 218 |
-| `repeat` | **61** | 141 | failed | 437 | 399 |
-| `from` | **73** | 243 | failed | 476 | 366 |
-| `last` | **15** | 20 | 32 | 91 | 85 |
-| `pyramid` | 321 | 249 | failed | **229** | 369 |
-| `tree-contains` | 108 | **60** | 5,673 | 485 | 148 |
-| `tree-flatten` | **2** | 517 | 70 | 194 | 9 |
-| `tree-update` | **128** | 292 | 450 | 567 | 501 |
-| `tree-paths` | **65** | 104 | 374 | 195 | 398 |
-| `to-fromjson` | **6** | 42 | 9 | 242 | 35 |
-| `ack` | **83** | 402 | 359 | 317 | 345 |
-| `range-prop` | **53** | 252 | 108 | 153 | 124 |
-| `cumsum` | **61** | 189 | 215 | 201 | 338 |
-| `cumsum-xy` | **88** | 282 | 312 | 293 | 477 |
-| `str-slice` | 97 | 101 | 196 | 378 | **87** |
-| `zq-tiny` | **23** | 103 | 44 | 119 | 117 |
-| `zq-id` | 159 | 1,258 | **81** | 995 | 3,072 |
-| `zq-complex` | **589** | 6,196 | 993 | 2,640 | 4,422 |
-| `zq-select` | 217 | 1,380 | **85** | 1,120 | 2,743 |
-| `zq-select-wide` | 153 | 812 | **76** | 1,210 | 1,739 |
-| `blood-levels` | 21 | 181 | **17** | 161 | 431 |
-| `blood-select` | 31 | 225 | **19** | 188 | 407 |
-| `blood-array` | 35 | 194 | **16** | 275 | 423 |
+| `empty` | **154** | 557 | 248 | 629 | 610 |
+| `bf-fib` | **80** | 330 | 364 | 571 | 331 |
+| `defs` | **17** | 28 | 34 | failed | 414 |
+| `upto` | **2** | 5 | failed | 351 | 123 |
+| `reduce-update` | **4** | 8 | 178 | 750 | 569 |
+| `reverse` | **13** | 27 | 82 | 365 | 188 |
+| `sort` | 93 | **82** | 176 | 410 | 347 |
+| `group-by` | **147** | 217 | 461 | 1,480 | 826 |
+| `min-max` | **21** | 119 | 111 | 181 | 193 |
+| `add` | **102** | 335 | 408 | 414 | 393 |
+| `kv` | **33** | 76 | 54 | 102 | 103 |
+| `kv-update` | **40** | 97 | 64 | 287 | 227 |
+| `kv-entries` | **68** | 372 | 122 | 622 | 543 |
+| `ex-implode` | **87** | 450 | failed | 632 | 389 |
+| `reduce` | **181** | 510 | >120,000 | 482 | >120,000 |
+| `try-catch` | **68** | 195 | 191 | 180 | 233 |
+| `repeat` | **62** | 142 | failed | 440 | 375 |
+| `from` | **73** | 236 | failed | 479 | 369 |
+| `last` | **14** | 20 | 31 | 91 | 87 |
+| `pyramid` | 313 | 244 | failed | **236** | 374 |
+| `tree-contains` | 105 | **62** | 5,664 | 479 | 152 |
+| `tree-flatten` | **2** | 508 | 69 | 192 | 9 |
+| `tree-update` | **124** | 293 | 441 | 577 | 508 |
+| `tree-paths` | **60** | 108 | 382 | 198 | 377 |
+| `to-fromjson` | **6** | 42 | 9 | 239 | 35 |
+| `ack` | **83** | 396 | 340 | 323 | 350 |
+| `range-prop` | **53** | 253 | 111 | 157 | 126 |
+| `cumsum` | **61** | 187 | 230 | 202 | 344 |
+| `cumsum-xy` | **88** | 286 | 320 | 294 | 477 |
+| `str-slice` | 95 | 103 | 196 | 416 | **86** |
+| `zq-tiny` | **31** | 111 | 49 | 127 | 128 |
+| `zq-id` | 147 | 1,284 | **82** | 1,002 | 3,089 |
+| `zq-complex` | **564** | 6,152 | 992 | 2,628 | 4,370 |
+| `zq-select` | 203 | 1,402 | **88** | 1,106 | 2,731 |
+| `zq-select-wide` | 150 | 789 | **78** | 1,244 | 1,738 |
+| `blood-levels` | 20 | 182 | **18** | 158 | 434 |
+| `blood-select` | 30 | 229 | **19** | 192 | 394 |
+| `blood-array` | 35 | 203 | **17** | 277 | 421 |
 
 </details>
 
@@ -206,10 +206,10 @@ Found a bug? Open an issue with the version, your platform, the smallest input t
 
 ### Build From Source
 
-You need a C compiler and [Kova](https://github.com/kovalang-org/kova) v0.2.0. From the repository root:
+You need a C compiler and [Kova](https://github.com/kovalang-org/kova) v0.3.0. From the repository root:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/kovalang-org/kova/main/install.sh | KOVA_VERSION=0.2.0 sh
+curl -fsSL https://raw.githubusercontent.com/kovalang-org/kova/v0.3.0/install.sh | KOVA_VERSION=0.3.0 sh
 tools/kova build --release
 tools/kova test --release
 ```

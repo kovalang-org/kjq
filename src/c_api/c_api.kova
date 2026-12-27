@@ -12,31 +12,31 @@ import std::stack
 // Options: the bits of `options` in `kjq_new`, joined with `|`. With 0 a result is on one line, as
 // after `jq -c`.
 // Results on several lines, indented by two spaces, as jq writes them without `-c`.
-export const KJQ_OPTION_PRETTY: u64 = 1 << 0
-export const KJQ_OPTION_SORT_KEYS: u64 = 1 << 1
+export c const KJQ_OPTION_PRETTY: u64 = 1 << 0
+export c const KJQ_OPTION_SORT_KEYS: u64 = 1 << 1
 // Characters past ASCII as `\u` escapes.
-export const KJQ_OPTION_ASCII: u64 = 1 << 2
+export c const KJQ_OPTION_ASCII: u64 = 1 << 2
 // A result that is a string comes as its text, without quotes and escapes.
-export const KJQ_OPTION_RAW_STRINGS: u64 = 1 << 3
+export c const KJQ_OPTION_RAW_STRINGS: u64 = 1 << 3
 // The filter gets all values of the input at once, in one array.
-export const KJQ_OPTION_SLURP: u64 = 1 << 4
+export c const KJQ_OPTION_SLURP: u64 = 1 << 4
 // The filter runs once, on `null`; `input` and `inputs` read the values.
-export const KJQ_OPTION_NULL_INPUT: u64 = 1 << 5
+export c const KJQ_OPTION_NULL_INPUT: u64 = 1 << 5
 
 const ALL_OPTIONS: u64 = (1 << 6) - 1
 
 // `kjq_next` has no more results. The others are errors, whose message is what `kjq_text` gives.
-export const KJQ_END: i32 = -1
+export c const KJQ_END: i32 = -1
 // The filter doesn't compile.
-export const KJQ_ERROR_FILTER: i32 = -2
+export c const KJQ_ERROR_FILTER: i32 = -2
 // The text isn't JSON.
-export const KJQ_ERROR_JSON: i32 = -3
+export c const KJQ_ERROR_JSON: i32 = -3
 // The filter ended in an error. The message is its value: as it is if it is a string, else as JSON.
-export const KJQ_ERROR_RAISED: i32 = -4
+export c const KJQ_ERROR_RAISED: i32 = -4
 // The filter called `halt_error`. The message is as above.
-export const KJQ_ERROR_HALTED: i32 = -5
+export c const KJQ_ERROR_HALTED: i32 = -5
 // The text has 4 GiB or more.
-export const KJQ_ERROR_TOO_LARGE: i32 = -6
+export c const KJQ_ERROR_TOO_LARGE: i32 = -6
 
 struct Variable {
     name: String,
@@ -68,7 +68,7 @@ struct Failure {
 // thread at a time may use a filter; threads with one each need no lock. NULL where a comment doesn't
 // allow it ends the process with a message, except as a text of length 0.
 // Returns NULL if `options` has a bit that this version doesn't know.
-export fn kjq_new(options: u64, io: std::Io) ?Kjq {
+export c fn kjq_new(options: u64, io: std::Io) ?Kjq {
     if (options & ~ALL_OPTIONS) != 0 {
         return null
     }
@@ -83,11 +83,11 @@ export fn kjq_new(options: u64, io: std::Io) ?Kjq {
     return q
 }
 
-export fn kjq_free(q: own ?Kjq) {}
+export c fn kjq_free(q: own ?Kjq) {}
 
 // Gives `$name` a value, for the filters compiled from then on. `name` is without the `$`. `$ENV` is
 // an empty object unless it is set here. Returns 0, KJQ_ERROR_JSON or KJQ_ERROR_TOO_LARGE.
-export fn kjq_set(q: mut Kjq, name: String, json: String) i32 {
+export c fn kjq_set(q: mut Kjq, name: String, json: String) i32 {
     q.message = null
     if name.len() > MAX_TEXT || json.len() > MAX_TEXT {
         return q->refuse_size()
@@ -113,7 +113,7 @@ export fn kjq_set(q: mut Kjq, name: String, json: String) i32 {
 // `import` is refused, and `debug` and `stderr` print nothing.
 // Returns 0, KJQ_ERROR_FILTER or KJQ_ERROR_TOO_LARGE. After an error the filter and the input are as
 // before.
-export fn kjq_compile(q: mut Kjq, filter: String, io: std::Io) i32 {
+export c fn kjq_compile(q: mut Kjq, filter: String, io: std::Io) i32 {
     q.message = null
     if filter.len() > MAX_TEXT {
         return q->refuse_size()
@@ -128,7 +128,7 @@ export fn kjq_compile(q: mut Kjq, filter: String, io: std::Io) i32 {
 // Takes the JSON values in `json`, any number of them, as the input, in place of what is left of the
 // last. Keeps a copy and reads nothing yet: an error in it comes when `kjq_next` gets there. Returns 0
 // or KJQ_ERROR_TOO_LARGE.
-export fn kjq_input(q: mut Kjq, json: String) i32 {
+export c fn kjq_input(q: mut Kjq, json: String) i32 {
     q->clear()
     if json.len() > MAX_TEXT {
         return q->refuse_size()
@@ -151,7 +151,7 @@ fn (q: mut Kjq)->refuse_size() i32 {
 // value of the input are all made at the first of them, so a filter that never ends never returns:
 // `kjq_run` can stop one. After KJQ_ERROR_RAISED the results for the next value follow, after the
 // other errors KJQ_END.
-export fn kjq_next(q: mut Kjq, io: std::Io) i64 {
+export c fn kjq_next(q: mut Kjq, io: std::Io) i64 {
     q.message = null
     if !q.has_waiting() && !q.is_done {
         q->run_on_stack(io)
@@ -177,9 +177,9 @@ export fn kjq_next(q: mut Kjq, io: std::Io) i64 {
 // `on_result` may not use `q`, nor leave by `longjmp` or an exception. It may be called on another
 // thread, while this one waits: where the filter needs more stack than this thread has.
 // Returns 0, or what `on_result` returned to stop.
-export fn kjq_run(
+export c fn kjq_run(
     q: mut Kjq,
-    on_result: export fn(?AnyPtr, i32, String) i32,
+    on_result: c fn(?AnyPtr, i32, String) i32,
     ctx: ?AnyPtr,
     io: std::Io,
 ) i32 {
@@ -210,7 +210,7 @@ export fn kjq_run(
 // Copies the result that `kjq_next` moved on to, or the message of the error that the last call
 // returned, into `buf`: as much of it as `buf_size` bytes hold, without a NUL at the end. Returns the
 // length of the whole. `buf` may be NULL if `buf_size` is 0.
-export fn kjq_text(q: Kjq, buf: ?AnyPtr, buf_size: usize) usize {
+export c fn kjq_text(q: Kjq, buf: ?AnyPtr, buf_size: usize) usize {
     let text: String = q.text()
     let n: usize = math::min(text.len(), buf_size)
     ptr::copy(buf, text.bytes()[0..<n])

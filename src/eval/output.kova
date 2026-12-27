@@ -63,7 +63,7 @@ pub fn (m: mut Machine)->print(v: Value, io: std::Io) !Stop {
 /// A program in C that wants each result when it is made. `emit` can call it on any stack: one at a time.
 pub struct Host implements std::AnyThread {
     /// Takes `ctx`, 0 or the code of an error, and the text. Returns 0 to go on.
-    pub on_result: export fn(?AnyPtr, i32, String) i32,
+    pub on_result: c fn(?AnyPtr, i32, String) i32,
     pub ctx: ?AnyPtr,
     /// What it returned last.
     pub answer: i32 = 0,

@@ -2,6 +2,7 @@ import kjq::builtin
 import kjq::kind
 import kjq::value
 import std
+import std::math
 import std::stderr
 import std::time
 
@@ -131,10 +132,103 @@ fn (m: mut Machine)->call_native(
     return result
 }
 
+enum NumericKey {
+    Arithmetic {
+        last: u32,
+    },
+    Leaf {
+        source: Source,
+    },
+}
+
+fn (m: mut Machine)->numeric_key(plan: NumericKey, item: Value) ?f64 {
+    match plan {
+        NumericKey.Arithmetic => {
+            if item.kind == kind::NUMBER {
+                let x: ?f64 = on_number(m.span(plan.last), m.heap, item)
+                if x != null {
+                    return x
+                }
+            }
+            let key: Value!Stop = m->calculate(plan.last, item, true)
+            if key.error == null {
+                return m.heap.number(key)
+            }
+        }
+        NumericKey.Leaf => {
+            let key: Value!Stop = m->read_scalar(plan.source, item, true)
+            if key.error == null {
+                return builtin::exact_number(m.heap, key)
+            }
+        }
+    }
+    return null
+}
+
+// Only prepared arithmetic and its leaf sources can be probed. Neither
+// publishes values or errors, so a miss can restart at the first item.
+fn (m: mut Machine)->numeric_order(id: u32, f: u32, input: Value) ?Value!Stop {
+    let node: Node = m.program.nodes[usize(f)]
+    let plan: NumericKey
+    match node {
+        Node.Scalar => plan = NumericKey.Arithmetic{ last: node.last }
+        _ => {
+            let source: ?Source = m.source(f, false)
+            if source == null {
+                return null
+            }
+            plan = NumericKey.Leaf{ source: source }
+        }
+    }
+    let output: builtin::Output
+    match id {
+        SORT_BY => output = builtin::Output.Sorted
+        GROUP_BY => output = builtin::Output.Groups
+        UNIQUE_BY => output = builtin::Output.Unique
+        MIN_BY, MAX_BY => {
+            // Comparing exact doubles cannot fail. Keep only the position:
+            // the first minimum wins, but the last maximum does.
+            var best: f64 = 0.0
+            var winner: usize = 0
+            for i in 0..<input.len() {
+                let x: ?f64 = m->numeric_key(plan, m.heap.item(input, i))
+                if x == null || math::is_nan(x) {
+                    return null
+                }
+                if i == 0 || (x < best) == (id == MIN_BY) {
+                    best = x
+                    winner = i
+                }
+            }
+            return m.heap.item(input, winner)
+        }
+        _ => panic("unknown built-in")
+    }
+    var order = builtin::NumericOrder.new()
+    for i in 0..<input.len() {
+        let x: ?f64 = m->numeric_key(plan, m.heap.item(input, i))
+        if x == null || math::is_nan(x) {
+            return null
+        }
+        order->push(x)
+    }
+    let result: Value!builtin::Raised = (own order).emit(mut m.heap, input, output)
+    if result.error != null {
+        return m->fail(result.error)
+    }
+    return result
+}
+
 // As map([f]), but one scalar key per item sorts just as well without the singleton arrays.
 fn (m: mut Machine)->order_by(id: u32, f: u32, frame: u32, input: Value, io: std::Io) Value!Stop {
     if !input.is_container() {
         return m->fail(builtin::not_iterable(mut m.heap, input))
+    }
+    if input.kind == kind::ARRAY {
+        let ordered: ?Value = try m->numeric_order(id, f, input)
+        if ordered != null {
+            return ordered
+        }
     }
     let start: usize = m.heap.start_array()
     var mark: value::Mark = m.heap->mark()

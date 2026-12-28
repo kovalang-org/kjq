@@ -26,13 +26,7 @@ fn Entry.new(h: value::Heap, key: value::Value, at: usize) Entry {
             if math::is_nan(x) {
                 exact = false
             } else {
-                // Flip the sign bit, and the rest for negatives. Coalesce the two zeros.
-                let bits: u64 = f64.to_bits(x + 0.0)
-                if (bits >> 63) != 0 {
-                    prefix = ~bits
-                } else {
-                    prefix = bits | (1 << 63)
-                }
+                prefix = number_prefix(x)
             }
         }
         STRING_KIND => {
@@ -43,6 +37,15 @@ fn Entry.new(h: value::Heap, key: value::Value, at: usize) Entry {
         _ => {}
     }
     return Entry{ prefix: prefix, place: u32(at), kind: key.kind, is_exact: exact }
+}
+
+fn number_prefix(x: f64) u64 {
+    // Flip the sign bit, and the rest for negatives. Coalesce the two zeros.
+    let bits: u64 = f64.to_bits(x + 0.0)
+    if (bits >> 63) != 0 {
+        return ~bits
+    }
+    return bits | (1 << 63)
 }
 
 fn text_prefix(bytes: []u8) u64 {
@@ -215,31 +218,38 @@ fn unsigned_digits(text: String) ?u64 {
     return n
 }
 
-fn integer_key(h: value::Heap, key: value::Value, i: usize) ?IntegerKey {
+/// A double sufficient for ordering against other such keys. A retained
+/// decimal that only rounds to this double must not enter the same run.
+pub fn exact_number(h: value::Heap, key: value::Value) ?f64 {
     if key.kind != kind::NUMBER {
         return null
     }
-    let biased: u64
     if key.has_digits() {
         let n: ?u64 = unsigned_digits(h.text(key))
-        if n == null || n >= (1 << 31) {
+        if n == null {
             return null
         }
-        biased = n + (1 << 31)
-    } else {
-        let x: f64 = h.number(key)
-        if !(x >= -2147483648.0 && x <= 2147483647.0) || f64(i32(x)) != x {
-            return null
-        }
-        biased = u64(i64(i32(x)) + 2147483648)
+        return f64(n)
     }
+    return h.number(key)
+}
+
+fn IntegerKey.from_number(x: f64, i: usize) ?IntegerKey {
+    if !(x >= -2147483648.0 && x <= 2147483647.0) || f64(i32(x)) != x {
+        return null
+    }
+    let biased = u64(i64(i32(x)) + 2147483648)
     return IntegerKey{ pair: (biased << 32) | u64(i) }
 }
 
 fn (keys: Keys).integers(h: value::Heap) ?List<IntegerKey> {
     var all = List<IntegerKey>.new()
     for i, item in h.items(keys.all) {
-        let k: ?IntegerKey = integer_key(h, keys.unwrap(h, item), i)
+        let x: ?f64 = exact_number(h, keys.unwrap(h, item))
+        if x == null {
+            return null
+        }
+        let k: ?IntegerKey = IntegerKey.from_number(x, i)
         if k == null {
             return null
         }
@@ -248,6 +258,11 @@ fn (keys: Keys).integers(h: value::Heap) ?List<IntegerKey> {
         }
         all->push(k)
     }
+    return sort_integers(own all)
+}
+
+fn sort_integers(items: own List<IntegerKey>) List<IntegerKey> {
+    var all: List<IntegerKey> = own items
     if all.len() < 40 {
         for i in 1..<all.len() {
             let x: IntegerKey = all[i]
@@ -325,16 +340,7 @@ fn (keys: Keys).sorted(h: mut value::Heap) List<Entry>!Raised {
         }
         return entries
     }
-    let down: bool = entries[1].is_before(entries[0])
-    var end: usize = 2
-    for end < entries.len() && entries[end].is_before(entries[end - 1]) == down {
-        end += 1
-    }
-    if end < entries.len() {
-        entries = radix(own entries)
-    } else if down {
-        entries->reverse()
-    }
+    entries = prefix_order(own entries)
     if exact {
         return entries
     }
@@ -351,6 +357,24 @@ fn (keys: Keys).sorted(h: mut value::Heap) List<Entry>!Raised {
         }
         start = i + 1
         certain = true
+    }
+    return entries
+}
+
+fn prefix_order(items: own List<Entry>) List<Entry> {
+    var entries: List<Entry> = own items
+    if entries.len() < 2 {
+        return entries
+    }
+    let down: bool = entries[1].is_before(entries[0])
+    var end: usize = 2
+    for end < entries.len() && entries[end].is_before(entries[end - 1]) == down {
+        end += 1
+    }
+    if end < entries.len() {
+        entries = radix(own entries)
+    } else if down {
+        entries->reverse()
     }
     return entries
 }
@@ -526,10 +550,55 @@ pub fn group_by(h: mut value::Heap, v: value::Value, by: value::Value) value::Va
     return try ordered(mut h, v, by, Output.Groups)
 }
 
-enum Output implements std::Equality {
+pub enum Output implements std::Equality {
     Sorted,
     Groups,
     Unique,
+}
+
+/// Exact numeric keys need no backing array, even for ties. Grow only as
+/// keys arrive: the next item may still force ordinary evaluation.
+pub struct NumericOrder {
+    small: List<IntegerKey>,
+    wide: List<Entry>,
+}
+
+pub fn NumericOrder.new() NumericOrder {
+    return NumericOrder{ small: List<IntegerKey>.new(), wide: List<Entry>.new() }
+}
+
+fn numeric_entry(x: f64, i: usize) Entry {
+    return Entry{ prefix: number_prefix(x), place: u32(i), kind: NUMBER_KIND, is_exact: true }
+}
+
+pub fn (order: mut NumericOrder)->push(x: f64) {
+    if order.wide.len() == 0 {
+        let k: ?IntegerKey = IntegerKey.from_number(x, order.small.len())
+        if k != null {
+            order.small->push(k)
+            return
+        }
+        // A fraction or a larger number. Recover every preceding i32 exactly.
+        order.wide->reserve(order.small.len() + 1)
+        for i, item in order.small {
+            order.wide->push(numeric_entry(f64(item.pair >> 32) - 2147483648.0, i))
+        }
+        order.small = List<IntegerKey>.new()
+    }
+    order.wide->push(numeric_entry(x, order.wide.len()))
+}
+
+pub fn (order: own NumericOrder).emit(
+    h: mut value::Heap,
+    v: value::Value,
+    output: Output,
+) value::Value!Raised {
+    if order.wide.len() == 0 {
+        var small: List<IntegerKey> = sort_integers(own order.small)
+        return try emit_order(mut h, v, null, mut small, output)
+    }
+    var wide: List<Entry> = prefix_order(own order.wide)
+    return try emit_order(mut h, v, null, mut wide, output)
 }
 
 fn ordered(
@@ -548,8 +617,29 @@ fn ordered(
     return try emit_order(mut h, v, keys, mut entries, output)
 }
 
-fn select_items<T: Decoration>(h: mut value::Heap, v: value::Value, entries: []T) value::Value {
-    let run: value::ArrayRun = h->open_array(entries.len())
+// Exact keys cannot raise a comparison error. Count boundaries before
+// opening the first group so the heap needn't copy a nearly full result.
+fn group_space<T: Decoration>(entries: []T, first_end: usize) usize {
+    var groups: usize = 1
+    var previous: u64 = entries[0].entry().prefix
+    for e in entries[first_end..] {
+        let prefix: u64 = e.entry().prefix
+        if previous != prefix {
+            groups += 1
+        }
+        previous = prefix
+    }
+    // One header and one handle per group, plus the outer header.
+    return math::min(entries.len() + 2 * groups + 1, usize(u32.MAX))
+}
+
+fn select_items<T: Decoration>(
+    h: mut value::Heap,
+    v: value::Value,
+    entries: []T,
+    hint: usize,
+) value::Value {
+    let run: value::ArrayRun = h->open_array(hint)
     for e in entries {
         h->append_item(h.item(v, usize(e.entry().place)))
     }
@@ -559,19 +649,24 @@ fn select_items<T: Decoration>(h: mut value::Heap, v: value::Value, entries: []T
 fn emit_order<T: Decoration & std::Clone>(
     h: mut value::Heap,
     v: value::Value,
-    keys: Keys,
+    keys: ?Keys,
     entries: mut []T,
     output: Output,
 ) value::Value!Raised {
     if output == Output.Sorted {
-        return select_items(mut h, v, entries)
+        return select_items(mut h, v, entries, entries.len())
     }
     let groups: usize = h.start_array()
     var count: usize = 0
     var start: usize = 0
     for i in 1..=entries.len() {
         if i < entries.len() {
-            let same: bool!Raised = keys.is_same(mut h, entries[start].entry(), entries[i].entry())
+            let same: bool!Raised
+            if keys == null {
+                same = entries[start].entry().prefix == entries[i].entry().prefix
+            } else {
+                same = keys.is_same(mut h, entries[start].entry(), entries[i].entry())
+            }
             if same.error != null {
                 h->drop_gathered(groups)
                 return same.error
@@ -581,7 +676,11 @@ fn emit_order<T: Decoration & std::Clone>(
             }
         }
         if output == Output.Groups {
-            h->gather(select_items(mut h, v, entries[start..<i]))
+            var hint: usize = i - start
+            if keys == null && start == 0 {
+                hint = group_space(entries, i)
+            }
+            h->gather(select_items(mut h, v, entries[start..<i], hint))
         } else {
             // Compact run heads in place so even a sparse result reserves exactly once.
             entries[count] = entries[start].clone()
@@ -592,7 +691,7 @@ fn emit_order<T: Decoration & std::Clone>(
     if output == Output.Groups {
         return h->gathered_array(groups)
     }
-    return select_items(mut h, v, entries[..<count])
+    return select_items(mut h, v, entries[..<count], count)
 }
 
 fn (keys: Keys).is_same(h: mut value::Heap, a: Entry, b: Entry) bool!Raised {

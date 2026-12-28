@@ -135,6 +135,21 @@ test "key filters keep empty, compound and repeated keys in order" (sim: testing
         """, sim.io())
 }
 
+test "numeric keys widen in place or restart before any output" (sim: testing::World) {
+    expect_all("""
+        . as $a | group_by(. / 2), $a => [2,-2,2,1,0] => [[-2],[0],[1],[2,2]] [2,-2,2,1,0]
+        sort_by(.+0) => [2147483647,-2147483648,0,2147483648,-2147483649] => [-2147483649,-2147483648,0,2147483647,2147483648]
+        unique_by(.k+0) => [{"k":2,"v":[1]},{"k":1},{"k":2}] => [{"k":1},{"k":2,"v":[1]}]
+        group_by(.k) => [{"k":1},{"k":1.00000000000000002},{}] => [[{}],[{"k":1}],[{"k":1.00000000000000002}]]
+        min_by(.%2), max_by(.%2) => [3,2,4,1] => 2 1
+        min_by(.), max_by(.+0) => [] => null null
+        . as $a | min_by(.k), max_by(.k), $a => [{"k":2,"v":[1]},{"k":2}] => {"k":2,"v":[1]} {"k":2} [{"k":2,"v":[1]},{"k":2}]
+        [try max_by(1/.) catch "caught"] => [1,2,0] => ["caught"]
+        [try sort_by(1/.) catch "caught"] => [1,2,0] => ["caught"]
+        [range(300)] | group_by(.%3) | map(.[0], .[-1]) => null => [0,297,1,298,2,299]
+        """, sim.io())
+}
+
 test "variables and patterns" (sim: testing::World) {
     expect_all("""
         . as [$a, {b: $b, $c}] | [$a, $b, $c] => [1,{"b":2,"c":3}] => [1,2,3]

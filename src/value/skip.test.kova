@@ -13,6 +13,9 @@ test "speculation can fail at any byte without changing diagnostics" (sim: testi
         "\"123456789012345\\\"\x00\"",
         "\"1234567890123456\\q\"",
         "{\"x\":true]",
+        "{\"abc\";1}",
+        "{\" !\" 1}",
+        "{\"1234567890123456\"\t,1}",
         "[1 2]",
         "[[[0",
     ] {
@@ -67,6 +70,19 @@ test "a discarded container does not discard the next top-level string" (sim: te
         var r = Reader.new()
         r->project(List<Read>.new(), NONE)
         testing::expect(try r->read_with(s, piece, sim) == "[]\n\"hi\"\n4\n")
+    }
+}
+
+test "a key probe may stop before the closing quote or before a spaced colon" (
+    sim: testing::World,
+) {
+    for key in ["", "a b", "!", "123456789012345", "1234567890123456", "12345678901234567"] {
+        let s: String = "{\"${key}\":1}{\"${key}\" \n: 2}                "
+        for n in 1..=s.len() {
+            var r = Reader.new()
+            r->project(List<Read>.from([Read{ key: key.clone(), child: WHOLE, .. }]), 2)
+            testing::expect(try r->read_with(s, n, sim) == "{\"${key}\":1}\n{\"${key}\":2}\n")
+        }
     }
 }
 

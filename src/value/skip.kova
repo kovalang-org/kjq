@@ -588,36 +588,43 @@ fn (p: mut Parser)->container<W: Walk>(
                     }
                 }
                 let b: u8x16 = u8x16.load(s[(i +% 1)..<(i +% 17)])
-                let stop: mask8x16 = (b -% least >= count) | (b == quote) | (b == slash)
+                // Probe bytes 35..126 except backslash. This stops on a
+                // quote as well as on space and '!', which quote_at accepts.
+                let stop: mask8x16 = (b -% u8x16.filled(35) >= u8x16.filled(92)) | (b == slash)
                 let key: usize = i +% 1
                 var n: usize = stop.first() ?? 16
                 var end: usize = key +% n
                 var ascii: bool = true
-                if s[end] != '"' {
-                    end = quote_at(s, end, false, least, count, quote, slash)
-                    if end == 0 {
-                        ascii = false
-                        if nest == 3 && read > NONE && !p.edges[usize(read - 2)].ascii_only {
-                            return null
-                        }
-                        end = foreign_end(s, key)
+                // A closing quote immediately followed by a colon.
+                if u16.from_little_endian(s[end..<(end +% 2)]) == 0x3a22 {
+                    i = end +% 2
+                } else {
+                    if s[end] != '"' {
+                        end = quote_at(s, end, false, least, count, quote, slash)
                         if end == 0 {
+                            ascii = false
+                            if nest == 3 && read > NONE && !p.edges[usize(read - 2)].ascii_only {
+                                return null
+                            }
+                            end = foreign_end(s, key)
+                            if end == 0 {
+                                return null
+                            }
+                        }
+                        n = end -% key
+                        if end +% 2 >= s.len() {
                             return null
                         }
                     }
-                    n = end -% key
-                    if end +% 2 >= s.len() {
-                        return null
+                    i = end +% 1
+                    if s[i] != ':' {
+                        i = run_end(s, i)
+                        if i +% 1 >= s.len() || s[i] != ':' {
+                            return null
+                        }
                     }
+                    i +%= 1
                 }
-                i = end +% 1
-                if s[i] != ':' {
-                    i = run_end(s, i)
-                    if i +% 1 >= s.len() || s[i] != ':' {
-                        return null
-                    }
-                }
-                i +%= 1
                 if s[i] <= 32 {
                     i = spaces(s, i)
                 }

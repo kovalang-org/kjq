@@ -25,6 +25,8 @@ pub struct Inputs {
     // Raw input. What comes before `line_start` has been given out.
     line: String = "",
     line_start: usize = 0,
+    // Bytes before this came from earlier files and have already been repaired.
+    raw_from: usize = 0,
     // Raw: LFs in this file. JSON: LFs before this file.
     lines: usize = 0,
 }
@@ -73,7 +75,7 @@ fn (m: mut Machine)->slurp(io: std::Io) ?Value!Stop {
     m.inputs.is_slurp_done = true
     if m.inputs.is_raw {
         for m->read_line(io) {}
-        return m->string(m.inputs.line.clone())
+        return m.heap->string(m.inputs.line)
     }
     let base: usize = m.kept.len()
     for {
@@ -183,8 +185,30 @@ fn (inputs: mut Inputs)->after_read(is_more: bool, cause: ?std::IoError, io: std
         inputs.failures += 1
     }
     if !is_more {
+        if inputs.is_raw {
+            inputs->finish_raw()
+        }
         inputs.file = null
     }
+}
+
+// A line may continue into another file, but a UTF-8 character cannot. jq repairs
+// each read separately, including the LF when slurping. Never split at a buffer edge.
+fn (inputs: mut Inputs)->finish_raw() {
+    let tail: String = inputs.line[inputs.raw_from..]
+    if !utf8::is_valid(tail) {
+        var repaired = ""
+        var at: usize = 0
+        for let lf = tail[at..].index_of("\n") {
+            let end: usize = at + lf + 1
+            text::append_text(mut repaired, tail[at..<end])
+            at = end
+        }
+        text::append_text(mut repaired, tail[at..])
+        inputs.line->keep_first(inputs.raw_from)
+        inputs.line->append(repaired)
+    }
+    inputs.raw_from = inputs.line.len()
 }
 
 // The words of the C library.
@@ -218,6 +242,7 @@ fn (m: mut Machine)->next_line(io: std::Io) ?Value {
         if start > 0 {
             m.inputs.line = m.inputs.line[start..].clone()
             m.inputs.line_start = 0
+            m.inputs.raw_from = 0
         }
         searched = m.inputs.line.len()
         if !m->read_line(io) {
@@ -225,7 +250,11 @@ fn (m: mut Machine)->next_line(io: std::Io) ?Value {
                 return null
             }
             m.inputs.line_start = searched
-            return m->string(m.inputs.line.clone())
+            return m.heap->string(m.inputs.line)
+        }
+        if m.inputs.file == null {
+            // Repairing the pending line at EOF can change its byte length.
+            searched = m.inputs.line.len()
         }
     }
 }

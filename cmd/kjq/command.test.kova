@@ -168,6 +168,29 @@ test "raw lines span files but their numbers start again" (sim: testing::World) 
         """)
 }
 
+test "raw text joins lines across files but not UTF-8 characters" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    for prefix in ["\xF0", "\xF0\x9F", "\xF0\x9F\x98", "\xF0\x80\x80\x80"] {
+        try write("a", "first\n${prefix}", io)
+        try write("b", "a${prefix}", io)
+        try write("c", "b\nlast", io)
+        let before: usize = sim.stdout().len()
+        testing::expect(try main(["kjq", "-Rr", ".", "a", "b", "c"], io) == 0)
+        testing::expect(try main(["kjq", "-Rsr", ".", "a", "b", "c"], io) == 0)
+        testing::expect(try main(["kjq", "-Rnr", "input,inputs", "a", "b", "c"], io) == 0)
+        testing::expect(sim.stdout()[before..] == "first\n�a�b\nlast\n".repeat(3))
+    }
+    try write("a", "\xEF\nx", io)
+    let slurp: usize = sim.stdout().len()
+    testing::expect(try main(["kjq", "-Rsr", ".", "a"], io) == 0)
+    testing::expect(sim.stdout()[slurp..] == "�x\n")
+    try write("a", "${"a".repeat(65535)}😀\n", io)
+    let before: usize = sim.stdout().len()
+    testing::expect(try main(["kjq", "-R", "length", "a"], io) == 0)
+    testing::expect(try main(["kjq", "-Rs", "length", "a"], io) == 0)
+    testing::expect(sim.stdout()[before..] == "65536\n65537\n")
+}
+
 test "raw lines longer than a read" (sim: testing::World) {
     let io: std::Io = sim.io()
     try write("a", "a\nb", io)

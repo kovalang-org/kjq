@@ -22,18 +22,53 @@ pub fn (h: mut Heap)->array(items: []Value) Value {
     return h->add_run(kind::ARRAY, items, true)
 }
 
-/// An array of the items at `places`.
-pub fn (h: mut Heap)->selection(v: Value, places: []u32) Value {
-    if places.len() == 0 {
+/// An unpublished tail of the heap. Until close or discard, only read values and
+/// append items: no other allocation, mark or release may intervene.
+pub struct ArrayRun {
+    at: usize,
+}
+
+pub fn (h: mut Heap)->open_array(hint: usize) ArrayRun {
+    return ArrayRun{ at: h->open_run(kind::ARRAY, hint) }
+}
+
+pub fn (h: mut Heap)->append_item(item: Value) {
+    h.cells->push(h->keep(item))
+}
+
+pub fn (h: mut Heap)->discard_array(run: ArrayRun) {
+    h.cells->keep_first(run.at - 1)
+}
+
+pub fn (h: mut Heap)->close_array(run: ArrayRun) Value {
+    let count: usize = h.cells.len() - run.at
+    if count == 0 {
+        h->discard_array(run)
         return EMPTY_ARRAY
     }
     var all: Value = EMPTY_ARRAY
-    all.at = u64(h->open_run(kind::ARRAY, places.len()))
-    all.size = u32(places.len())
-    for i in places {
-        h.cells->push(h->keep(h.item(v, usize(i))))
-    }
+    all.at = u64(run.at)
+    all.size = u32(count)
+    h.cells[run.at - 1].size = all.size
     return all
+}
+
+/// An array of the items at `places`.
+pub fn (h: mut Heap)->selection(v: Value, places: []u32) Value {
+    let run: ArrayRun = h->open_array(places.len())
+    for i in places {
+        h->append_item(h.item(v, usize(i)))
+    }
+    return h->close_array(run)
+}
+
+/// Take the single completed run after any intervening releases moved it.
+/// An empty operand may have prevented the producer from running at all.
+pub fn (h: mut Heap)->take_array(start: usize) Value {
+    if h.gathered.len() == start {
+        return EMPTY_ARRAY
+    }
+    return h.gathered->pop() ?? EMPTY_ARRAY
 }
 
 /// Begins an array whose items come one by one, from a loop that releases what it leaves behind.
@@ -81,6 +116,30 @@ pub fn (h: mut Heap)->drop_gathered(start: usize) {
     } else {
         h.gathered->keep_first(start)
     }
+}
+
+/// Consumes the array. A run from before the mark must stay as it was.
+pub fn (h: mut Heap)->reversed(v: Value) Value {
+    h.check(v)
+    let at = usize(v.at)
+    let can_swap: bool = at > h.sealed && h.is_own(v)
+    if can_swap && !h.is_moving() {
+        for i in 0..<(v.len() / 2) {
+            let last: usize = v.end() - 1 - i
+            let item: Value = h.cells[at + i]
+            h.cells[at + i] = h.cells[last]
+            h.cells[last] = item
+        }
+        return v
+    }
+    let run: ArrayRun = h->open_array(v.len())
+    for i in (0..<v.len()).reversed() {
+        h->append_item(h.item(v, i))
+    }
+    if can_swap {
+        h->wipe_cells(at - 1, at + h.room_of(v))
+    }
+    return h->close_array(run)
 }
 
 /// The array with `item` after its last. In place, with room for as many again, if it can.

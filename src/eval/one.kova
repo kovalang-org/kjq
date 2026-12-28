@@ -504,13 +504,29 @@ fn (m: mut Machine)->collect(body: u32, frame: u32, input: Value, io: std::Io) V
 
 fn (m: mut Machine)->gather_all(body: u32, frame: u32, input: Value, io: std::Io) Value!Stop {
     let start: usize = m.heap.start_array()
-    let rest = Rest{ step: Step.Gather, next: 0, .. }
+    // A gather alone says nothing about how many times a producer runs.
+    var rest = Rest{ step: Step.Gather, next: 0, .. }
+    let node: Node = m.program.nodes[usize(body)]
+    match node {
+        Node.Builtin => {
+            if node.id == RANGE {
+                let bounds: []u32 = m.program.list(node.arguments)
+                if m.is_single(bounds[0], frame) && m.is_single(bounds[1], frame) {
+                    rest.step = Step.Whole
+                }
+            }
+        }
+        _ => {}
+    }
     let ended: !Stop = m->run_with(body, frame, input, false, rest, io)
     if ended.error != null {
         m.heap->drop_gathered(start)
         return ended.error
     }
-    return m.heap->gathered_array(start)
+    match rest.step {
+        Step.Whole => return m.heap->take_array(start)
+        _ => return m.heap->gathered_array(start)
+    }
 }
 
 // The results of each node, one after the other, in an array.

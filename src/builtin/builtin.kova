@@ -238,8 +238,8 @@ pub fn find(name: String) ?Function {
         "from_entries/0" => return Function.Of0{ run: from_entries }
         "sort/0" => return Function.Of0{ run: sort }
         "unique/0" => return Function.Of0{ run: unique }
-        "min/0" => return Function.Of0{ run: min }
-        "max/0" => return Function.Of0{ run: max }
+        "min/0" => return Function.Of0{ run: least }
+        "max/0" => return Function.Of0{ run: greatest }
         "bsearch/1" => return Function.Of1{ run: binary_search }
         "getpath/1" => return Function.Of1{ run: get_path }
         "setpath/2" => return Function.Of2{ run: set_path }

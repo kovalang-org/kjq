@@ -21,6 +21,8 @@ enum Step {
     Output,
     // `[f]`
     Gather,
+    // One producer gives the whole array, never individual items.
+    Whole,
     // The node, with the result for its input.
     Then {
         node: u32,
@@ -166,6 +168,7 @@ fn (m: mut Machine)->go_on(first: u32, result: Value, io: std::Io) !Stop {
     for {
         let step: Step = m.rests[usize(next)].step
         match step {
+            Step.Whole => panic("expected a completed array")
             Step.Gather => {
                 m.heap->gather(v)
                 return

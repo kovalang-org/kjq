@@ -603,3 +603,45 @@ test "what no value sees any more isn't kept, and the rest of a shared run is" {
     testing::expect(h.item(kept[0], 0).at == same.at)
     testing::expect(h->push(same, NULL).show(h) == """[true,true,["seen"],null]""")
 }
+
+test "array runs publish actual lengths and move as one gathered root" {
+    var h = Heap.new()
+    let empty: Value = h->close_array(h->open_array(8))
+    testing::expect(empty.size == 0 && h.cells.len() == 0)
+    let missed: ArrayRun = h->open_array(0)
+    h->append_item(TRUE)
+    h->discard_array(missed)
+    testing::expect(h.cells.len() == 0)
+    var mark: Mark = h->mark()
+    let start: usize = h.start_array()
+    let child: Value = h->read("[[1.20]]")
+    let run: ArrayRun = h->open_array(1)
+    for _ in 0..<20 {
+        h->append_item(h.item(child, 0))
+    }
+    let all: Value = h->close_array(run)
+    testing::expect(all.len() == 20 && h.room_of(all) == 20)
+    h->gather(all)
+    var kept = List<Value>.new()
+    h->release(mut mark, mut kept)
+    let moved: Value = h->take_array(start)
+    testing::expect(h.item(moved, 19).show(h) == "[1.20]" && h.start_array() == start)
+}
+
+test "reverse leaves sealed, lent and shared runs alone" {
+    var h = Heap.new()
+    let sealed: Value = h->read("[1,2,3]")
+    h->mark()
+    testing::expect(h->reversed(sealed).show(h) == "[3,2,1]")
+    testing::expect(sealed.show(h) == "[1,2,3]")
+    let a: Value = h->read("[[1],[2]]")
+    let b: Value = h->reversed(a.lent())
+    testing::expect(b.show(h) == "[[2],[1]]")
+    let alias: Value = h->keep(a.lent())
+    testing::expect(h->reversed(a).show(h) == "[[2],[1]]")
+    testing::expect(alias.show(h) == "[[1],[2]]")
+    let owned: Value = h->read("[1,2,3,4]")
+    let result: Value = h->reversed(owned)
+    testing::expect(result.show(h) == "[4,3,2,1]")
+    testing::expect((result.at != owned.at) == IS_CHECKED)
+}

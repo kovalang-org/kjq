@@ -84,11 +84,78 @@ fn is_inside(h: mut value::Heap, v: value::Value, container: value::Value) value
     return try contains(mut h, container, v)
 }
 
+fn least(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    return try best_item(mut h, v, true)
+}
+
+fn greatest(h: mut value::Heap, v: value::Value) value::Value!Raised {
+    return try best_item(mut h, v, false)
+}
+
+// Keep the index so equal numbers retain the first minimum or last maximum,
+// including the original sign of zero. Other keys need jq's full comparison.
+fn numeric_best(h: value::Heap, v: value::Value, is_min: bool) ?usize {
+    var best: usize = 0
+    var winner: f64 = 0.0
+    let items: []value::Value = h.items(v)
+    for i, item in items {
+        if item.kind != kind::NUMBER {
+            return null
+        }
+        let x: f64 = h.number(item)
+        if math::is_nan(x) {
+            return null
+        }
+        // As with sort keys, equal floating values may hide distinct literals.
+        var less: bool = x < winner
+        if i > 0 && x == winner && item.has_digits() && items[best].has_digits() {
+            less = (h.compare(item, items[best]) ?? 0) < 0
+        }
+        if i == 0 || less == is_min {
+            winner = x
+            best = i
+        }
+    }
+    return best
+}
+
+fn best_item(h: mut value::Heap, v: value::Value, is_min: bool) value::Value!Raised {
+    if v.kind == kind::ARRAY {
+        let best: ?usize = numeric_best(h, v, is_min)
+        if best != null {
+            return h.item(v, best)
+        }
+    }
+    if is_min {
+        return try min(mut h, v)
+    }
+    return try max(mut h, v)
+}
+
 // `add`
 fn add_all(h: mut value::Heap, v: value::Value) value::Value!Raised {
     try check_iterable(mut h, v)
     var total: value::Value = value::NULL
-    for i in 0..<v.len() {
+    var start: usize = 0
+    if v.kind == kind::ARRAY && v.len() > 0 {
+        total = h.item(v, 0)
+        start = 1
+        if total.kind == kind::NUMBER && v.len() > 1 {
+            var sum: f64 = h.number(total)
+            for item in h.items(v)[1..] {
+                if item.kind != kind::NUMBER || item.has_digits() {
+                    break
+                }
+                sum += h.number(item)
+                start += 1
+            }
+            // No arithmetic yet: don't lose the first item's spelling to null.
+            if start > 1 {
+                total = value::Value.number(sum)
+            }
+        }
+    }
+    for i in start..<v.len() {
         total = try add(mut h, total, child(h, v, i))
     }
     return total
@@ -163,12 +230,7 @@ fn reverse(h: mut value::Heap, v: value::Value) value::Value!Raised {
         }
         return try index(mut h, v, value::Value.number(h.number(size) - 1.0))
     }
-    var items = List<value::Value>.new()
-    items->reserve(v.len())
-    for i in (0..<v.len()).reversed() {
-        items->push(h.item(v, i))
-    }
-    return h->array(items)
+    return h->reversed(v)
 }
 
 fn transpose(h: mut value::Heap, v: value::Value) value::Value!Raised {

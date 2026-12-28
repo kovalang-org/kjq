@@ -3,6 +3,7 @@ import kjq::kind
 import kjq::query
 import kjq::value
 import std
+import std::math
 import std::stack
 
 // Goes on with `rests[next]` for each result of a node. Never ends in `Stop.None`.
@@ -411,17 +412,54 @@ fn (m: mut Machine)->range(from: Value, to: Value, rest: u32, io: std::Io) !Stop
     if from.kind != kind::NUMBER || to.kind != kind::NUMBER {
         return m->raise("Range bounds must be numeric")
     }
-    var mark: value::Mark = m.heap->mark()
     let end: f64 = m.heap.number(to)
     var x: f64 = m.heap.number(from)
+    // jq stops on >=, so an unordered bound does not end the range.
+    if x >= end {
+        return
+    }
+    match m.rests[usize(rest)].step {
+        Step.Whole => {
+            let run: value::ArrayRun = m.heap->open_array(range_hint(x, end))
+            m.heap->append_item(from)
+            for {
+                x += 1.0
+                if x >= end {
+                    break
+                }
+                m.heap->append_item(Value.number(x))
+            }
+            m.heap->gather(m.heap->close_array(run))
+            return
+        }
+        _ => {}
+    }
+    var mark: value::Mark = m.heap->mark()
     // The first is `from` as it was written.
     var next: Value = from
-    for x < end {
+    for {
         try m->emit(rest, next, io)
         m.heap->release(mut mark, mut m.kept)
         x += 1.0
+        if x >= end {
+            return
+        }
         next = Value.number(x)
     }
+}
+
+// Reserve only when every increment is exact and the request is bounded.
+fn range_hint(x: f64, end: f64) usize {
+    if (
+        x >= -9007199254740992.0
+        && end <= 9007199254740992.0
+        && end - x <= 16777216.0
+        && math::trunc(x) == x
+        && math::trunc(end) == end
+    ) {
+        return usize(end - x)
+    }
+    return 0
 }
 
 // `.[]`

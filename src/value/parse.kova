@@ -444,6 +444,9 @@ fn (p: mut Parser)->walk<D: Destination>(
                 }
             } else if bytes[i] == ',' {
                 i +%= 1
+                if i < len && bytes[i] == ' ' {
+                    i +%= 1
+                }
                 if p.place == Place.MemberValue {
                     p.place = Place.Key
                 }

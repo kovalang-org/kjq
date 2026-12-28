@@ -139,7 +139,7 @@ fn (d: mut DiscardedString)->scan(s: []u8, at: mut usize, h: mut Heap) bool!Faul
             }
             var next: usize = i
             h.scratch->clear()
-            d.message = h->escape(String.over(s[..<end]), mut next)
+            d.message = unescape_one(mut h.scratch, String.over(s[..<end]), mut next)
             if d.message == null {
                 i = next
                 continue

@@ -103,3 +103,27 @@ test "checking compact text preserves the ordinary parser at every cut" (sim: te
         }
     }
 }
+
+test "a name repeats only inside its own object" (sim: testing::World) {
+    let long: String = "0123456789abcdef"
+    // Only in the first is no name repeated.
+    for i, item in [
+        "{\"a\":{\"a\":1,\"b\":2},\"b\":{\"a\":1,\"b\":2},\"c\":[{\"a\":3},{\"a\":3}]}",
+        "{\"a\":{\"a\":1,\"b\":2},\"b\":3,\"a\":4}",
+        "{\"a\":[{\"b\":{\"a\":1}}],\"b\":[{\"a\":{\"b\":1}}],\"b\":4}",
+        "[{\"${long}\":1},{\"${long}\":{\"x\":1,\"y\":1,\"x\":2}}]",
+    ] {
+        let s: String = "${item}\n${item}\n${item}                "
+        var r = Reader.over(s)
+        r->project(List<Read>.new(), WRITE)
+        var h = Heap.new()
+        for _ in 0..<3 {
+            let v: Value = try r->next(mut h) ?? NULL
+            testing::expect((v.kind == SPAN) == (i == 0))
+        }
+        let expected: String = try read_stream(s, s.len(), sim)
+        var whole = Reader.new()
+        whole->project(List<Read>.new(), WRITE)
+        testing::expect(try whole->read_with(s, s.len(), sim) == expected)
+    }
+}

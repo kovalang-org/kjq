@@ -57,7 +57,7 @@ fn compact_end(s: []u8, start: usize, left: usize, names: u64, shift: usize, h: 
         return i +% 1
     }
     // Bounded both in bytes per level and in work per key.
-    var seen = [128]u32.filled(0)
+    var seen = [128]u16.filled(0)
     let least: u8x16 = u8x16.filled(32)
     let count: u8x16 = u8x16.filled(95)
     let quote: u8x16 = u8x16.filled('"')
@@ -90,7 +90,7 @@ fn compact_end(s: []u8, start: usize, left: usize, names: u64, shift: usize, h: 
                 prefix &= (u64(1) << u64(n *% 8)) -% 1
             }
             let hash: u64 = (prefix +% u64(n)) *% 0x9e3779b97f4a7c15
-            let tag: u32 = u32(hash >> 32) | 1
+            let tag: u16 = u16.wrap(hash >> 40) | 1
             var slot: usize = usize(hash >> 57)
             var probes: usize = 0
             for seen[slot] != 0 {

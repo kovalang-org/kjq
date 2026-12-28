@@ -179,9 +179,10 @@ fn read_json(m: mut eval::Machine, text: String, flag: String) value::Value!Usag
 fn (command: mut Command)->run_inputs(io: std::Io) u8 {
     let mark: value::Mark = command.machine.heap->mark()
     command.machine->begin(eval::Machine.print)
+    let printer: eval::RecordPrinter = command.machine.record_printer()
     var status: u8 = 0
     if command.options.is_null_input {
-        status = command->run_one(value::NULL, io)
+        status = command->run_one(printer, value::NULL, io)
     } else {
         for command.machine.inputs.failures == 0 {
             let input: ?value::Value!eval::Stop = command.machine->next_input(io)
@@ -200,10 +201,10 @@ fn (command: mut Command)->run_inputs(io: std::Io) u8 {
             if input == null {
                 break
             }
-            status = command->run_one(input, io)
+            status = command->run_one(printer, input, io)
             command.machine.heap->reset(mark)
             if status == 0 && command.machine.inputs.reader.is_projected() {
-                status = command->run_piece(mark, io)
+                status = command->run_piece(printer, mark, io)
             }
             if command.machine.halted != null {
                 break
@@ -230,7 +231,11 @@ fn (command: mut Command)->run_inputs(io: std::Io) u8 {
 
 // A projected filter cannot open another file or read ahead. Stop before
 // the next step if the evaluator has to report an error or output fails.
-fn (command: mut Command)->run_piece(mark: value::Mark, io: std::Io) u8 {
+fn (command: mut Command)->run_piece(
+    printer: eval::RecordPrinter,
+    mark: value::Mark,
+    io: std::Io,
+) u8 {
     if command.machine.inputs.failures != 0 {
         return 0
     }
@@ -244,7 +249,7 @@ fn (command: mut Command)->run_piece(mark: value::Mark, io: std::Io) u8 {
         if record == null {
             break
         }
-        status = command->run_one(record, io)
+        status = command->run_one(printer, record, io)
         command.machine.heap->reset(piece)
         if status != 0 {
             break
@@ -255,10 +260,14 @@ fn (command: mut Command)->run_piece(mark: value::Mark, io: std::Io) u8 {
 }
 
 // Runs the filter on an input and returns jq's exit status.
-fn (command: mut Command)->run_one(input: value::Value, io: std::Io) u8 {
+fn (command: mut Command)->run_one(
+    printer: eval::RecordPrinter,
+    input: value::Value,
+    io: std::Io,
+) u8 {
     let m: mut eval::Machine = mut command.machine
     let last: ?bool = m.output.last
-    let ended: !eval::Stop = m->apply(input, io)
+    let ended: !eval::Stop = m->print_record(printer, input, io)
     if ended.error == null {
         return 0
     }

@@ -124,3 +124,25 @@ test "a terminal comparison and either successor can demand different fields" (
         projected("select(.p*.q>.z)|.out", row, sim.io()) == "{\"p\":3,\"q\":2,\"z\":1,\"out\":0}",
     )
 }
+
+test "a projected result takes only the chosen branch and retains the last output" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    var m = Machine.new()
+    let filter: String = "if .a > 0 then .b elif .a == 0 then empty else .c end"
+    try m->load(filter, [], [], io)
+    m.inputs = Inputs.over("{\"a\":-1,\"c\":1} {\"a\":1,\"b\":false} {\"a\":0}")
+    m->project_inputs()
+    m->begin(Machine.print)
+    let printer: RecordPrinter = m.record_printer()
+    testing::expect(printer.steps.len() > 0)
+    for _ in 0..<3 {
+        let v: ?Value = try m.inputs.reader->next(mut m.heap)
+        if v != null {
+            try m->print_record(printer, v, io)
+        }
+    }
+    testing::expect(m.output.text == "1\nfalse\n")
+    testing::expect(m.output.last == false)
+}

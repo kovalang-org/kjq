@@ -1,0 +1,90 @@
+import kjq::kind
+import kjq::query
+import std
+
+// A projected record can have a result already in a field. Scalar tests
+// choose between destinations without opening frames or keeping values.
+enum Destination {
+    Empty,
+    Field {
+        name: u32,
+    },
+    Choose {
+        last: u32,
+        yes: usize,
+        no: usize,
+    },
+}
+
+pub struct RecordPrinter {
+    steps: List<Destination> = List<Destination>.new(),
+}
+
+/// After projection and begin(Machine.print). The read plan already bounds
+/// the depth and total number of nodes visited here.
+pub fn (m: Machine).record_printer() RecordPrinter {
+    var printer = RecordPrinter{ .. }
+    if m.inputs.reader.is_projected() && !printer->bind(m, m.body) {
+        printer.steps->clear()
+    }
+    return printer
+}
+
+fn (printer: mut RecordPrinter)->bind(m: Machine, id: u32) bool {
+    let node: Node = m.program.nodes[usize(id)]
+    match node {
+        Node.Empty => printer.steps->push(Destination.Empty)
+        Node.Field => {
+            if node.of != query::IDENTITY {
+                return false
+            }
+            printer.steps->push(Destination.Field{ name: node.name })
+        }
+        Node.If => {
+            let condition: Node = m.program.nodes[usize(node.condition)]
+            match condition {
+                Node.Test => {
+                    if !printer->bind(m, node.then) {
+                        return false
+                    }
+                    let yes: usize = printer.steps.len() - 1
+                    if !printer->bind(m, node.otherwise) {
+                        return false
+                    }
+                    let no: usize = printer.steps.len() - 1
+                    printer.steps->push(
+                        Destination.Choose{ last: condition.last, yes: yes, no: no },
+                    )
+                }
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+    return true
+}
+
+pub fn (m: mut Machine)->print_record(printer: RecordPrinter, input: Value, io: std::Io) !Stop {
+    if input.kind != kind::OBJECT || printer.steps.len() == 0 {
+        try m->apply(input, io)
+        return
+    }
+    var at: usize = printer.steps.len() - 1
+    for {
+        let step: Destination = printer.steps[at]
+        match step {
+            Destination.Empty => return
+            Destination.Field => {
+                try m->print(m.field(input, step.name), io)
+                return
+            }
+            Destination.Choose => {
+                if try m->test_scalar(step.last, input.lent()) {
+                    at = step.yes
+                } else {
+                    at = step.no
+                }
+            }
+        }
+    }
+}

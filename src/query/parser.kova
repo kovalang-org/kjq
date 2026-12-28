@@ -729,6 +729,7 @@ fn (parser: mut Parser)->location(token: Token) u32 {
     parser.scratch->push(parser->text_node("file"))
     parser.scratch->push(parser->text_node(parser.file.clone()))
     parser.scratch->push(parser->text_node("line"))
+    parser.program.computed->push(u32(parser.program.numbers.len()))
     parser.scratch->push(parser->add_number("${line}"))
     return parser->add(Node.Object{ entries: parser->take_list(base) })
 }

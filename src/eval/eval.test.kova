@@ -589,6 +589,8 @@ test "only two written numbers compare beyond double precision" (sim: testing::W
         [.==1,.!=1,.<1,.<=1,.>1,.>=1] => 1.0000000000000000000001 => [false,true,false,false,true,true]
         [1==1.0000000000000000000001,(-1 < -0.99999999999999999999),0<1e-500] => null => [false,true,true]
         [(.+0)==1,(1+0)==.,(1|length)==.,-(-1)==.] => 1.0000000000000001 => [true,true,false,false]
+        [$__loc__.line==., .<=$__loc__.line, ($__loc__|.line)==.] => 1.0000000000000001 => [true,true,true]
+        $__loc__ => null => {"file":"<top-level>","line":1}
         [1.0000000000000001,1,1]|unique,group_by(.),min,max,index(1) => null => [1,1.0000000000000001] [[1,1],[1.0000000000000001]] 1 1.0000000000000001 1
         """, sim.io())
 }

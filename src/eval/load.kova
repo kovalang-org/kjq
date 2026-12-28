@@ -62,6 +62,9 @@ fn (m: mut Machine)->prepare() {
             m.numbers->push(literal)
         }
     }
+    for i in m.program.computed {
+        m.numbers[usize(i)] = Value.number(m.heap.number(m.numbers[usize(i)]))
+    }
     for i in m.strings.len()..<m.program.strings.len() {
         m.strings->push(m.heap->constant_string(m.program.strings[i]))
     }

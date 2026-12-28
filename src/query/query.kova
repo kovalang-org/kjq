@@ -345,6 +345,9 @@ pub struct Program {
     pub functions: List<Function> = List<Function>.new(),
     // As written, which JSON doesn't allow for all: `.5`, `1.`, `007`. Some start with `-`.
     pub numbers: List<String> = List<String>.new(),
+    // Those of them, by index and in order, that jq computes, the lines of `$__loc__`: they compare by
+    // their doubles alone.
+    pub computed: List<u32> = List<u32>.new(),
     pub strings: List<String> = List<String>.new(),
     // Each list's length, then its items.
     lists: List<u32> = List<u32>.new(),

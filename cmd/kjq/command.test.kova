@@ -88,6 +88,28 @@ test "line numbers follow jq reads, not file buffer boundaries" (sim: testing::W
     testing::expect(sim.stdout() == "1\n1\n3\n4\n")
 }
 
+test "an open string keeps its line feeds in the file they came from" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try write("a", "\u{1E}\"\n", io)
+    try write("c", "\u{1E}[]", io)
+    testing::expect(try main(["kjq", "--seq", "input_line_number", "a", "c"], io) == 0)
+    try write("a", "\u{1E}\"a\n\n\n", io)
+    try write("b", "\n\u{1E}{}\n", io)
+    testing::expect(try main(["kjq", "--seq", "input_line_number", "a", "b", "c"], io) == 0)
+    try write("a", "\u{1E}\"\n${" ".repeat(4088)}", io)
+    try write("b", "\u{1E}[]\n", io)
+    testing::expect(try main(["kjq", "--seq", "input_line_number", "a", "b"], io) == 0)
+    testing::expect(sim.stdout() == "\u{1E}0\n\u{1E}2\n\u{1E}0\n\u{1E}1\n")
+
+    try write("a", "\"\n\n\n", io)
+    try write("b", "\n", io)
+    try write("c", "\" []\n", io)
+    let before: usize = sim.stderr().len()
+    testing::expect(try main(["kjq", "-n", "input", "a", "b", "c"], io) == 5)
+    testing::expect(sim.stderr()[before..].starts_with("jq: error (at c:1): Invalid string"))
+    testing::expect(sim.stderr().ends_with("at line 5, column 1\n"))
+}
+
 test "a pending stream close can fall in the next read" (sim: testing::World) {
     try write("data", "\u{FEFF}${" ".repeat(4085)}[1]\n", sim.io())
     testing::expect(try main(["kjq", "--stream", "input_line_number", "data"], sim.io()) == 0)

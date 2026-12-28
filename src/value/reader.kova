@@ -383,7 +383,8 @@ fn (r: mut Reader)->count(to: usize) {
     } else {
         r.line += count_lines(read)
         r.column = read.len() - last - 1
-        r.read_end = to - r.column + JQ_READ
+        // A buffered token's last LF can precede the start of this file.
+        r.read_end = math::max(r.read_end, to - r.column + JQ_READ)
     }
     for r.read_end < to {
         r.read_end += JQ_READ + utf8_tail(r.buffer[..<r.read_end])
@@ -423,7 +424,9 @@ fn utf8_tail(bytes: []u8) usize {
 pub fn (r: mut Reader)->start_file() usize {
     r->count(r.at)
     r.read_end = r.end + JQ_READ
-    return r.lines_counted()
+    // An unfinished string still starts at `at`. Its LFs belong to the old file,
+    // but the parser still needs to count them for the stream's error position.
+    return r.lines_counted() + count_lines(r.buffer[r.at..<r.end])
 }
 
 pub fn (r: Reader).lines_counted() usize {

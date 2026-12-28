@@ -51,7 +51,7 @@ fn (m: mut Machine)->reduce(
     let place: usize = m.rests.len()
     m.rests->push(Rest{ step: Step.Keep{ place: u32(state) }, next: 0, .. })
     let update = Rest{
-        step: Step.Update{ fold: id, place: u32(state) },
+        step: m.then_step(fold.update, frame, tracks, u32(state)),
         next: u32(place),
         frame: frame,
         tracks: tracks,
@@ -90,7 +90,7 @@ fn (m: mut Machine)->foreach(
     }
     m.rests->push(extract)
     let update = Rest{
-        step: Step.Update{ fold: id, place: u32(state) },
+        step: m.then_step(fold.update, frame, tracks, u32(state)),
         next: u32(place),
         frame: frame,
         tracks: tracks,

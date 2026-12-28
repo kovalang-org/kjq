@@ -87,7 +87,7 @@ fn (m: mut Machine)->prepare() {
 
 // The value of a constant node.
 fn (m: mut Machine)->constant(node: u32, io: std::Io) Value {
-    let result: Value!Stop = m->one(node, 0, NULL, false, io)
+    let result: Value!Stop = m->descend(node, 0, NULL, false, io)
     if result.error != null {
         return NULL
     }

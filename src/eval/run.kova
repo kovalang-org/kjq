@@ -23,7 +23,8 @@ fn (m: mut Machine)->run(
     m.depth += 1
     let ended: !Stop
     if m.is_single(node, frame) {
-        ended = m->run_one(node, frame, input, tracks, next, io)
+        let child: Child = m.child_entry(node)
+        ended = m->run_one(node, frame, input, tracks, next, child, io)
     } else {
         ended = m->run_many(node, frame, input, tracks, next, io)
     }
@@ -39,10 +40,11 @@ fn (m: mut Machine)->run_one(
     input: Value,
     tracks: bool,
     next: u32,
+    child: Child,
     io: std::Io,
 ) !Stop {
     let trail: Trail = m.trail()
-    let result: Value!Stop = m->one(node, frame, input, tracks, io)
+    let result: Value!Stop = child(mut m, node, frame, input, tracks, io)
     if result.error == null {
         try m->emit(next, result, io)
     } else if result.error != Stop.None {
@@ -99,17 +101,12 @@ fn (m: mut Machine)->follow_each(
         match node {
             Node.Pipe => {
                 if !m.is_single(node.left, frame) {
-                    let rest = Rest{
-                        step: Step.Then{ node: node.right },
-                        next: next,
-                        frame: frame,
-                        tracks: tracks,
-                        ..
-                    }
+                    let step: Step = m.then_step(node.right, frame, tracks, null)
+                    let rest = Rest{ step: step, next: next, frame: frame, tracks: tracks, .. }
                     try m->run_with(node.left, frame, input, tracks, rest, io)
                     return
                 }
-                let left: Value = try m->one(node.left, frame, input, tracks, io)
+                let left: Value = try m->descend(node.left, frame, input, tracks, io)
                 input = left
                 id = node.right
             }
@@ -126,7 +123,7 @@ fn (m: mut Machine)->follow_each(
                     try m->branch(id, node, frame, input.lent(), tracks, next, io)
                     return
                 }
-                let holds: Value = try m->one(node.condition, frame, input.lent(), false, io)
+                let holds: Value = try m->descend(node.condition, frame, input.lent(), false, io)
                 if holds.is_truthy() {
                     id = node.then
                 } else {
@@ -138,7 +135,7 @@ fn (m: mut Machine)->follow_each(
                     try m->branch(id, node, frame, input.lent(), tracks, next, io)
                     return
                 }
-                let v: Value = try m->one(node.source, frame, input.lent(), false, io)
+                let v: Value = try m->descend(node.source, frame, input.lent(), false, io)
                 try m->bind(node.pattern, frame, v, io)
                 rounds->bind(frame)
                 id = node.body
@@ -184,7 +181,7 @@ fn (m: mut Machine)->branch(
     match node {
         Node.Iterate => {
             if m.is_single(node.of, frame) {
-                let of: Value = try m->one(node.of, frame, input, tracks, io)
+                let of: Value = try m->descend(node.of, frame, input, tracks, io)
                 try m->each(of, tracks, node.optional, next, io)
                 return
             }
@@ -323,7 +320,7 @@ fn (m: mut Machine)->each_operand(
     var found: Value = given.lent()
     for step + 1 < count && m.is_single(m.operand(node, step).node, frame) {
         let operand: Operand = m.operand(node, step)
-        let result: Value = try m->one(operand.node, frame, input, false, io)
+        let result: Value = try m->descend(operand.node, frame, input, false, io)
         let v: Value = try m->shape(node, step, m.operand_before(found, step), input, result)
         found = m.heap->set_item(found, operand.place, v)
         step += 1

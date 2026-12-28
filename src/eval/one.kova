@@ -6,9 +6,8 @@ import std
 import std::math
 import std::stack
 
-// The result of a node that has at most one. A nonzero height bounds the entire
-// remaining descent; otherwise check before descending even if just one operand
-// could call a function.
+// Fast entry for a subtree known not to recurse. Its children share that proof.
+// Check before unbounded descent; calls and scopes check at their own entry.
 fn (m: mut Machine)->one(
     first: u32,
     first_frame: u32,
@@ -104,7 +103,7 @@ fn (m: mut Machine)->one(
                 continue
             }
             Node.Pipe, Node.If, Node.Alternative => {
-                id = try m->next_node(node, frame, mut input, tracks, io)
+                id = try m->next_node(node, frame, mut input, tracks, Machine.one, io)
                 continue
             }
             Node.Call, Node.Scope => return try m->scoped(id, frame, input, tracks, io)
@@ -129,21 +128,47 @@ fn (m: mut Machine)->one(
     }
 }
 
+type Child = fn(mut Machine, u32, u32, Value, bool, std::Io) Value!Stop
+
+fn (m: Machine).child_entry(node: u32) Child {
+    if m.heights[usize(node)] >= SCOPED {
+        return Machine.scoped
+    }
+    return Machine.one
+}
+
+fn (m: mut Machine)->logical(
+    left: u32,
+    right: u32,
+    decisive: bool,
+    frame: u32,
+    input: Value,
+    io: std::Io,
+) Value!Stop {
+    let first: Value = try m->descend(left, frame, input.lent(), false, io)
+    if first.is_truthy() == decisive {
+        return Value.boolean(decisive)
+    }
+    let second: Value = try m->descend(right, frame, input, false, io)
+    return Value.boolean(second.is_truthy())
+}
+
 // The chosen branch is in tail position, including inside a recursive function.
 fn (m: mut Machine)->next_node(
     node: Node,
     frame: u32,
     input: mut Value,
     tracks: bool,
+    child: Child,
     io: std::Io,
 ) u32!Stop {
     match node {
         Node.Pipe => {
-            input.* = try m->one(node.left, frame, input, tracks, io)
+            input.* = try child(mut m, node.left, frame, input, tracks, io)
             return node.right
         }
         Node.If => {
-            let holds: Value = try m->one(node.condition, frame, input.lent(), false, io)
+            let holds: Value = try child(mut m, node.condition, frame, input.lent(), false, io)
             if holds.is_truthy() {
                 return node.then
             }
@@ -151,7 +176,7 @@ fn (m: mut Machine)->next_node(
         }
         Node.Alternative => {
             let trail: Trail = m.trail()
-            let left: Value!Stop = m->one(node.left, frame, input.lent(), tracks, io)
+            let left: Value!Stop = child(mut m, node.left, frame, input.lent(), tracks, io)
             if left.error != null {
                 if left.error != Stop.None {
                     return left.error
@@ -192,11 +217,8 @@ fn (m: mut Machine)->descend(
     tracks: bool,
     io: std::Io,
 ) Value!Stop {
-    if m.heights[usize(node)] != 0 {
+    if m.heights[usize(node)] < SCOPED {
         return try m->one(node, frame, input, tracks, io)
-    }
-    if stack::is_low() {
-        return try m->one_on_new_stack(node, frame, input, tracks, io)
     }
     return try m->scoped(node, frame, input, tracks, io)
 }
@@ -208,6 +230,9 @@ fn (m: mut Machine)->scoped(
     tracks: bool,
     io: std::Io,
 ) Value!Stop {
+    if stack::is_low() {
+        return try m->one_on_new_stack(node, frame, input, tracks, io)
+    }
     let depth: usize = m.depth
     m.depth += 1
     let frames: usize = m.frames.len()
@@ -250,7 +275,7 @@ fn (m: mut Machine)->follow(
                 id = try m->bind_one(node, frame, input, io)
             }
             Node.Pipe, Node.If, Node.Alternative => {
-                id = try m->next_node(node, frame, mut input, tracks, io)
+                id = try m->next_node(node, frame, mut input, tracks, Machine.descend, io)
             }
             Node.Call => {
                 if rounds.calls == 0 && !tracks && m.is_nested() {
@@ -272,10 +297,12 @@ fn (m: mut Machine)->follow(
                 frame = m->open_scope(frame, node.slots)
                 id = node.body
             }
+            Node.And => return try m->logical(node.left, node.right, false, frame, input, io)
+            Node.Or => return try m->logical(node.left, node.right, true, frame, input, io)
             Node.Binary => {
-                // Leave bounded expressions and filter argument lookup to one. Otherwise
-                // either operand can recurse; as in one, keep the right before the left.
-                if m.heights[usize(id)] != 0 || m.counts[usize(id)] == Count.ByArguments {
+                // As in one, keep the right before the left. Only a recursive
+                // operand needs to leave this loop on the stack.
+                if m.heights[usize(id)] != RECURSIVE {
                     return try m->one(id, frame, input, tracks, io)
                 }
                 let right: Value = try m->descend(node.right, frame, input.lent(), false, io)
@@ -283,11 +310,8 @@ fn (m: mut Machine)->follow(
                 let left: Value = try m->descend(node.left, frame, input, false, io)
                 return try m->operate(node.operator, left, held)
             }
-            Node.Field, Node.Index, Node.Negate, Node.And, Node.Or, Node.SameKey, Node.Empty => {
-                return try m->one(id, frame, input, tracks, io)
-            }
             _ => {
-                if m.heights[usize(id)] != 0 {
+                if m.heights[usize(id)] != RECURSIVE {
                     return try m->one(id, frame, input, tracks, io)
                 }
                 return try m->compute(node, frame, input, tracks, io)
@@ -321,10 +345,10 @@ fn (m: mut Machine)->compute(
         Node.Reduce => {
             let fold: query::Fold = m.program.folds[usize(node.fold)]
             if m.ignores_input(fold.source) {
-                let state: Value = try m->one(fold.initial, frame, input, tracks, io)
+                let state: Value = try m->descend(fold.initial, frame, input, tracks, io)
                 return try m->reduce(node.fold, state, frame, NULL, tracks, io)
             }
-            let state: Value = try m->one(fold.initial, frame, input.lent(), tracks, io)
+            let state: Value = try m->descend(fold.initial, frame, input.lent(), tracks, io)
             return try m->reduce(node.fold, state, frame, input, tracks, io)
         }
         Node.Label => return try m->until_break(node.slot, node.body, frame, input, tracks, io)
@@ -333,7 +357,7 @@ fn (m: mut Machine)->compute(
             return m->raise_break(label)
         }
         Node.Assign => {
-            let v: Value = try m->one(node.value, frame, input.lent(), false, io)
+            let v: Value = try m->descend(node.value, frame, input.lent(), false, io)
             let change = Change.Set{ value: m.heap->keep(v) }
             return try m->edit(node.path, change, frame, input, tracks, io)
         }
@@ -342,12 +366,12 @@ fn (m: mut Machine)->compute(
             return try m->edit(node.path, change, frame, input, tracks, io)
         }
         Node.Update => {
-            let v: Value = try m->one(node.value, frame, input.lent(), false, io)
+            let v: Value = try m->descend(node.value, frame, input.lent(), false, io)
             let change = Change.Operate{ operator: node.operator, value: m.heap->keep(v) }
             return try m->edit(node.path, change, frame, input, tracks, io)
         }
         Node.UpdateAlternative => {
-            let v: Value = try m->one(node.value, frame, input.lent(), false, io)
+            let v: Value = try m->descend(node.value, frame, input.lent(), false, io)
             let change = Change.Default{ value: m.heap->keep(v) }
             return try m->edit(node.path, change, frame, input, tracks, io)
         }
@@ -434,7 +458,7 @@ fn (m: mut Machine)->object(entries: u32, frame: u32, input: Value, io: std::Io)
                 _ => {}
             }
         }
-        var v: Value = try m->one(id, frame, input.lent(), false, io)
+        var v: Value = try m->descend(id, frame, input.lent(), false, io)
         if i % 2 == 1 {
             let key: Value = m.kept[base + i - 1]
             v = try m->member_value(id, key, input, v)
@@ -478,7 +502,7 @@ fn (m: mut Machine)->with_operands(
         } else {
             before = NULL
         }
-        let found: Value = try m->one(operand.node, frame, input.lent(), is_path, io)
+        let found: Value = try m->descend(operand.node, frame, input.lent(), is_path, io)
         var v: Value = try m->shape(node, step, before, input, found)
         // No step runs while the last is held. To keep a part of the input would mark it as shared,
         // and an assignment that has looked for its path could no longer change it in place.
@@ -566,7 +590,7 @@ fn (m: mut Machine)->collect_items(nodes: u32, frame: u32, input: Value, io: std
     for i in 0..<m.program.list(nodes).len() {
         let node: u32 = m.program.list(nodes)[i]
         if m.is_single(node, frame) {
-            let item: Value!Stop = m->one(node, frame, input.lent(), false, io)
+            let item: Value!Stop = m->descend(node, frame, input.lent(), false, io)
             if item.error == null {
                 m.kept->push(m.heap->keep(item))
             } else if item.error != Stop.None {

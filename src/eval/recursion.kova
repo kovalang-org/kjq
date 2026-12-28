@@ -1,0 +1,155 @@
+import kjq::query
+
+// Follow call edges straight to the callee's body. Starting with every node marked,
+// remove leaves, then nodes with no remaining successor. Exactly the nodes from which
+// a cycle is reachable survive. Arguments are children of the call, not of the callee.
+fn (m: mut Machine)->mark_recursion() {
+    if m.program.functions.len() == 0 {
+        return
+    }
+    var nodes = List<bool>.filled(m.program.nodes.len(), true)
+    var parameters = false
+    for {
+        var changed = false
+        for i, node in m.program.nodes {
+            if nodes[i] && !recursive(m.program, node, nodes, parameters) {
+                nodes[i] = false
+                changed = true
+            }
+        }
+        if changed {
+            continue
+        }
+        if parameters {
+            break
+        }
+        // A parameter can stand for any argument, including a call back to its
+        // caller. Only make that assumption if there really is a cycle.
+        for f in m.program.functions {
+            if nodes[usize(f.body)] {
+                parameters = true
+                break
+            }
+        }
+        if !parameters {
+            return
+        }
+        nodes = List<bool>.filled(nodes.len(), true)
+    }
+    for i, marked in nodes {
+        if marked {
+            m.heights[i] = RECURSIVE
+        }
+    }
+}
+
+fn any_recursive(nodes: []bool, items: []u32) bool {
+    for item in items {
+        if nodes[usize(item)] {
+            return true
+        }
+    }
+    return false
+}
+
+// Looked at with the node that binds it, so that a chain of functions through patterns needs one
+// round like any other. The parser bounds how deep a pattern is.
+fn recursive_pattern(q: query::Program, pattern: u32, nodes: []bool) bool {
+    let p: query::Pattern = q.patterns[usize(pattern)]
+    match p {
+        query::Pattern.Variable => return false
+        query::Pattern.Array => return any_recursive_pattern(q, q.list(p.items), nodes)
+        query::Pattern.Alternatives => return any_recursive_pattern(q, q.list(p.items), nodes)
+        query::Pattern.Object => {
+            for i, item in q.list(p.entries) {
+                if i % 2 == 0 {
+                    if nodes[usize(item)] {
+                        return true
+                    }
+                } else if recursive_pattern(q, item, nodes) {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+}
+
+fn any_recursive_pattern(q: query::Program, items: []u32, nodes: []bool) bool {
+    for item in items {
+        if recursive_pattern(q, item, nodes) {
+            return true
+        }
+    }
+    return false
+}
+
+// Lists every kind: one that is missed could recurse unseen and overflow the stack.
+fn recursive(q: query::Program, n: Node, nodes: []bool, parameters: bool) bool {
+    match n {
+        Node.Identity,
+        Node.Empty,
+        Node.Null,
+        Node.Boolean,
+        Node.Number,
+        Node.String,
+        Node.Format,
+        Node.SameKey,
+        Node.Break,
+        Node.Variable,
+        Node.Global,
+        Node.UnknownFunction,
+        Node.UnknownVariable => return false
+        Node.Parameter => return parameters
+        Node.Call => {
+            return (
+                nodes[usize(q.functions[usize(n.function)].body)]
+                || any_recursive(nodes, q.list(n.arguments))
+            )
+        }
+        Node.Builtin => return any_recursive(nodes, q.list(n.arguments))
+        Node.Comma => return any_recursive(nodes, q.list(n.items))
+        Node.Object => return any_recursive(nodes, q.list(n.entries))
+        Node.Interpolation => {
+            for i, item in q.list(n.parts) {
+                if i % 2 == 1 && nodes[usize(item)] {
+                    return true
+                }
+            }
+            return false
+        }
+        Node.Field => return nodes[usize(n.of)]
+        Node.Iterate => return nodes[usize(n.of)]
+        Node.Negate => return nodes[usize(n.of)]
+        Node.Array => return nodes[usize(n.body)]
+        Node.Scope => return nodes[usize(n.body)]
+        Node.Label => return nodes[usize(n.body)]
+        Node.Index => return any_recursive(nodes, [n.of, n.key])
+        Node.Slice => return any_recursive(nodes, [n.of, n.from, n.to])
+        Node.Pipe => return any_recursive(nodes, [n.left, n.right])
+        Node.Binary => return any_recursive(nodes, [n.left, n.right])
+        Node.And => return any_recursive(nodes, [n.left, n.right])
+        Node.Or => return any_recursive(nodes, [n.left, n.right])
+        Node.Alternative => return any_recursive(nodes, [n.left, n.right])
+        Node.Assign => return any_recursive(nodes, [n.path, n.value])
+        Node.Update => return any_recursive(nodes, [n.path, n.value])
+        Node.UpdateAlternative => return any_recursive(nodes, [n.path, n.value])
+        Node.Modify => return any_recursive(nodes, [n.path, n.update])
+        Node.If => return any_recursive(nodes, [n.condition, n.then, n.otherwise])
+        Node.Try => return any_recursive(nodes, [n.body, n.handler])
+        Node.Bind => {
+            return (
+                any_recursive(nodes, [n.source, n.body]) || recursive_pattern(q, n.pattern, nodes)
+            )
+        }
+        Node.Reduce => return recursive_fold(q, q.folds[usize(n.fold)], nodes)
+        Node.Foreach => return recursive_fold(q, q.folds[usize(n.fold)], nodes)
+    }
+}
+
+fn recursive_fold(q: query::Program, f: query::Fold, nodes: []bool) bool {
+    return (
+        any_recursive(nodes, [f.source, f.initial, f.update, f.extract])
+        || recursive_pattern(q, f.pattern, nodes)
+    )
+}

@@ -15,7 +15,7 @@ fn (m: mut Machine)->check_path(v: Value) !Stop {
 fn (m: mut Machine)->path_of(f: u32, frame: u32, input: Value, io: std::Io) Value!Stop {
     let trail: Trail = m.trail()
     m.at = input.lent()
-    let end: Value!Stop = m->one(f, frame, input.lent(), true, io)
+    let end: Value!Stop = m->descend(f, frame, input.lent(), true, io)
     if end.error != null {
         m->go_back(trail)
         return end.error
@@ -265,7 +265,7 @@ fn (m: mut Machine)->edit(
     m.kept->push(value::EMPTY_ARRAY)
     m.at = input.lent()
     if is_single {
-        let end: Value!Stop = m->one(f, frame, input.lent(), true, io)
+        let end: Value!Stop = m->descend(f, frame, input.lent(), true, io)
         if end.error != null {
             if end.error != Stop.None {
                 return end.error

@@ -1,7 +1,7 @@
 // Going deeper than one stack holds. A task has a stack of its own, 8 MiB: what is deeper goes on in
 // one, while the caller waits for it.
 //
-// Every recursion goes through `one`, `run` or `emit`, and each of them looks first whether the stack is
+// Every recursion goes through `one`, `scoped`, `run` or `emit`, and each of them looks first whether the stack is
 // low. What is left then is enough for one more step and all it calls: a regular expression, say, is
 // read by a recursion of its own.
 
@@ -46,7 +46,7 @@ fn (m: mut Machine)->one_on_new_stack(
     let result: Value!Stop
     let cpu: std::Cpu = io.cpu()
     taskgroup (cpu) {
-        result = spawn m->one(node, frame, input, tracks, io)
+        result = spawn m->descend(node, frame, input, tracks, io)
     }
     m->end_stack()
     if result.error != null {

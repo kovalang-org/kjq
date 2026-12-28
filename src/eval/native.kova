@@ -140,12 +140,13 @@ fn (m: mut Machine)->order_by(id: u32, f: u32, frame: u32, input: Value, io: std
     var mark: value::Mark = m.heap->mark()
     // Keep the full keys for an object's error message.
     let single: bool = input.kind == kind::ARRAY && m.is_single(f, frame)
+    let child: Child = m.child_entry(f)
     var wrapped = false
     for i in 0..<input.len() {
         let item: Value = m.child(input, i)
         let key: Value!Stop
         if single {
-            key = m->one(f, frame, item, false, io)
+            key = child(mut m, f, frame, item, false, io)
         } else {
             key = m->collect(f, frame, item, io)
         }
@@ -204,8 +205,14 @@ fn (m: mut Machine)->substitute(
     input: Value,
     io: std::Io,
 ) Value!Stop {
-    let pattern: Value = try m->one(m.program.list(arguments)[0], frame, input.lent(), false, io)
-    let flags: Value = try m->one(m.program.list(arguments)[1], frame, input.lent(), false, io)
+    let pattern: Value = try m->descend(
+        m.program.list(arguments)[0],
+        frame,
+        input.lent(),
+        false,
+        io,
+    )
+    let flags: Value = try m->descend(m.program.list(arguments)[1], frame, input.lent(), false, io)
     let replacement: u32 = m.program.list(arguments)[2]
     let base: usize = m.kept.len()
     m.kept->push(m.heap->keep(try m->search(function, input.lent(), pattern, flags)))

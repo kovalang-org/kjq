@@ -26,6 +26,15 @@ enum Step {
     // The node, with the result for its input.
     Then {
         node: u32,
+        state: ?u32,
+    },
+    Scoped {
+        node: u32,
+        state: ?u32,
+    },
+    Run {
+        node: u32,
+        state: ?u32,
     },
     // The node, once for each result.
     Also {
@@ -74,10 +83,6 @@ enum Step {
         fold: u32,
     },
     // The next round of a fold, whose state is at `place`.
-    Update {
-        fold: u32,
-        place: u32,
-    },
     Extract {
         fold: u32,
         place: u32,
@@ -161,6 +166,26 @@ fn (m: mut Machine)->emit(next: u32, result: Value, io: std::Io) !Stop {
     }
 }
 
+// A pipe feeds its result to the next filter. A fold feeds its state instead.
+fn (m: Machine).then_step(node: u32, frame: u32, tracks: bool, state: ?u32) Step {
+    if tracks || !m.is_single(node, frame) {
+        return Step.Run{ node: node, state: state }
+    }
+    if m.heights[usize(node)] >= SCOPED {
+        return Step.Scoped{ node: node, state: state }
+    }
+    return Step.Then{ node: node, state: state }
+}
+
+fn (m: mut Machine)->step_input(state: ?u32, result: Value) Value {
+    if state == null {
+        return result
+    }
+    let old: Value = m.kept[usize(state)]
+    m.kept[usize(state)] = NULL
+    return old
+}
+
 // From step to step as long as each has one result.
 fn (m: mut Machine)->go_on(first: u32, result: Value, io: std::Io) !Stop {
     var next: u32 = first
@@ -178,23 +203,20 @@ fn (m: mut Machine)->go_on(first: u32, result: Value, io: std::Io) !Stop {
                 return
             }
             Step.Then => {
-                let rest: Rest = m.rests[usize(next)]
-                if rest.tracks || !m.is_single(step.node, rest.frame) {
-                    try m->run(step.node, rest.frame, v, rest.tracks, rest.next, io)
-                    return
-                }
-                v = try m->one(step.node, rest.frame, v, false, io)
+                let frame: u32 = m.rests[usize(next)].frame
+                let input: Value = m->step_input(step.state, v)
+                v = try m->one(step.node, frame, input, false, io)
             }
-            Step.Update => {
+            Step.Run => {
                 let rest: Rest = m.rests[usize(next)]
-                let old: Value = m.kept[usize(step.place)]
-                m.kept[usize(step.place)] = NULL
-                let update: u32 = m.program.folds[usize(step.fold)].update
-                if rest.tracks || !m.is_single(update, rest.frame) {
-                    try m->run(update, rest.frame, old, rest.tracks, rest.next, io)
-                    return
-                }
-                v = try m->descend(update, rest.frame, old, false, io)
+                let input: Value = m->step_input(step.state, v)
+                try m->run(step.node, rest.frame, input, rest.tracks, rest.next, io)
+                return
+            }
+            Step.Scoped => {
+                let frame: u32 = m.rests[usize(next)].frame
+                let input: Value = m->step_input(step.state, v)
+                v = try m->scoped(step.node, frame, input, false, io)
             }
             Step.Bind => {
                 let rest: Rest = m.rests[usize(next)]

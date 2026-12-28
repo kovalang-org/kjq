@@ -61,7 +61,7 @@ fn (m: mut Machine)->unpack(base: usize, frame: u32, io: std::Io) ?u32!Stop {
                 if !m.is_single(key, frame) {
                     return key
                 }
-                try m->unpack_member(try m->one(key, frame, next.value.lent(), false, io))
+                try m->unpack_member(try m->descend(key, frame, next.value.lent(), false, io))
             }
             query::Pattern.Alternatives => panic("alternatives are not simple")
         }

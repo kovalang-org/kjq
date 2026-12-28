@@ -25,6 +25,7 @@ fn (m: mut Machine)->count_results() {
     for i, node in m.program.nodes {
         m.heights[i] = m.height(node)
     }
+    m->mark_recursion()
     m.counts = List<Count>.filled(m.program.nodes.len(), Count.One)
     m.pattern_counts = List<Count>.filled(m.program.patterns.len(), Count.One)
     var is_done = false
@@ -130,6 +131,11 @@ fn (m: Machine).count_of(node: Node) Count {
     }
 }
 
+// The scoped entry checks the stack itself. Neither tag is a height.
+const SCOPED: u8 = 17
+
+const RECURSIVE: u8 = 18
+
 // A small tree that gives one value or raises, without running a continuation or releasing
 // the heap. Children normally precede their parent; a forward reference stays unproved.
 fn (m: Machine).height(node: Node) u8 {
@@ -141,6 +147,7 @@ fn (m: Machine).height(node: Node) u8 {
         Node.String,
         Node.Global,
         Node.Variable => return 1
+        Node.Call, Node.Scope => return SCOPED
         Node.Negate => return m.above([node.of])
         Node.Field => {
             if !node.optional {

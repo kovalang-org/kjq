@@ -258,16 +258,93 @@ test "assignments" (sim: testing::World) {
         """, sim.io())
 }
 
-// The addition waits for the call, so every level still occupies stack space.
-test "non-tail calls fit in two stacks" (sim: testing::World) {
-    var m = Machine.new()
-    m.stacks = MAX_STACKS - 1
-    if value::IS_CHECKED {
-        // Development builds keep more on the stack to check each use of a value.
-        m.stacks = MAX_STACKS - 12
+test "only calls that can reach a cycle need the small entry" (sim: testing::World) {
+    // The names after the separator are the marked function bodies, including
+    // local definitions and the ones loaded from the built-in library.
+    let cases = """
+        def a: .; def b: a; b => -
+        def a: a; def b: a; def c: .; b => a b
+        def a: def b: a; b; a => a b
+        def a: def b: b; .; a => b
+        def g(x): 1+x; g(.) => -
+        def g(x): 1+x; def r: g(.+1|r); r => g r
+        def g(x): .; def r: g(r); r => r
+        def r: r; def g(x): def h: x; h; g(.) => r g h
+        def f: map(f); f => f
+        def f: . as {(f): $x} | $x; f => f
+        def f: reduce .[] as $x (.; f); f => f
+        def f: [foreach .[] as $x (.; .; f)]; f => f
+        def f: walk(.); f => f walk w map_values
+        def f: recurse(.[]?); f => f recurse r
+        def f: (.., paths, env); f => -
+        """
+    for line in cases.trim().split("\n") {
+        let at: usize = line.index_of(" => ") ?? 0
+        var m = Machine.new()
+        let loaded: !query::Refused = m->load(line[..<at], [], [], sim.io())
+        if loaded.error != null {
+            panic("${line}: ${loaded.error.messages[0]}")
+        }
+        var found = ""
+        for f in m.program.functions {
+            if m.heights[usize(f.body)] == RECURSIVE {
+                found->append(" ${m.program.strings[usize(f.name)]}")
+            }
+        }
+        if found == "" {
+            found = "-"
+        }
+        if found.trim() != line[(at + 4)..] {
+            panic("${line}: marked ${found}")
+        }
     }
-    let source = "def f: if . < 8000 then 1 + (.+1 | f) else 0 end; f"
-    testing::expect((own m).run_in(source, "0", sim.io()) == "8000")
+}
+
+// Two stacks leave room for the pending work, but not a full expression
+// dispatcher per level. Development builds also keep heap-use checks live.
+test "pending expressions fit their stack budget" (sim: testing::World) {
+    let cases = """
+        8000 .+1|f|.+1 => 8000
+        8000 (.+1|f)//0 => 0
+        8000 (.+1|f)|not => true
+        8000 if (.+1|f) then 1 else 2 end => 1
+        8000 .+1|f|f0 => 0
+        8000 . as $q|(.+1|f)|.+$q|1 => 1
+        5000 (.+1|f) and true => true
+        4000 -(.+1|f) => 0
+        2600 reduce (.+1|f) as $x (0; $x) => 0
+        4000 reduce 1 as $x ((.+1|f); .) => 0
+        2600 reduce 1 as $x (.; .+1|f) => 0
+        1200 foreach (.+1|f) as $x (0; $x) => 0
+        1200 foreach 1 as $x ((.+1|f); .) => 0
+        1200 foreach 1 as $x (.; .+1|f) => 0
+        2600 {a:(.+1|f)}|.a => 0
+        2600 [(.+1|f),2]|.[0] => 0
+        2600 [1][(.+1|f)-1] => 1
+        1200 [limit(1;.+1|f)]|.[0] => 0
+        8000 1+(.+1|f) => 8000
+        4000 try (.+1|f) catch . => 0
+        8000 (.+1|f) as $r|$r => 0
+        4000 first(.+1|f) => 0
+        4000 label $l|(.+1|f) => 0
+        2600 [.+1|f]|length => 1
+        """
+    for line in cases.trim().split("\n") {
+        let at: usize = line.index_of(" => ") ?? 0
+        let depth: String = line[..<4].clone()
+        let step: String = line[5..<at].clone()
+        let expected: String = line[(at + 4)..].clone()
+        var m = Machine.new()
+        m.stacks = MAX_STACKS - 1
+        if value::IS_CHECKED {
+            m.stacks = MAX_STACKS - 12
+        }
+        let source = "def f0: .; def f: if . < ${depth} then ${step} else 0 end; f == ${expected}"
+        let found: String = (own m).run_in(source, "0", sim.io())
+        if found != "true" {
+            panic("${line}: ${found}")
+        }
+    }
 }
 
 // Each repeats a step inside itself without end. None may overflow the stack.

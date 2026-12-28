@@ -119,56 +119,216 @@ pub fn append_literal(out: mut String, text: String) {
 
 /// The `f64` jq computes with for a literal that `scan_number` takes.
 pub fn literal_to_f64(text: String) f64 {
-    // Up to 17 digits: the nearest `f64`. A short text has no more, whatever else is in it.
-    if text.len() <= 17 {
-        let x: ?f64 = f64.parse(text)
-        if x != null {
-            return x
-        }
-    }
-    let d: Decimal = Decimal.of(text)
-    match d.kind {
-        DecimalKind.Nan => return f64.NAN
-        DecimalKind.Infinite => return d.infinity()
-        DecimalKind.Finite => {}
-    }
-    if d.digits <= 17 {
-        let x: ?f64 = f64.parse(text)
-        if x != null {
-            return x
-        }
-    }
-    // jq rounds to 17 digits first, which can end in another `f64` than rounding once.
+    let negative: bool = text[0] == '-'
+    let start = usize(u8(negative || text[0] == '+'))
+    var i: usize = start
     var digits: u64 = 0
-    var count: usize = 0
-    var rounding: u8 = '0'
-    var exact = true
-    for b in text[d.first..=d.last].bytes() {
-        if b == '.' {
-            continue
+    var point: usize = text.len()
+    for {
+        // At most nine significant digits so far leaves room for another eight.
+        for i + 8 <= text.len() && digits < 1000000000 {
+            let block: u64 = u64.from_little_endian(text[i..<(i + 8)])
+            // In the first non-digit byte, one of the two operations sets
+            // the high bit. Earlier digits cannot carry or borrow into it.
+            let outside: u64 = (block -% 0x3030303030303030) | (block +% 0x4646464646464646)
+            if (outside & 0x8080808080808080) != 0 {
+                break
+            }
+            digits = digits *% 100000000 +% eight_digits(block)
+            i +%= 8
         }
-        if count < 17 {
-            digits = digits * 10 + u64(b - '0')
-        } else if count == 17 {
-            rounding = b
-        } else if b != '0' {
-            exact = false
+        for i < text.len() {
+            let d: u8 = text[i] -% '0'
+            if d >= 10 || digits >= 10000000000000000 {
+                break
+            }
+            digits = digits *% 10 +% u64(d)
+            i +%= 1
+        }
+        if i == text.len() {
+            // A whole number needs only the cast. With a point, divide only
+            // when the cast and the power of ten are both exact (Clinger).
+            var x = f64(digits)
+            if point < i {
+                let places: usize = i -% point -% 1
+                if digits > 9007199254740992 || places > 22 {
+                    break
+                }
+                x /= POWERS[places]
+            }
+            if negative {
+                return -x
+            }
+            return x
+        }
+        if text[i] != '.' {
             break
         }
-        count += 1
+        point = i
+        i +%= 1
     }
-    if rounding > '5' || (rounding == '5' && (!exact || digits % 2 == 1)) {
-        digits += 1
+    if i == start {
+        if ascii::equal_ignore_case(text[start..], "nan") {
+            return f64.NAN
+        }
+        if negative {
+            return -f64.INF
+        }
+        return f64.INF
     }
-    var exponent: i64 = d.exponent
-    if d.digits > 17 {
-        exponent += i64(d.digits - 17)
-    }
-    let size: f64 = f64.parse("${digits}e${exponent}") ?? f64.INF
-    if d.negative {
+    let size: f64 = finish_decimal(text, start, i, point, digits)
+    if negative {
         return -size
     }
     return size
+}
+
+// Combine adjacent decimal digits in parallel, then pairs, then groups of four
+// (Lemire, “Number Parsing at a Gigabyte per Second”). Low byte first.
+fn eight_digits(block: u64) u64 {
+    let d: u64 = block -% 0x3030303030303030
+    let pairs: u64 = (d *% 10 +% (d >> 8)) & 0x00ff00ff00ff00ff
+    let groups: u64 = (pairs *% 100 +% (pairs >> 16)) & 0x0000ffff0000ffff
+    return (groups & 0xffff) *% 10000 +% (groups >> 32)
+}
+
+const POWERS: [_]f64 = [
+    1.0,
+    1e1,
+    1e2,
+    1e3,
+    1e4,
+    1e5,
+    1e6,
+    1e7,
+    1e8,
+    1e9,
+    1e10,
+    1e11,
+    1e12,
+    1e13,
+    1e14,
+    1e15,
+    1e16,
+    1e17,
+    1e18,
+    1e19,
+    1e20,
+    1e21,
+    1e22,
+]
+
+// `at` is past the first (at most 17) significant digits. `dot` is the
+// position of the point if seen, otherwise the length of the text.
+fn finish_decimal(text: String, start: usize, at: usize, dot: usize, prefix: u64) f64 {
+    var i: usize = at
+    var point: usize = dot
+    var digits: u64 = prefix
+    var dropped: usize = 0
+    if i < text.len() && text[i] -% '0' < 10 {
+        i = skip_digits(text, at)
+        dropped = i - at
+        if i < text.len() && text[i] == '.' {
+            point = i
+            i = skip_digits(text, point + 1)
+            dropped = i - at - 1
+        }
+        if rounds_up(text[at..<i], digits % 2 == 1, INPUT_PRECISION - 17) {
+            digits += 1
+        }
+    }
+    var exponent: i64 = 0
+    if i < text.len() {
+        exponent = scan_exponent(text[i..]) ?? 0
+    }
+    if point < i {
+        exponent -= i64(i - point - 1)
+    }
+    exponent = math::max(MIN_EXPONENT, exponent) + i64(dropped)
+
+    if exponent == 0 || digits == 0 {
+        return f64(digits)
+    }
+    // Even after a carry, digits <= 10^17. Multiplying by at most 125 fits
+    // in u64, and scaling by the remaining power of two is exact.
+    if exponent >= 1 && exponent <= 3 {
+        let five: [_]u64 = [1, 5, 25, 125]
+        return f64(digits * five[usize(exponent)]) * f64(1 << usize(exponent))
+    }
+    // Clinger: both operands exact, one correctly rounded operation.
+    if exponent >= -22 && exponent <= 22 && u64(f64(digits)) == digits {
+        if exponent < 0 {
+            return f64(digits) / POWERS[usize(-exponent)]
+        }
+        return f64(digits) * POWERS[usize(exponent)]
+    }
+    if exponent > 308 {
+        return f64.INF
+    }
+    // 2e-324 is less than half the least subnormal. Below exponent -340
+    // even a carry to 10^17 gives at most 1e-324.
+    if exponent <= -324 && (exponent < -340 || digits <= 2 * u64(POWERS[usize(-324 - exponent)])) {
+        return 0.0
+    }
+    // Reuse the unsigned text only if it needs no rounding and std accepts it.
+    if dropped == 0 && text[start] != '.' && text[i - 1] != '.' {
+        return f64.parse(text[start..]) ?? f64.INF
+    }
+    // std's exact fallback takes text, not a coefficient and exponent. Borrow
+    // a stack buffer for rounded or nonstandard literals (18 digits, e-340).
+    return parse_rounded(digits, exponent)
+}
+
+// jq reads with half-up rounding, then rounds to 17 digits with ties to even.
+// Of the discarded digits it keeps `limit` on input. An even prefix needs more
+// than .5000…; an odd one needs at least .5000…, so .4999… can carry into a tie.
+// In either borderline case the first digit beyond the limit decides the carry.
+fn rounds_up(tail: String, odd: bool, limit: usize) bool {
+    let guard: u8 = '5' - u8(odd)
+    if tail[0] != guard {
+        return tail[0] > guard
+    }
+    var count: usize = 1
+    for b in tail[1..].bytes() {
+        if b == '.' {
+            continue
+        }
+        if count == limit {
+            return b >= '5'
+        }
+        if odd && b != '9' {
+            return false
+        }
+        if !odd && b != '0' {
+            return true
+        }
+        count += 1
+    }
+    return false
+}
+
+fn parse_rounded(digits: u64, exponent: i64) f64 {
+    var buf = [23]u8.filled(0)
+    var i: usize = buf.len()
+    var e = u64(math::abs(exponent))
+    for e != 0 {
+        i -= 1
+        buf[i] = '0' + u8(e % 10)
+        e /= 10
+    }
+    if exponent < 0 {
+        i -= 1
+        buf[i] = '-'
+    }
+    i -= 1
+    buf[i] = 'e'
+    var d: u64 = digits
+    for d != 0 {
+        i -= 1
+        buf[i] = '0' + u8(d % 10)
+        d /= 10
+    }
+    return f64.parse(String.over(buf[i..])) ?? f64.INF
 }
 
 /// Compares two literals that `scan_number` takes, neither of them `nan`, by every digit they have:
@@ -250,7 +410,8 @@ enum DecimalKind implements std::Equality {
 // infinite, and the smallest its last digit may have. jq rounds what lies below the smallest; here
 // the number moves up to it.
 const MAX_POWER: i64 = 999999999
-const MIN_EXPONENT: i64 = -1147483646
+const INPUT_PRECISION: usize = 147_483_648
+const MIN_EXPONENT: i64 = -MAX_POWER - i64(INPUT_PRECISION) + 1
 
 // The parts of a number's text. The number is its digits, read as an integer, times ten to the
 // `exponent`.
@@ -411,11 +572,14 @@ fn scan_exponent(text: String) ?i64 {
     }
     let has_sign: bool = text.len() > 1 && (text[1] == '-' || text[1] == '+')
     let start: usize = 1 + usize(u8(has_sign))
-    if start == text.len() || skip_digits(text, start) != text.len() {
+    if start == text.len() {
         return null
     }
     var size: i64 = 0
     for b in text[start..].bytes() {
+        if b -% '0' >= 10 {
+            return null
+        }
         size = math::min(size * 10 + i64(b - '0'), 2 * MAX_POWER)
     }
     if has_sign && text[1] == '-' {

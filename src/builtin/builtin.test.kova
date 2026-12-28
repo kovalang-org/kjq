@@ -139,6 +139,35 @@ test "what differs in type isn't too deep to compare" {
     testing::expect(!found.is_truthy())
 }
 
+test "numeric key ties use digits only between two literals" {
+    var h = value::Heap.new()
+    let digits: value::Value = try h->read_text("[9007199254740993,9007199254740992,-0,1e1000,nan]")
+    let keys = Keys{
+        all: h->array([
+            h.item(digits, 0),
+            h.item(digits, 1),
+            value::Value.number(9007199254740992.0),
+            h.item(digits, 2),
+            value::Value.number(0.0),
+            h.item(digits, 3),
+            value::Value.number(f64.INF),
+            h.item(digits, 4),
+        ]),
+        are_wrapped: false,
+    }
+    for i in 0..<keys.all.len() {
+        let a: value::Value = keys.at(h, i)
+        let left = Entry.new(h, a, i)
+        for j in 0..<keys.all.len() {
+            let b: value::Value = keys.at(h, j)
+            let right = Entry.new(h, b, j)
+            let order: i32 = try compare(mut h, a, b)
+            testing::expect(keys.compare(h, left, right) == order)
+            testing::expect(try keys.is_same(mut h, left, right) == (order == 0))
+        }
+    }
+}
+
 test "a long array is sorted as a short one" {
     var h = value::Heap.new()
     let some: value::Value = try h->read_text("""

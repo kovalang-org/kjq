@@ -110,6 +110,55 @@ test "more than 17 digits are rounded to 17 first" {
     testing::expect(literal_to_f64("99999999999999999999") == 1e20)
 }
 
+test "rounding on input can make or break a tie at 17 digits" {
+    // Give the input room for two more digits instead of another 147 million.
+    // At .50, .501 rounds down to the tie while .505 rounds past it.
+    testing::expect(!rounds_up("5.01", false, 2))
+    testing::expect(rounds_up("505", false, 2))
+    testing::expect(rounds_up("501", false, 3))
+    // At .49, a carry into the tie rounds an odd prefix up.
+    testing::expect(!rounds_up("49499", true, 2))
+    testing::expect(rounds_up("49.5", true, 2))
+    testing::expect(!rounds_up("495", true, 3))
+    testing::expect(!rounds_up("495", false, 2))
+}
+
+test "conversion keeps the sign and rounds the decimal before the binary" {
+    // The second column is the decimal after jq's rounding, for one rounding to binary.
+    let cases: [_][2]String = [
+        ["-00000000.00000000000000000e+9999999999", "-0"],
+        ["-.2e-323", "-0"],
+        ["-2.4703282292062328e-324", "-5e-324"],
+        ["2.4703282292062327e-324", "0"],
+        ["2.22507385850720138e-308", "2.2250738585072014e-308"],
+        ["+0000000012345678.1234567895", "12345678.123456790"],
+        ["9007199254740993", "9007199254740992"],
+        ["9007199254740995", "9007199254740996"],
+        ["9007199254740993e-1", "900719925474099.3"],
+        ["9007199254740992e-22", "9007199254740992e-22"],
+        ["9007199254740992e+22", "9007199254740992e22"],
+        ["123456789012345665.0000000001", "12345678901234567e1"],
+        ["1234567890123456650.", "12345678901234566e2"],
+        ["18446744073709551615", "18446744073709552e3"],
+        ["99999999999999999999", "1e20"],
+        [".999999999999999995e-324", "0"],
+        [".999999999999999995e-323", "1e-323"],
+        ["+00000000000000000001.0e-324", "0"],
+        ["+.3e-323", "5e-324"],
+        ["-3.e-324", "-5e-324"],
+        ["+0003.0e-324", "5e-324"],
+        ["-0.0e99999999999999999999", "-0"],
+        ["179769313486231570e291", "1.7976931348623157e308"],
+    ]
+    for pair in cases {
+        let expected: f64 = f64.parse(pair[1]) ?? f64.NAN
+        testing::expect(f64.to_bits(literal_to_f64(pair[0])) == f64.to_bits(expected))
+    }
+    testing::expect(literal_to_f64("1e99999999999999999999") == f64.INF)
+    testing::expect(literal_to_f64("-1.7976931348623159e308") == -f64.INF)
+    testing::expect(f64.to_bits(literal_to_f64("-nAn")) == f64.to_bits(f64.NAN))
+}
+
 test "literals compare by all their digits" {
     // In order, equals side by side.
     let groups: [_][2]String = [

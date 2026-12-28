@@ -9,7 +9,9 @@ struct Entry {
     prefix: u64,
     place: u32,
     kind: u8,
-    // Among such keys of the same kind, the same prefix means the same key.
+    // A matching prefix of the same kind equals this key. For numbers one
+    // computed operand suffices: only two literals compare by all digits.
+    // NaN has its own prefix and is never exact.
     is_exact: bool,
 }
 
@@ -78,7 +80,7 @@ fn (keys: Keys).compare(h: value::Heap, a: Entry, b: Entry) ?i32 {
         }
         return 1
     }
-    if a.kind == b.kind && a.is_exact && b.is_exact {
+    if a.kind == b.kind && (a.is_exact || b.is_exact) {
         return 0
     }
     let left: value::Value = keys.at(h, usize(a.place))
@@ -313,7 +315,8 @@ fn (keys: Keys).is_same(h: mut value::Heap, a: Entry, b: Entry) bool!Raised {
         a.kind == b.kind
         && a.prefix == b.prefix
         && (
-            (a.is_exact && b.is_exact)
+            a.is_exact
+            || b.is_exact
             || try equal(mut h, keys.at(h, usize(a.place)), keys.at(h, usize(b.place)))
         )
     )

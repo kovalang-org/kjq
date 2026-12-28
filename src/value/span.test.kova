@@ -1,5 +1,6 @@
 import kjq::kind
 import std::testing
+import std::utf8
 
 // Check the representation as well as the bytes. A fallback should not
 // let every test pass if we stop recognizing compact containers.
@@ -152,5 +153,81 @@ test "compact text is whole characters" (sim: testing::World) {
                 testing::expect(try cut->read_with(s, piece, sim) == expected)
             }
         }
+    }
+}
+
+test "the length of a character is what std decodes" {
+    var bytes: [4]u8 = [0, 0, 0, 0]
+    for lead in 0..<256 {
+        bytes[0] = u8(lead)
+        for second in 0..<256 {
+            bytes[1] = u8(second)
+            for third in [_]u8([0x7F, 0x80, 0xBF, 0xC0]) {
+                bytes[2] = third
+                for fourth in [_]u8([0x7F, 0x80, 0xBF, 0xC0]) {
+                    bytes[3] = fourth
+                    var want: usize = 0
+                    if lead >= 128 {
+                        for n in 2..=4 {
+                            if want == 0 && utf8::is_valid(bytes[..<n]) {
+                                want = n
+                            }
+                        }
+                    }
+                    testing::expect(character_length(u32.from_little_endian(bytes)) == want)
+                }
+            }
+        }
+    }
+}
+
+test "names, prose and other scripts in one compact string" (sim: testing::World) {
+    let parts: [_]String = [
+        "José wrote ",
+        "Ævar Arnfjörð Bjarmason: ",
+        "é è à ç ù ê î ô û ë ï ü ",
+        "Санкт-Петербург, 東京都 ",
+        "a long run of plain text that goes on for more than two blocks of it ",
+        "\\n\\\"\\\\",
+    ]
+    for i in 0..<216 {
+        let text: String = "${parts[i % 6]}${parts[i / 6 % 6]}${parts[i / 36]}"
+        for end in ["", "é", "\xC3", "\x7F", "\\u00e9"] {
+            let s: String = "[\"${text}${end}\"]                "
+            var r = Reader.over(s)
+            r->project(List<Read>.new(), WRITE)
+            var h = Heap.new()
+            let is_same: bool = end == "" || end == "é"
+            testing::expect(((try r->next(mut h) ?? NULL).kind == SPAN) == is_same)
+            var whole = Reader.new()
+            whole->project(List<Read>.new(), WRITE)
+            testing::expect(
+                try whole->read_with(s, s.len(), sim) == try read_stream(s, s.len(), sim),
+            )
+        }
+    }
+}
+
+test "a read ends in plain text or just after a backslash" (sim: testing::World) {
+    for n in 0..<56 {
+        for start in ["", "é", "日本語 é é "] {
+            let text: String = "[\"${start}${"a".repeat(n)}"
+            let s: String = "${text}\\n${start}\"]                "
+            for piece in [text.len(), text.len() + 1] {
+                var r = Reader.new()
+                r->project(List<Read>.new(), WRITE)
+                testing::expect(try r->read_with(s, piece, sim) == "${text}\\n${start}\"]\n")
+            }
+        }
+    }
+}
+
+test "a member that is looked at doesn't keep its escapes" {
+    for text in ["é\\n", "plain\\n and long enough", "日本語日本語日本語\\n"] {
+        var r = Reader.over("{\"id\":\"${text}\",\"b\":\"${text}\"}                ")
+        r->project(List<Read>.from([Read{ key: "id", child: WHOLE, .. }]), OUTPUT | 2)
+        var h = Heap.new()
+        let v: Value = try r->next(mut h) ?? NULL
+        testing::expect(!h.text(h.member(v, "id") ?? NULL).contains("\\"))
     }
 }

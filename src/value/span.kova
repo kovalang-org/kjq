@@ -8,7 +8,7 @@ pub const WRITE: u32 = OUTPUT | NONE
 // lives in heap bytes; unlike a string it already includes its delimiters.
 const SPAN: u8 = 7
 
-fn (p: mut Parser)->span(s: []u8, at: mut usize, shift: usize, h: mut Heap, read: u32) ?Value {
+fn (p: Parser).span(s: []u8, at: mut usize, shift: usize, h: mut Heap, read: u32) ?Value {
     var names: u64 = 0
     if read != NONE {
         let edge: Read = p.edges[usize(read - 2)]
@@ -25,7 +25,7 @@ fn (p: mut Parser)->span(s: []u8, at: mut usize, shift: usize, h: mut Heap, read
         h.cells->push(EMPTY_OBJECT)
         h.cells->push(NULL)
     }
-    let end: usize = compact_end(s, at, 32, names, shift, mut h, mut p.checked)
+    let end: usize = compact_end(s, at, 32, names, shift, mut h)
     if end == 0 || end - at > usize(u32.MAX) || h.cells.len() - first > LINEAR + 1 {
         return null
     }
@@ -45,15 +45,7 @@ fn (p: mut Parser)->span(s: []u8, at: mut usize, shift: usize, h: mut Heap, read
 // A strict subset of the compact writer's language. A possible duplicate,
 // any different spelling or a short read sends the entire attempt back to
 // the parser. Like container, only append cells; the caller can undo that.
-fn compact_end(
-    s: []u8,
-    start: usize,
-    left: usize,
-    names: u64,
-    shift: usize,
-    h: mut Heap,
-    checked: mut Checked,
-) usize {
+fn compact_end(s: []u8, start: usize, left: usize, names: u64, shift: usize, h: mut Heap) usize {
     let object: bool = s[start] == '{'
     let closer: u8 = closing_for(u64(u8(object)))
     var i: usize = start +% 1
@@ -125,7 +117,7 @@ fn compact_end(
             let stop: mask8x16 = (b -% least >= count) | (b == quote) | (b == slash)
             i +%= 1 +% (stop.first() ?? 16)
             if s[i] != '"' {
-                i = compact_quote(s, i, !keep, mut checked)
+                i = compact_quote(s, i, !keep)
                 if i == 0 {
                     return 0
                 }
@@ -148,7 +140,7 @@ fn compact_end(
             if keep {
                 return 0
             }
-            i = compact_end(s, i, left - 1, 0, shift, mut h, mut checked)
+            i = compact_end(s, i, left - 1, 0, shift, mut h)
             if i == 0 {
                 return 0
             }
@@ -182,7 +174,7 @@ fn compact_end(
 
 // Only an unobserved string can keep its JSON escapes. A non-ASCII
 // sequence must be valid: the regular parser would otherwise repair it.
-fn compact_quote(s: []u8, start: usize, escaped: bool, checked: mut Checked) usize {
+fn compact_quote(s: []u8, start: usize, escaped: bool) usize {
     var i: usize = start
     for i +% 16 <= s.len() {
         let b: u8x16 = u8x16.load(s[i..<(i +% 16)])
@@ -209,14 +201,43 @@ fn compact_quote(s: []u8, start: usize, escaped: bool, checked: mut Checked) usi
                 _ => {}
             }
         }
-        if s[i] >= 128 {
-            let end: usize = checked->high_end(s, i)
-            if end != i {
-                i = end
-                continue
+        if s[i] < 128 {
+            return 0
+        }
+        // Characters of other scripts come in runs, so no new block for each.
+        for i +% 4 <= s.len() && s[i] >= 128 {
+            let n: usize = character_length(u32.from_little_endian(s[i..<(i +% 4)]))
+            if n == 0 {
+                return 0
             }
+            i +%= n
+        }
+    }
+    return 0
+}
+
+// The length of the valid non-ASCII character that four bytes, the first one
+// lowest, begin with, or 0. Each length is a constant behind a branch: one that
+// is computed would keep the next load waiting for it.
+fn character_length(four: u32) usize {
+    // C0 and C1 would spell ASCII.
+    if (four & 0xC0E0) == 0x80C0 && (four & 0x1E) != 0 {
+        return 2
+    }
+    if (four & 0xC0C0F0) == 0x8080E0 {
+        // Too long after E0 without this bit, half of a surrogate pair after ED with it.
+        let second: u32 = four & 0x200F
+        if second != 0 && second != 0x200D {
+            return 3
         }
         return 0
+    }
+    if (four & 0xC0C0C0F8) == 0x808080F0 {
+        // From F0 90 to F4 8F.
+        let second: u32 = four & 0x3007
+        if second != 0 && ((four & 4) == 0 || second == 4) {
+            return 4
+        }
     }
     return 0
 }

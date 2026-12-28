@@ -293,7 +293,7 @@ fn (p: mut Parser)->walk<D: Destination>(
                     if p.pause > 0 {
                         p.pause -%= 1
                     } else if p.depth + 128 < MAX_PARSE_DEPTH {
-                        part = p->span(bytes, mut i, shift, mut h, NONE)
+                        part = p.span(bytes, mut i, shift, mut h, NONE)
                         if part == null {
                             p->miss()
                         } else {

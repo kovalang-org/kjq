@@ -9,7 +9,7 @@ import std::utf8
 
 /// Why a text isn't JSON, in jq's words.
 pub struct JsonError implements std::Error, std::Format {
-    message: String,
+    pub message: String,
 }
 
 pub fn (e: JsonError).format(out: mut String) {
@@ -470,6 +470,16 @@ fn (p: mut Parser)->close_object(h: mut Heap, end: usize) Value!Fault {
 }
 
 fn (p: mut Parser)->leave() {
+    p.has_value = false
+    if p.depth == 1 {
+        // Back at the top, which has no items or keys to take up again.
+        p.items->clear()
+        p.outer->clear()
+        p.place = Place.Top
+        p.read = WHOLE
+        p.depth = 0
+        return
+    }
     p.items->keep_first(p.first)
     let outer: ?Outer = p.outer->pop()
     if outer != null {
@@ -479,7 +489,6 @@ fn (p: mut Parser)->leave() {
         p.keys = outer.keys
         p.depth -= 1 + usize(u8(p.place == Place.MemberValue))
     }
-    p.has_value = false
 }
 
 fn (p: mut Parser)->reset() {

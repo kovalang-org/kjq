@@ -18,6 +18,9 @@ test "a checked span is retained and moved as text" {
                 testing::expect(v.size == 3 && h.member(v, "items") == null)
                 testing::expect(h.member(v, "id") != null)
             }
+            var direct = ""
+            h.write(mut direct, v, COMPACT)
+            testing::expect(direct == s)
             var kept: [1]Value = [h->array([v.lent(), v.lent()])]
             h->release(mut mark, mut kept)
             var out = ""

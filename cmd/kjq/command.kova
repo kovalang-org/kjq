@@ -177,7 +177,8 @@ fn read_json(m: mut eval::Machine, text: String, flag: String) value::Value!Usag
 }
 
 fn (command: mut Command)->run_inputs(io: std::Io) u8 {
-    var mark: value::Mark = command.machine.heap->mark()
+    let mark: value::Mark = command.machine.heap->mark()
+    command.machine->begin(eval::Machine.print)
     var status: u8 = 0
     if command.options.is_null_input {
         status = command->run_one(value::NULL, io)
@@ -189,6 +190,7 @@ fn (command: mut Command)->run_inputs(io: std::Io) u8 {
                 let message: String = command.machine.shown(command.machine.raised)
                 if command.options.is_sequence {
                     stderr::print("jq: ignoring parse error: ${message}\n", io)
+                    command.machine.heap->reset(mark)
                     continue
                 }
                 stderr::print("jq: parse error: ${message}\n", io)
@@ -199,7 +201,7 @@ fn (command: mut Command)->run_inputs(io: std::Io) u8 {
                 break
             }
             status = command->run_one(input, io)
-            command.machine->release(mut mark)
+            command.machine.heap->reset(mark)
             if command.machine.halted != null {
                 break
             }
@@ -227,10 +229,15 @@ fn (command: mut Command)->run_inputs(io: std::Io) u8 {
 fn (command: mut Command)->run_one(input: value::Value, io: std::Io) u8 {
     let m: mut eval::Machine = mut command.machine
     let last: ?bool = m.output.last
-    let ended: !eval::Stop = m->start(input, eval::Machine.print, io)
+    let ended: !eval::Stop = m->apply(input, io)
     if ended.error == null {
         return 0
     }
+    return command->failed(last, io)
+}
+
+fn (command: mut Command)->failed(last: ?bool, io: std::Io) u8 {
+    let m: mut eval::Machine = mut command.machine
     // Before an error the results don't count for `--exit-status`.
     m.output.last = last
     m.output->flush(io)

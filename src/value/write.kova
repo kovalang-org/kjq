@@ -43,6 +43,23 @@ pub fn (h: Heap).write(out: mut String, value: Value, style: Style) {
 /// Appends `value` as JSON for a terminal. `colors` has the escape sequence before each: `null`,
 /// `false`, `true`, a number, a string, an array, an object, a key.
 pub fn (h: Heap).write_in_colors(out: mut String, value: Value, style: Style, colors: []String) {
+    if colors.len() > 0 || value.is_container() {
+        h.write_nested(mut out, value, style, colors)
+        return
+    }
+    // On its own a scalar needs no list of open containers.
+    h.check(value)
+    match value.kind {
+        SPAN => out->append(text_in(h.bytes, value))
+        NULL_KIND => out->append("null")
+        FALSE_KIND => out->append("false")
+        TRUE_KIND => out->append("true")
+        NUMBER_KIND => h.write_number(mut out, value)
+        _ => h.write_string(mut out, value, style)
+    }
+}
+
+fn (h: Heap).write_nested(out: mut String, value: Value, style: Style, colors: []String) {
     let has_colors: bool = colors.len() > 0
     var open = List<Level>.new()
     var v: Value = value

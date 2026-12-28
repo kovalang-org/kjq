@@ -113,6 +113,9 @@ pub struct Machine {
     pub has_grown: bool,
     // How many stacks are full.
     stacks: usize,
+    // Set by `begin`: the filter's outermost node, and whether it has at most one result.
+    body: u32,
+    is_body_single: bool,
     // What is done with the filter's results.
     sink: ?fn(mut Machine, Value, std::Io) !Stop,
     pub inputs: Inputs,
@@ -162,6 +165,8 @@ pub fn Machine.new() Machine {
         depth: 0,
         has_grown: false,
         stacks: 0,
+        body: 0,
+        is_body_single: false,
         sink: null,
         inputs: Inputs{ reader: value::Reader.new(), .. },
         output: Output.new(),
@@ -184,18 +189,36 @@ pub fn (m: mut Machine)->start(
     emit: own fn(mut Machine, Value, std::Io) !Stop,
     io: std::Io,
 ) !Stop {
-    let kept: usize = m.kept.len()
+    m->begin(emit)
+    try m->apply(input, io)
+}
+
+/// Sets up the outermost step once for a stream of inputs.
+pub fn (m: mut Machine)->begin(emit: own fn(mut Machine, Value, std::Io) !Stop) {
     m.sink = emit
+    m.body = m.program.units[0].body
+    m.is_body_single = m.is_single(m.body, 0)
+    if !m.is_body_single && m.rests.len() == 0 {
+        m.rests->push(Rest{ step: Step.Output, next: 0, .. })
+    }
+}
+
+/// Runs one input after `begin`.
+pub fn (m: mut Machine)->apply(input: Value, io: std::Io) !Stop {
+    let kept: usize = m.kept.len()
     m.passing = 0
-    let body: u32 = m.program.units[0].body
-    let ended: !Stop = m->run_with(
-        body,
-        0,
-        input,
-        false,
-        Rest{ step: Step.Output, next: 0, .. },
-        io,
-    )
+    if m.is_body_single {
+        let result: Value!Stop = m->descend(m.body, 0, input, false, io)
+        m.kept->keep_first(kept)
+        m.path->clear()
+        if result.error == null {
+            try m->put_out(result, io)
+        } else if result.error != Stop.None {
+            return result.error
+        }
+        return
+    }
+    let ended: !Stop = m->run(m.body, 0, input, false, 0, io)
     m.kept->keep_first(kept)
     m.path->clear()
     if ended.error != null {

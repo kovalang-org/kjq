@@ -300,8 +300,6 @@ test "only calls that can reach a cycle need the small entry" (sim: testing::Wor
     }
 }
 
-// Two stacks leave room for the pending work, but not a full expression
-// dispatcher per level. Development builds also keep heap-use checks live.
 test "pending expressions fit their stack budget" (sim: testing::World) {
     let cases = """
         8000 .+1|f|.+1 => 8000
@@ -347,7 +345,6 @@ test "pending expressions fit their stack budget" (sim: testing::World) {
     }
 }
 
-// Each repeats a step inside itself without end. None may overflow the stack.
 test "recursion without end is an error" (sim: testing::World) {
     let steps: [19]String = [
         "1 + f",
@@ -381,7 +378,6 @@ test "recursion without end is an error" (sim: testing::World) {
     }
 }
 
-// Results go from one stack to the next, and so do errors and early ends.
 test "many results deeper than one stack holds" (sim: testing::World) {
     let countdown: String = "def r: if . > 0 then (. - 1 | r), . else 0, error(\"end\") end; "
     expect_all("""
@@ -641,4 +637,63 @@ test "whole scalar runs preserve the first bound and give back a failed run" (si
         """, sim.io())
     let source = "[range(10000)] + [null] | . as $a | [map(.+1)[-2:],$a[-2:]]"
     testing::expect(run(source, "null", sim.io()) == "[[10000,1],[9999,null]]")
+}
+
+test "a stream of inputs shares nothing between them" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let filters: [_]String = [
+        ".",
+        "[.[]?]",
+        "[limit(2; .[]?)], first(.[]?)",
+        "if type == \"array\" then error(.) else . end",
+        "[.[]? | if . == 3 then error(\"three\") else . end]",
+        "label $out | .[]? | if . == 2 then ., break $out else . end",
+        "reduce .[]? as $x (0; if $x == 3 then error(\"r\") else . + $x end)",
+        "foreach .[]? as $x (0; . + $x; if . > 3 then error(\"f\") else [.] end)",
+        "def f($n): if $n == 0 then error(\"deep\") else [f($n - 1)] end; if . == {} then f(9) else . end",
+        "[path(.[]?)] | if length > 2 then error(\"p\") else . end",
+        "map_values(if . == 1 then empty else . end)",
+    ]
+    let inputs: [_]String = [
+        "{}",
+        "[1,2,3,4]",
+        "[]",
+        "[[1],{\"a\":[2,{\"b\":\"text\"}]}]",
+        "7",
+        "\"s\"",
+        "null",
+        "{}",
+    ]
+    for filter in filters {
+        var apart = ""
+        for input in inputs {
+            apart->append(run(filter, input, io))
+            apart->append("\n")
+        }
+        var m = Machine.new()
+        m.output.style = value::COMPACT
+        let loaded: !query::Refused = m->load(filter, [], [], io)
+        if loaded.error != null {
+            panic("a filter is refused")
+        }
+        let mark: value::Mark = m.heap->mark()
+        m->begin(Machine.print)
+        var together = ""
+        for input in inputs {
+            let v: Value!value::JsonError = m.heap->read_text(input)
+            if v.error != null {
+                panic("${v.error}")
+            }
+            let ended: !Stop = m->apply(v, io)
+            var shown: String = m.output.text.replace_all("\n", " ").trim().clone()
+            m.output.text->clear()
+            if ended.error == Stop.Raised {
+                shown->append(" error: ${m.shown(m.raised)}")
+            }
+            together->append(shown.trim())
+            together->append("\n")
+            m.heap->reset(mark)
+        }
+        testing::expect(together == apart)
+    }
 }

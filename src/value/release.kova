@@ -70,6 +70,14 @@ pub fn (h: mut Heap)->release(mark: mut Mark, kept: mut []Value) {
     mark.survived = h.settled - mark.size()
 }
 
+/// As `release` when nothing made since the mark is used again: also drops what was gathered for
+/// an array that was given up.
+pub fn (h: mut Heap)->reset(mark: Mark) {
+    h.gathered->keep_first(mark.gathered)
+    h->forget(mark, h.base_for(mark))
+    h.settled = 0
+}
+
 /// The heap when a function was called, for `end_call`.
 pub struct Call {
     mark: Mark = START,

@@ -83,6 +83,31 @@ test "a record separator cuts a container short across reads" (sim: testing::Wor
     }
 }
 
+test "a separator frees a silently discarded container across reads" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    sim.set_stdin("\x1E[1]\x1E${"[[1] \x1E".repeat(1000)}true\n")
+    var file = Pieces{ file: fs::FileReader.stdin(io), size: 5 }
+    var r = Reader.for_sequence()
+    var h = Heap.new()
+    h->string("x".repeat(20000))
+    var first: ?Value = null
+    var start: Mark = h->mark()
+    for {
+        let v: ?Value = try r->next_from(mut h, start)
+        if v == null {
+            testing::expect(try r->fill(mut file, io))
+        } else if first == null {
+            first = v
+            start = h->mark()
+        } else {
+            testing::expect(v.is_same(TRUE))
+            testing::expect(first.show(h) == "[1]")
+            testing::expect(h.size() == start.size())
+            break
+        }
+    }
+}
+
 test "events of a stream" (sim: testing::World) {
     let text: String = "[1,[],{\"a\":{\"b\":2}}] 3 {}\n[4,{\"c\":5 6\n{\"d\":7,8}\n[9,"
     let expected: String = """

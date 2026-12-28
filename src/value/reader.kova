@@ -126,30 +126,8 @@ pub fn (r: mut Reader)->finish() {
 /// The next value, or null if it needs more bytes or the stream has ended. After an error it can
 /// be called again: it goes on with the next line.
 pub fn (r: mut Reader)->next(h: mut Heap) ?Value!JsonError {
-    if !r.gives_errors {
-        return try r->read_next(mut h)
-    }
-    r.error_path = EMPTY_ARRAY
-    let v: ?Value!JsonError = r->read_next(mut h)
-    if v.error != null {
-        let message: Value = h->string(v.error.message)
-        return h->array([message, r.error_path])
-    }
-    return v
-}
-
-fn (r: mut Reader)->read_next(h: mut Heap) ?Value!JsonError {
-    if r.mark_read != null {
-        try r->skip_mark()
-    }
-    if r.is_sequence {
-        return try r->next_of_sequence(mut h)
-    }
-    if r.is_skipping {
-        r->skip_line()
-        if r.is_skipping {
-            return null
-        }
+    if r.is_sequence || r.is_skipping || r.mark_read != null {
+        return try r->next_from(mut h, h.fullness())
     }
     if r.parser.root != WHOLE && r.parser.place == Place.Top {
         if r.parser.pause > 0 {
@@ -165,16 +143,58 @@ fn (r: mut Reader)->read_next(h: mut Heap) ?Value!JsonError {
     if v.error == null {
         return v
     }
-    r->count(v.error.end)
-    r.at = v.error.end
+    return try r->failed(mut h, v.error)
+}
+
+/// Like `next`, but can reclaim a discarded sequence record even across fills. Take `start`
+/// before reading the value and keep it until `next_from` gives a value or an error.
+pub fn (r: mut Reader)->next_from(h: mut Heap, start: Mark) ?Value!JsonError {
+    if !r.gives_errors {
+        return try r->read_after_break(mut h, start)
+    }
+    r.error_path = EMPTY_ARRAY
+    let v: ?Value!JsonError = r->read_after_break(mut h, start)
+    if v.error != null {
+        let message: Value = h->string(v.error.message)
+        return h->array([message, r.error_path])
+    }
+    return v
+}
+
+fn (r: mut Reader)->read_after_break(h: mut Heap, start: Mark) ?Value!JsonError {
+    if r.mark_read != null {
+        try r->skip_mark()
+    }
+    if r.is_sequence {
+        return try r->next_of_sequence(mut h, start)
+    }
+    if r.is_skipping {
+        r->skip_line()
+        if r.is_skipping {
+            return null
+        }
+    }
+    if r.mark_read != null {
+        return null
+    }
+    return try r->next(mut h)
+}
+
+fn (r: mut Reader)->failed(h: mut Heap, cause: Fault) ?Value!JsonError {
+    r->count(cause.end)
+    r.at = cause.end
     r.is_skipping = r.at == 0 || r.buffer[r.at - 1] != '\n'
     r->reset_parser(mut h)
-    return JsonError{ message: "${v.error.message} at line ${r.line}, column ${r.column}" }
+    let message: String = "${cause.message} at line ${r.line}, column ${r.column}"
+    if r.gives_errors {
+        return h->array([h->string(message), r.error_path])
+    }
+    return JsonError{ message: own message }
 }
 
 // What stands before the next `RECORD` is read like a stream that ends there, only that a value cut
 // short by it is an error of its own. What comes before the first is dropped.
-fn (r: mut Reader)->next_of_sequence(h: mut Heap) ?Value!JsonError {
+fn (r: mut Reader)->next_of_sequence(h: mut Heap, start: Mark) ?Value!JsonError {
     for {
         let next: ?usize = r.buffer[r.at..<r.end].index_of(RECORD)
         if r.is_skipping {
@@ -205,6 +225,7 @@ fn (r: mut Reader)->next_of_sequence(h: mut Heap) ?Value!JsonError {
                     && v.error.message.starts_with("Unfinished JSON")
                     && is_space(r.before(end))
                 ) {
+                    h->reset(start)
                     continue
                 }
                 // At the top the events come before anything looks for a cut.

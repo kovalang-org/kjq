@@ -1,3 +1,5 @@
+import kjq::eval
+import kjq::value
 import std
 import std::fs
 import std::testing
@@ -26,6 +28,34 @@ fn expect_all(lines: String, sim: testing::World) {
 fn write(file: String, text: String, io: std::Io) !std::IoError {
     var writer = try fs::FileWriter.open(file, fs::IfExists.Truncate, io)
     try writer->write(text, io)
+}
+
+test "ignored sequence errors give back their heap space" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    sim.set_stdin("\x1E]".repeat(1000))
+    var command = Command{
+        machine: eval::Machine.new(),
+        options: Options{ command: "kjq", output: eval::Output.new(), is_sequence: true, .. },
+    }
+    let m: mut eval::Machine = mut command.machine
+    try m->load(".", [], [], io)
+    m.inputs.reader = value::Reader.for_sequence()
+    m.inputs.is_sequence = true
+    // Past the size at which a checked heap leaves released values in place.
+    m->string("x".repeat(20000))
+    let mark: value::Mark = m.heap->mark()
+    let before: value::Value = m->string("probe")
+    m.heap->reset(mark)
+    testing::expect(command->run_inputs(io) == 0)
+    testing::expect(command.machine->string("probe").is_same(before))
+    testing::expect(sim.stderr().count("ignoring parse error") == 1000)
+}
+
+test "slurping a damaged sequence keeps the good records around the errors" (sim: testing::World) {
+    sim.set_stdin("\x1E[1]\n${"\x1E]".repeat(1000)}\x1E[2]\n")
+    testing::expect(try main(["kjq", "--seq", "-sc", "."], sim.io()) == 0)
+    testing::expect(sim.stdout() == "\x1E[[1],[2]]\n")
+    testing::expect(sim.stderr().count("ignoring parse error") == 1000)
 }
 
 test "a runtime error at every split of the last line" (sim: testing::World) {

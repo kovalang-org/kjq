@@ -57,12 +57,16 @@ fn (inputs: mut Inputs)->lines_read(io: std::Io) usize {
 
 /// The next input, or null at the end. After an error it can be called again.
 pub fn (m: mut Machine)->next_input(io: std::Io) ?Value!Stop {
-    if !m.inputs.is_slurped {
-        if m.inputs.is_raw {
-            return m->next_line(io)
-        }
-        return try m->next_value(io)
+    if m.inputs.is_slurped {
+        return try m->slurp(io)
     }
+    if m.inputs.is_raw {
+        return m->next_line(io)
+    }
+    return try m->next_value(io)
+}
+
+fn (m: mut Machine)->slurp(io: std::Io) ?Value!Stop {
     if m.inputs.is_slurp_done {
         return null
     }
@@ -76,11 +80,8 @@ pub fn (m: mut Machine)->next_input(io: std::Io) ?Value!Stop {
     for {
         let v: ?Value!Stop = m->next_value(io)
         if v.error != null {
-            if !m.inputs.is_sequence {
-                m.kept->keep_first(base)
-                return v.error
-            }
-            stderr::print("jq: ignoring parse error: ${m.shown(m.raised)}\n", io)
+            m.kept->keep_first(base)
+            return v.error
         } else if v == null {
             break
         } else {
@@ -93,21 +94,48 @@ pub fn (m: mut Machine)->next_input(io: std::Io) ?Value!Stop {
 }
 
 fn (m: mut Machine)->next_value(io: std::Io) ?Value!Stop {
+    if m.inputs.is_sequence {
+        return try m->next_sequence(io)
+    }
     for {
         let v: ?Value!value::JsonError = m.inputs.reader->next(mut m.heap)
         if v.error != null {
-            return m->raise("${v.error}")
+            return m->raise(v.error.message)
         }
         if v != null || m.inputs.is_ended {
             return v
         }
-        if !m.inputs->open_next(io) {
-            m.inputs.reader->finish()
-            m.inputs.is_ended = true
-        } else if m.inputs.file != null {
-            let got: bool!std::IoError = m.inputs.reader->fill(mut m.inputs.file, io)
-            m.inputs->after_read(got.error == null && got, got.error, io)
+        m.inputs->refill(io)
+    }
+}
+
+// A separator may discard a partial record spanning several reads.
+fn (m: mut Machine)->next_sequence(io: std::Io) ?Value!Stop {
+    let start: value::Mark = m.heap->mark()
+    for {
+        let v: ?Value!value::JsonError = m.inputs.reader->next_from(mut m.heap, start)
+        if v.error != null {
+            if m.inputs.is_slurped {
+                stderr::print("jq: ignoring parse error: ${v.error.message}\n", io)
+                m.heap->reset(start)
+                continue
+            }
+            return m->raise(v.error.message)
         }
+        if v != null || m.inputs.is_ended {
+            return v
+        }
+        m.inputs->refill(io)
+    }
+}
+
+fn (inputs: mut Inputs)->refill(io: std::Io) {
+    if !inputs->open_next(io) {
+        inputs.reader->finish()
+        inputs.is_ended = true
+    } else if inputs.file != null {
+        let got: bool!std::IoError = inputs.reader->fill(mut inputs.file, io)
+        inputs->after_read(got.error == null && got, got.error, io)
     }
 }
 

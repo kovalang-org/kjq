@@ -58,6 +58,15 @@ test "a key bit collision rolls back completed children and only changes retry t
     testing::expect(r.parser.pause == 1023 && r.parser.delay == 1023)
 }
 
+test "a discarded container does not discard the next top-level string" (sim: testing::World) {
+    let s: String = "[1e03]\n\"hi\"\n4\n"
+    for piece in 1..=s.len() {
+        var r = Reader.new()
+        r->project(List<Read>.new(), NONE)
+        testing::expect(try r->read_with(s, piece, sim) == "[]\n\"hi\"\n4\n")
+    }
+}
+
 test "a repeated or escaped key still wins" (sim: testing::World) {
     for key in ["id", "\\u0069d"] {
         let s: String = "{\"id\":1,\"other\":2,\"${key}\":3}                "

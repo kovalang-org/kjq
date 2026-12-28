@@ -1,7 +1,6 @@
 import kjq::builtin
 import kjq::kind
 import kjq::query
-import kjq::value
 import std
 
 // Only the innermost operation can read two fields. Further right operands
@@ -429,7 +428,7 @@ fn (m: mut Machine)->test_scalar(last: u32, input: Value) bool!Stop {
                 if text.len() != digits.len() {
                     return test_order(op, i32(text.len()) - i32(digits.len()))
                 }
-                return test_order(op, value::compare_texts(text, digits))
+                return test_text(op, text, digits)
             }
         }
         let order: i32 = m.heap.numeric_order(
@@ -441,11 +440,7 @@ fn (m: mut Machine)->test_scalar(last: u32, input: Value) bool!Stop {
         return test_order(op, order)
     }
     if a.kind == kind::STRING {
-        match op {
-            query::Operator.Equal => return m.heap.text(a) == m.heap.text(b)
-            query::Operator.NotEqual => return m.heap.text(a) != m.heap.text(b)
-            _ => return test_order(op, value::compare_texts(m.heap.text(a), m.heap.text(b)))
-        }
+        return test_text(op, m.heap.text(a), m.heap.text(b))
     }
     if !a.is_container() {
         return test_order(op, 0)
@@ -479,4 +474,17 @@ fn (m: mut Machine)->truth(id: u32, frame: u32, input: Value, io: std::Io) bool!
     }
     let result: Value = try m->one(id, frame, input, false, io)
     return result.is_truthy()
+}
+
+// A predicate needs one comparison, not both equality and order.
+fn test_text(op: query::Operator, a: String, b: String) bool {
+    match op {
+        query::Operator.Equal => return a == b
+        query::Operator.NotEqual => return a != b
+        query::Operator.Less => return a < b
+        query::Operator.LessOrEqual => return a <= b
+        query::Operator.Greater => return a > b
+        query::Operator.GreaterOrEqual => return a >= b
+        _ => panic("not a comparison")
+    }
 }

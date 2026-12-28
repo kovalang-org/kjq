@@ -147,6 +147,10 @@ fn (p: mut Parser)->walk<D: Destination>(
     p.begun.end = 1
     var i: usize = at
     var shift: usize = h.bytes.len() -% i
+    // Only a whole document already open at refill can check ahead: doing it for
+    // every new value would scan the rest of the buffer once per small record.
+    var valid_to: usize = 0
+    let continued: bool = !D.selective() && p.depth > 0
     let quote: u8x16 = u8x16.filled('"')
     let backslash: u8x16 = u8x16.filled('\\')
     let least: u8x16 = u8x16.filled(0x20)
@@ -205,6 +209,15 @@ fn (p: mut Parser)->walk<D: Destination>(
                     let hit: ?usize = special.first()
                     if hit != null {
                         until +%= hit
+                        if continued && bytes[until] >= 128 {
+                            if until >= valid_to {
+                                let bad: ?usize = utf8::index_of_invalid(bytes[until..])
+                                valid_to = until + (bad ?? (len - until))
+                            }
+                            // A quote in the checked prefix ends a plain string. At an invalid
+                            // or incomplete character, resume the ordinary scanner right there.
+                            until = plain_end(bytes[..<valid_to], until, false)
+                        }
                         break
                     }
                     until +%= 16

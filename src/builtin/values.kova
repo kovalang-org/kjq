@@ -1,7 +1,6 @@
 import kjq::kind
 import kjq::value
 import std::math
-import std::utf8
 
 fn type_of(h: mut value::Heap, v: value::Value) value::Value!Raised {
     return h->string(v.type_name())
@@ -25,7 +24,7 @@ pub fn length_of(h: mut value::Heap, v: value::Value) value::Value!Raised {
             }
             return size
         }
-        STRING_KIND => return value::Value.number(f64(utf8::count(h.text(v))))
+        STRING_KIND => return value::Value.number(f64(h.code_points(v)))
         _ => return value::Value.number(f64(v.len()))
     }
 }

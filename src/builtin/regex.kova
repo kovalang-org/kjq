@@ -32,12 +32,12 @@
 // jq searches with Oniguruma, kjq with `std::regex`: `translate` rewrites the one's syntax into the
 // other's.
 import kjq::kind
+import kjq::text
 import kjq::value
 import std
 import std::ascii
 import std::math
 import std::regex
-import std::utf8
 
 pub enum RegexFunction implements std::Equality {
     Test,
@@ -367,7 +367,7 @@ fn (p: Pattern).matches(h: mut value::Heap, input: value::Value, spans: []Span) 
     var at: usize = 0
     var count: usize = 0
     for found in spans.chunks(p.groups.names.len()) {
-        count += utf8::count(h.text(input)[at..<found[0].from])
+        count += text::code_points(h.text(input)[at..<found[0].from])
         at = found[0].from
         groups->clear()
         for i, span in found {
@@ -377,8 +377,8 @@ fn (p: Pattern).matches(h: mut value::Heap, input: value::Value, spans: []Span) 
                 start = -1.0
                 len = 0.0
             } else {
-                start = f64(count + utf8::count(h.text(input)[at..<span.from]))
-                len = f64(utf8::count(h.text(input)[span.from..<span.to]))
+                start = f64(count + text::code_points(h.text(input)[at..<span.from]))
+                len = f64(text::code_points(h.text(input)[span.from..<span.to]))
             }
             let part: value::Value = part_at(input, span)
             var fields: [8]value::Value = [

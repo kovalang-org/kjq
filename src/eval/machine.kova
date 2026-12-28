@@ -240,7 +240,7 @@ pub struct Halt {
 }
 
 fn (m: mut Machine)->raise(message: String) Stop {
-    m.raised = m.heap->string(message)
+    m.raised = m.heap->system_string(message)
     return Stop.Raised
 }
 

@@ -18,6 +18,7 @@ kjq behaves as jq 1.8.2 built with glibc does, `LC_ALL=C`. What differs on purpo
 ## Command line
 
 - `-h` shows kjq's own text. `--build-configuration` and `$JQ_BUILD_CONFIGURATION` say `kjq`.
+- A library in a directory whose name isn't UTF-8 is found there; jq looks under the name with U+FFFD in it.
 - `--debug-dump-disasm` and `--debug-trace` are unknown options: there is no bytecode.
 
 ## Maths

@@ -154,6 +154,21 @@ test "a new file can continue a string but not a checked UTF-8 range" (sim: test
     testing::expect(sim.stdout() == "é\n�x\n😀\n")
 }
 
+test "the name of a file is repaired as jq does" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try fs::mkdir("/work\x80", io)
+    sim.set_env("HOME", "/work\x80")
+    try write("/work\x80/.jq", "def f: $__loc__.file;", io)
+    try write("q\xC3", "0\n", io)
+    let query: String = "input_filename, f | [length, indices(\"q\", \"j\"), @base64]"
+    testing::expect(try main(["kjq", "-c", query, "q\xC3"], io) == 0)
+    testing::expect(sim.stdout() == """
+        [2,[0],[],"ce+/vQ=="]
+        [10,[9],[8],"L3dvcmvvv70vLmpx"]
+
+        """)
+}
+
 test "raw lines span files but their numbers start again" (sim: testing::World) {
     let io: std::Io = sim.io()
     try write("a", "a\nb", io)

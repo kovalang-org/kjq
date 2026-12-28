@@ -2,7 +2,6 @@ import kjq::kind
 import kjq::text
 import kjq::value
 import std::math
-import std::utf8
 
 /// `v[key]`, for a key of any type; the value is lent. A slice's key is its object of `start` and
 /// `end`.
@@ -36,7 +35,7 @@ pub fn index(h: mut value::Heap, v: value::Value, key: value::Value) value::Valu
                     return h->slice(v, range.from, range.to)
                 }
                 STRING_KIND => {
-                    let count: usize = utf8::count(h.text(v))
+                    let count: usize = h.code_points(v)
                     let range: Range = try range_of(mut h, count, key)
                     if count == v.len() {
                         return v.part(range.from, range.to)

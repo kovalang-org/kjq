@@ -2,9 +2,7 @@ import std::math
 import std::utf8
 
 // jq's string functions. The strings are valid UTF-8, as every string in jq is; positions and
-// lengths count code points. What std does as jq does is not repeated here: `trim`, `trim_start` and
-// `trim_end` for `trim`, `ltrim` and `rtrim`, `ascii::lower` and `ascii::upper`, `utf8::count` for
-// `length`, `utf8::code_points` for `explode`.
+// lengths count code points.
 
 /// Appends `bytes` as jq makes a string of them, with U+FFFD for what isn't UTF-8. jq takes one for
 /// a sequence that is complete but stands for no character, where std's `utf8` takes one for each
@@ -18,6 +16,13 @@ pub fn append_text(out: mut String, bytes: []u8) {
         start = bad + invalid_length(bytes[bad..])
     }
     out->append(String.over(bytes[start..]))
+}
+
+/// The string jq makes of `bytes`.
+pub fn from_bytes(bytes: []u8) String {
+    var out = ""
+    append_text(mut out, bytes)
+    return out
 }
 
 // How many bytes jq replaces at once at the start of `bytes`, where valid UTF-8 ends.
@@ -85,6 +90,30 @@ pub iterator split(text: String, separator: String) String in text {
     }
 }
 
+// A block can start or end inside a character. Count only its first byte.
+fn continuations(block: u8x16) usize {
+    return ((block & u8x16.filled(0xC0)) == u8x16.filled(0x80)).count()
+}
+
+pub fn code_points(text: String) usize {
+    let bytes: []u8 = text.bytes()
+    var at: usize = 0
+    var count: usize = bytes.len()
+    for at +% 16 <= bytes.len() {
+        count -%= continuations(u8x16.load(bytes[at..<(at +% 16)]))
+        at +%= 16
+    }
+    // Often the whole string is a short run of ASCII.
+    for at < bytes.len() && bytes[at] < 128 {
+        at +%= 1
+    }
+    for at < bytes.len() {
+        count -%= usize((bytes[at] & 0xC0) == 0x80)
+        at +%= 1
+    }
+    return count
+}
+
 /// `indices` of a string in a string: where each `part` starts, overlapping ones too; none for an
 /// empty `part`.
 pub iterator indices(text: String, part: String) usize {
@@ -94,10 +123,13 @@ pub iterator indices(text: String, part: String) usize {
     var at: usize = 0
     var position: usize = 0
     for let skipped = text[at..].index_of(part) {
-        position += utf8::count(text[at..<(at + skipped)])
+        position += code_points(text[at..<(at + skipped)])
         yield position
         // Past the first character of the match.
-        at = skip_code_points(text, at + skipped, 1)
+        at += skipped + 1
+        for at < text.len() && (text[at] & 0xC0) == 0x80 {
+            at +%= 1
+        }
         position += 1
     }
 }
@@ -116,6 +148,10 @@ pub fn slice(text: String, start: usize, end: usize) String in text {
 fn skip_code_points(text: String, start: usize, count: usize) usize {
     var at: usize = start
     var left: usize = count
+    for left >= 16 && at +% 16 <= text.len() {
+        left -%= 16 -% continuations(u8x16.load(text.bytes()[at..<(at +% 16)]))
+        at +%= 16
+    }
     for at < text.len() {
         if (text[at] & 0xC0) != 0x80 {
             if left == 0 {

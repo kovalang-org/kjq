@@ -1,3 +1,4 @@
+import kjq::text
 import std
 import std::mem
 import std::utf8
@@ -727,7 +728,7 @@ fn (parser: mut Parser)->location(token: Token) u32 {
     let base: usize = parser.scratch.len()
     let line: usize = parser.source[..<token.start].count("\n") + 1
     parser.scratch->push(parser->text_node("file"))
-    parser.scratch->push(parser->text_node(parser.file.clone()))
+    parser.scratch->push(parser->text_node(text::from_bytes(parser.file)))
     parser.scratch->push(parser->text_node("line"))
     parser.program.computed->push(u32(parser.program.numbers.len()))
     parser.scratch->push(parser->add_number("${line}"))

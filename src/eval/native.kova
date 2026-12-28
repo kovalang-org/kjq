@@ -63,7 +63,7 @@ fn (m: mut Machine)->call_native(
             if m.inputs.name == null {
                 return NULL
             }
-            return m.heap->string(m.inputs.name)
+            return m.heap->system_string(m.inputs.name)
         }
         INPUT_LINE_NUMBER => return Value.number(f64(m.inputs->lines_read(io)))
         NOW => {
@@ -101,12 +101,12 @@ fn (m: mut Machine)->call_native(
         SEARCH_LIST => {
             let start: usize = m.kept.len()
             for path in m.library_paths {
-                m.kept->push(m.heap->string(path))
+                m.kept->push(m.heap->system_string(path))
             }
             return m.heap->array(m.kept[start..])
         }
-        PROGRAM_ORIGIN => return m.heap->string(m.program_origin)
-        JQ_ORIGIN => return m.heap->string(m.jq_origin)
+        PROGRAM_ORIGIN => return m.heap->system_string(m.program_origin)
+        JQ_ORIGIN => return m.heap->system_string(m.jq_origin)
         MODULE_META => return try m->module_meta(input, io)
         _ => {}
     }

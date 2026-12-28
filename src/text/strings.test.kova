@@ -1,5 +1,6 @@
 import std::hex
 import std::testing
+import std::utf8
 
 fn pieces(text: String, separator: String) String {
     var out = ""
@@ -57,6 +58,48 @@ test "indices count code points and overlap" {
     testing::expect(positions("éaéaé", "éaé") == "0 2 ")
     testing::expect(positions("abc", "") == "")
     testing::expect(positions("", "a") == "")
+}
+
+test "count at every byte length and alignment" {
+    let unit = "aé日😀"
+    var text = ""
+    for _ in 0..<12 {
+        text->append(unit)
+    }
+    for start in 0..<16 {
+        for size in 0..=100 {
+            var s = ""
+            for _ in 0..<start {
+                s->push('x')
+            }
+            s->append(text[..<(size / 10 * 10)])
+            for _ in 0..<(size % 10) {
+                s->push('a')
+            }
+            let part: String = s[start..]
+            testing::expect(code_points(part) == utf8::count(part))
+        }
+    }
+}
+
+test "count and skip across block boundaries" {
+    let unit = "aé日😀bcdefghijklmnop"
+    let text = "${unit}${unit}${unit}${unit}${unit}"
+    var offsets = List<usize>.new()
+    for i, b in text.bytes() {
+        if (b & 0xC0) != 0x80 {
+            offsets->push(i)
+        }
+    }
+    offsets->push(text.len())
+    for i, start in offsets {
+        for j in i..<offsets.len() {
+            let piece: String = text[start..<offsets[j]]
+            testing::expect(code_points(piece) == utf8::count(piece))
+            testing::expect(slice(text, i, j) == piece)
+            testing::expect(skip_code_points(text, start, j - i) == offsets[j])
+        }
+    }
 }
 
 test "slices count code points" {

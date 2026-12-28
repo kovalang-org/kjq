@@ -52,13 +52,17 @@ pub fn (m: mut Machine)->print(v: Value, io: std::Io) !Stop {
             m.heap.write_in_colors(mut output.text, v, output.style, output.colors)
         }
     }
+    output->finish(v.is_truthy(), io)
+}
+
+fn (output: mut Output)->finish(truthy: bool, io: std::Io) {
     if output.has_newlines {
         output.text->push('\n')
     }
     if output.ends_with_nul {
         output.text->push(0)
     }
-    output.last = v.is_truthy()
+    output.last = truthy
     if output.is_unbuffered || output.text.len() >= BLOCK {
         output->flush(io)
     }

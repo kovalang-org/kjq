@@ -9,6 +9,10 @@ enum Destination {
     Field {
         name: u32,
     },
+    Object {
+        start: usize,
+        end: usize,
+    },
     Choose {
         last: u32,
         yes: usize,
@@ -16,7 +20,13 @@ enum Destination {
     },
 }
 
+struct Member {
+    prefix: String,
+    name: u32,
+}
+
 pub struct RecordPrinter {
+    members: List<Member> = List<Member>.new(),
     steps: List<Destination> = List<Destination>.new(),
 }
 
@@ -40,6 +50,7 @@ fn (printer: mut RecordPrinter)->bind(m: Machine, id: u32) bool {
             }
             printer.steps->push(Destination.Field{ name: node.name })
         }
+        Node.Object => return printer->bind_object(m, m.program.list(node.entries))
         Node.If => {
             let condition: Node = m.program.nodes[usize(node.condition)]
             match condition {
@@ -78,6 +89,10 @@ pub fn (m: mut Machine)->print_record(printer: RecordPrinter, input: Value, io: 
                 try m->print(m.field(input, step.name), io)
                 return
             }
+            Destination.Object => {
+                m->print_object(printer.members[step.start..<step.end], input, io)
+                return
+            }
             Destination.Choose => {
                 if try m->test_scalar(step.last, input.lent()) {
                     at = step.yes
@@ -87,4 +102,60 @@ pub fn (m: mut Machine)->print_record(printer: RecordPrinter, input: Value, io: 
             }
         }
     }
+}
+
+// Only literal, distinct keys have a fixed order. Include the separator
+// in the quoted key so that nothing but the fields varies between rows.
+fn (printer: mut RecordPrinter)->bind_object(m: Machine, entries: []u32) bool {
+    let out: Output = m.output
+    if entries.len() == 0 || !out.style.is_compact || out.style.sort_keys || out.colors.len() != 0 {
+        return false
+    }
+    let start: usize = printer.members.len()
+    var keys = Set<String>.new()
+    for i in 0..<(entries.len() / 2) {
+        let key: Node = m.program.nodes[usize(entries[2 * i])]
+        let field: Node = m.program.nodes[usize(entries[2 * i + 1])]
+        let text: u32
+        match key {
+            Node.String => text = key.text
+            _ => return false
+        }
+        let name: u32
+        match field {
+            Node.Field => {
+                if field.of != query::IDENTITY {
+                    return false
+                }
+                name = field.name
+            }
+            _ => return false
+        }
+        let spelling: String = m.program.strings[usize(text)]
+        if keys.contains(spelling) {
+            return false
+        }
+        keys->add(spelling.clone())
+        var prefix = ","
+        if i == 0 {
+            prefix = "{"
+        }
+        m.heap.write(mut prefix, m.strings[usize(text)], out.style)
+        prefix->push(':')
+        printer.members->push(Member{ prefix: own prefix, name: name })
+    }
+    printer.steps->push(Destination.Object{ start: start, end: printer.members.len() })
+    return true
+}
+
+fn (m: mut Machine)->print_object(members: []Member, input: Value, io: std::Io) {
+    // Each field stays at its input depth, within the JSON reader's
+    // depth limit. No member can fail after the first byte is written.
+    for member in members {
+        let v: Value = m.field(input, member.name)
+        m.output.text->append(member.prefix)
+        m.heap.write(mut m.output.text, v, m.output.style)
+    }
+    m.output.text->push('}')
+    m.output->finish(true, io)
 }

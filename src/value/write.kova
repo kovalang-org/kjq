@@ -95,9 +95,9 @@ fn (h: Heap).write_nested(out: mut String, value: Value, style: Style, colors: [
                         continue
                     }
                     if is_object {
-                        out->append("{")
+                        out->push('{')
                     } else {
-                        out->append("[")
+                        out->push('[')
                     }
                     var level = Level{
                         next: usize(v.at),
@@ -134,7 +134,7 @@ fn (h: Heap).write_nested(out: mut String, value: Value, style: Style, colors: [
                     if has_colors {
                         out->append(colors[level.color()])
                     }
-                    out->append(",")
+                    out->push(',')
                 }
                 if has_colors {
                     out->append(RESET)
@@ -156,12 +156,12 @@ fn (h: Heap).write_nested(out: mut String, value: Value, style: Style, colors: [
                         out->append(RESET)
                         out->append(colors[level.color()])
                     }
-                    out->append(":")
+                    out->push(':')
                     if has_colors {
                         out->append(RESET)
                     }
                     if !style.is_compact {
-                        out->append(" ")
+                        out->push(' ')
                     }
                     at += 1
                 }
@@ -197,9 +197,9 @@ fn (level: Level).color() usize {
 
 fn close(out: mut String, is_object: bool) {
     if is_object {
-        out->append("}")
+        out->push('}')
     } else {
-        out->append("]")
+        out->push(']')
     }
 }
 
@@ -219,7 +219,7 @@ fn new_line(out: mut String, depth: usize, style: Style) {
     if style.is_compact {
         return
     }
-    out->append("\n")
+    out->push('\n')
     var width: usize = depth * style.indent
     if style.indent_byte != ' ' {
         for _ in 0..<width {

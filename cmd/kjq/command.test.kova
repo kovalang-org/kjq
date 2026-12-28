@@ -169,6 +169,12 @@ test "the name of a file is repaired as jq does" (sim: testing::World) {
         """)
 }
 
+test "broken UTF-8 in a filter is repaired as jq does" (sim: testing::World) {
+    let query: String = "[\"\xED\xA0\x80\", \"a\xF0\x9F\", \"\x80\x80\"] | map(length)"
+    testing::expect(try main(["kjq", "-nc", query], sim.io()) == 0)
+    testing::expect(sim.stdout() == "[1,2,2]\n")
+}
+
 test "raw lines span files but their numbers start again" (sim: testing::World) {
     let io: std::Io = sim.io()
     try write("a", "a\nb", io)

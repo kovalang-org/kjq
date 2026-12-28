@@ -1,7 +1,6 @@
 import kjq::text
 import std
 import std::mem
-import std::utf8
 
 // jq's grammar (parser.y), by descent: `query` for what binds weaker than operators, `expression`
 // for the operators, `term` for the rest. Only definitions and what stands in brackets of some kind
@@ -79,7 +78,7 @@ struct PendingOperator {
 pub fn (program: mut Program)->parse(file: own String, source: String, part: Part) !Refused {
     var parser = Parser{
         // As jq's strings, which never hold broken UTF-8.
-        source: utf8::replace_invalid(source),
+        source: text::from_bytes(source),
         file: own file,
         program: mem::replace(mut program, Program.new()),
         frames: List<Frame>.from([Frame{ parent: 0, is_real: true, .. }]),

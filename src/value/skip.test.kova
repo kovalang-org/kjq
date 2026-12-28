@@ -157,6 +157,45 @@ test "only a retained array item needs placeholders before it" (sim: testing::Wo
     }
 }
 
+test "discard runs stop before each wanted index and resume at nested commas" (
+    sim: testing::World,
+) {
+    let prefix: String = "[[0],{},[1,2],\"keep\",[3],false,{\"x\":[4,5]},6,"
+    for tail in ["[7],{}", "[7],", "[7],{\"a\":[8,\n]}", "[7],\"\\q\"", "[7] 8"] {
+        let s: String = "${prefix}${tail}]                    "
+        let expected: String
+        if tail == "[7],{}" {
+            expected = "[null,null,null,\"keep\",null,null,null,6]\n"
+        } else {
+            expected = try read_stream(s, s.len(), sim)
+        }
+        for n in 1..=s.len() {
+            var r = Reader.new()
+            r->project(
+                List<Read>.from([
+                    Read{ index: 3, child: WHOLE, .. },
+                    Read{ index: 7, child: WHOLE, next: 2, .. },
+                ]),
+                3,
+            )
+            // Skip speculation on the empty piece and the complete root.
+            r.parser.pause = 2
+            testing::expect(try r->read_with(s, n, sim) == expected)
+        }
+    }
+}
+
+test "a discard run doesn't try the same partial child twice" {
+    var p = Parser{ .. }
+    var h = Heap.new()
+    try p->open(Place.Item, 1, NONE)
+    let s: String = "[1],[\"a long string cut before its closing quote"
+    var at: usize = 0
+    testing::expect(try p->projected_child(s.bytes(), mut at, mut h, NONE) == null)
+    testing::expect(at == 4 && p.keys.skipped == 1)
+    testing::expect(p.pause == 1 && p.delay == 1)
+}
+
 test "a missed step retries once in the parser and a hit clears the delay" {
     var r = Reader.over("{} 1 2{}{}{}{}{}{}{}{}{}{}{}{}")
     r->project(List<Read>.new(), NONE)

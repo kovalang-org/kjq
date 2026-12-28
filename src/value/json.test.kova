@@ -78,6 +78,16 @@ test "whole documents across reads with and without a compact output request" (
     }
 }
 
+test "plain number runs stop before partial or noncanonical tokens" (sim: testing::World) {
+    for tail in ["3]", "4e2]", "0.001]", "[0],null]", "]", "3 4]", "5e", "6x]"] {
+        let text: String = "[[1,-2,3.5],[-1,20,${tail}]"
+        let expected: String = try read_stream(text, 1, sim)
+        for piece in 2..=text.len() {
+            testing::expect(try read_stream(text, piece, sim) == expected)
+        }
+    }
+}
+
 test "a record separator cuts a container short across reads" (sim: testing::World) {
     let text: String = "\u{FEFF}\x1E[\x1E2\n\x1E{\n\x1E3\n\x1E{\"x\":\x1E4\n\x1E]\x1E\x1E[\x1E\x1E5\n"
     let expected: String = """

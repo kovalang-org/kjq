@@ -39,9 +39,9 @@ struct Outer {
 struct Keys {
     starts: u64 = 0,
     ends: u64 = 0,
-    child: u32 = WHOLE,
     // Discarded members, or array positions since the last retained item.
     skipped: usize = 0,
+    child: u32 = WHOLE,
     may_repeat: bool = false,
 }
 
@@ -82,6 +82,8 @@ struct Parser {
     depth: usize = 0,
     // What is known of a token that the last call left unfinished. `end` counts from its start.
     begun: Token = Token{ .. },
+    // Discardable siblings before the next requested index, during DiscardRun.
+    run_left: usize = 0,
     checkpoint: Checkpoint = Checkpoint{ .. },
     discarded: DiscardedString = DiscardedString{ .. },
     stream: Stream = Stream{ .. },
@@ -292,6 +294,9 @@ fn (p: mut Parser)->walk<D: Destination>(
                     i += 1
                     if c == '[' {
                         try p->open(Place.Item, i, read)
+                        if !D.selective() {
+                            i = p->number_run(bytes, i, shift)
+                        }
                     } else {
                         try p->open(Place.Key, i, read)
                     }
@@ -482,6 +487,26 @@ fn (h: mut Heap)->copy_text(bytes: []u8, from: usize, to: usize) {
     }
 }
 
+// At the start of a whole array, settle plain numbers directly into the
+// open frame. A cut, exponent or unexpected separator leaves the entire
+// token to walk. The normal close still checks and pops the frame.
+fn (p: mut Parser)->number_run(bytes: []u8, start: usize, shift: usize) usize {
+    var i: usize = start
+    for i < bytes.len() && (bytes[i] -% '0' < 10 || bytes[i] == '-') {
+        let end: usize = text::plain_number_end(bytes, i)
+        if end == i || end == bytes.len() || (bytes[end] != ',' && bytes[end] != ']') {
+            break
+        }
+        p.items->push(text_value(kind::NUMBER, i +% shift, end - i))
+        if bytes[end] == ']' {
+            p.has_value = true
+            return end
+        }
+        i = end +% 1
+    }
+    return i
+}
+
 fn (p: mut Parser)->open(place: Place, end: usize, read: u32) !Fault {
     let depth: usize = p.depth + usize(u8(p.place == Place.MemberValue))
     if depth >= MAX_PARSE_DEPTH {
@@ -537,7 +562,7 @@ fn (p: mut Parser)->close_array(h: mut Heap, end: usize) Value!Fault {
     if !p.has_value && (p.keys.skipped != 0 || p.items.len() > p.first) {
         return fault("Expected another array element", end)
     }
-    let v: Value = h->add_run(kind::ARRAY, p.items[p.first..], false)
+    let v: Value = h->parsed_array(p.items[p.first..])
     p->leave()
     return v
 }

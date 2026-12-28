@@ -13,6 +13,21 @@ fn (p: mut Parser)->resume_discard() !Fault {
     for bit <= (p.checkpoint.nest >> 1) {
         bit <<= 1
     }
+    // An array run counts complete siblings as it goes. Its outermost
+    // bit belongs to the current frame, not a new one.
+    if p.place == Place.Item {
+        p.delay = 0
+        bit >>= 1
+        if bit == 1 {
+            // Unless we stopped at a wanted index, the run already
+            // tried the next child. Let the parser take it this time.
+            if p.run_left != 0 {
+                p->miss()
+                p.pause = 1
+            }
+            return
+        }
+    }
     for bit > 1 {
         bit >>= 1
         if p.place == Place.Key {

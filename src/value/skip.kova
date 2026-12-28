@@ -377,6 +377,22 @@ fn (p: Parser).child_read() u32 {
     return WHOLE
 }
 
+// Called only after child_read found no demand at this position. An
+// iteration edge would have matched, so only a later index can stop us.
+fn (p: Parser).discard_limit() usize {
+    let index: usize = p.items.len() - p.first + p.keys.skipped
+    var next: usize = usize.MAX
+    var at: u32 = p.read
+    for at > NONE {
+        let edge: Read = p.edges[usize(at - 2)]
+        if edge.index != null && usize(edge.index) > index && usize(edge.index) < next {
+            next = usize(edge.index)
+        }
+        at = edge.next
+    }
+    return next - index
+}
+
 // At most 32 demanded levels and another 32 discarded levels can be
 // open together. The caller leaves room for a pending key at each one.
 fn (p: mut Parser)->projected_child(s: []u8, at: mut usize, h: mut Heap, read: u32) ?Value!Fault {
@@ -384,7 +400,13 @@ fn (p: mut Parser)->projected_child(s: []u8, at: mut usize, h: mut Heap, read: u
     let first: usize = p.items.len()
     var i: usize = at
     p.checkpoint.after = 0
-    var v: ?Value = p->container<Child>(s, mut i, 0, mut h, read, 32, null)
+    var v: ?Value = null
+    if read == NONE && p.place == Place.Item {
+        p.run_left = p.discard_limit()
+        v = p->container<DiscardRun>(s, mut i, 0, mut h, NONE, 32, null)
+    } else {
+        v = p->container<Child>(s, mut i, 0, mut h, read, 32, null)
+    }
     if v == null {
         if read == NONE && p.checkpoint.after != 0 && p.place != Place.Key {
             try p->resume_discard()
@@ -420,13 +442,33 @@ fn (p: mut Parser)->projected_child(s: []u8, at: mut usize, h: mut Heap, read: u
 // Specialize the destination, not the grammar. Record takes the separator
 // and writes flat objects in place. Arrays and nested plans use Child,
 // which stages the parent while its children append their own runs.
+// DiscardRun counts siblings in an open array without staging any.
 interface Walk {
     fn Self.record() bool
+    fn Self.run() bool
 }
 
 struct Record implements Walk {}
 
 struct Child implements Walk {}
+
+struct DiscardRun implements Walk {}
+
+fn DiscardRun.record() bool {
+    return false
+}
+
+fn DiscardRun.run() bool {
+    return true
+}
+
+fn Record.run() bool {
+    return false
+}
+
+fn Child.run() bool {
+    return false
+}
 
 fn Record.record() bool {
     return true
@@ -503,9 +545,14 @@ fn (p: mut Parser)->container<W: Walk>(
     }
     // One bit per open container, low bit for the innermost. Only
     // demanded children need another call, and thus a separate run.
-    let object: bool = W.record() || s[begin] == '{'
+    var object: bool = false
+    var i: usize = begin
+    // A discard run starts inside an already open array.
+    if !W.run() {
+        object = W.record() || s[begin] == '{'
+        i +%= 1
+    }
     var nest: u64 = 2 | u64(u8(object))
-    var i: usize = begin +% 1
     var names: u64 = 0
     if W.record() {
         names = direct ?? 0
@@ -738,13 +785,27 @@ fn (p: mut Parser)->container<W: Walk>(
             if !W.record() && read == NONE {
                 p.checkpoint = Checkpoint{ after: i, nest: nest }
             }
+            if W.run() {
+                if nest == 2 {
+                    p.keys.skipped += 1
+                    p.run_left -= 1
+                    if p.run_left == 0 {
+                        return null
+                    }
+                }
+            }
         }
     }
     if i >= s.len() || s[i] != closing_for(nest) {
         return null
     }
     if read == NONE {
-        at.* = i +% 1
+        // Return the last item normally; the caller owns the array close.
+        if W.run() {
+            at.* = i
+        } else {
+            at.* = i +% 1
+        }
         return NULL
     }
     if W.record() {
@@ -774,7 +835,7 @@ fn (p: mut Parser)->container<W: Walk>(
         }
         v = result
     } else {
-        v = h->add_run(kind::ARRAY, p.items[first..], false)
+        v = h->parsed_array(p.items[first..])
     }
     p.items->keep_first(first)
     at.* = i +% 1

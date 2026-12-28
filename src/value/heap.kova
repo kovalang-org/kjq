@@ -114,6 +114,19 @@ fn (h: mut Heap)->open_run(kind: u8, room: usize) usize {
     return h.cells.len()
 }
 
+// Parser items are owned. An array needs just its header and cells,
+// with neither an object table nor room for further items.
+fn (h: mut Heap)->parsed_array(items: []Value) Value {
+    var v: Value = EMPTY_ARRAY
+    if items.len() != 0 {
+        v.size = u32(items.len())
+        h.cells->push(v)
+        v.at = u64(h.cells.len())
+        h.cells->append(items)
+    }
+    return v
+}
+
 // Of members no more than `LINEAR` cells. `may_be_lent` unless the caller knows that none of `items` is.
 fn (h: mut Heap)->add_run(kind: u8, items: []Value, may_be_lent: bool) Value {
     if items.len() == 0 {

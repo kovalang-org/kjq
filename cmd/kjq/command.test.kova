@@ -110,6 +110,19 @@ test "an open string keeps its line feeds in the file they came from" (sim: test
     testing::expect(sim.stderr().ends_with("at line 5, column 1\n"))
 }
 
+test "an unreadable last file starts at line zero even with an unfinished token" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    try write("a", "\"ab\n\n", io)
+    testing::expect(try main(["kjq", "-n", "input", "a", "missing"], io) == 2)
+    testing::expect(
+        sim
+        .stderr()
+        .ends_with("jq: error (at missing:0): Unfinished string at EOF at line 3, column 0\n"),
+    )
+}
+
 test "a pending stream close can fall in the next read" (sim: testing::World) {
     try write("data", "\u{FEFF}${" ".repeat(4085)}[1]\n", sim.io())
     testing::expect(try main(["kjq", "--stream", "input_line_number", "data"], sim.io()) == 0)
@@ -130,6 +143,39 @@ test "looking for a line feed keeps the next value and stops at the file end" (
         ["last",2,[]]
 
         """)
+}
+
+test "raw lines span files but their numbers start again" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try write("a", "a\nb", io)
+    try write("b", "c\nd", io)
+    try write("empty", "", io)
+    let filter: String = "[.,input_line_number]"
+    testing::expect(try main(["kjq", "-Rc", filter, "a", "b", "empty"], io) == 0)
+    let next: String = "(input,inputs)|${filter}"
+    testing::expect(try main(["kjq", "-Rnc", next, "a", "b", "empty"], io) == 0)
+    let lines: String = "[\"a\",1]\n[\"bc\",1]\n[\"d\",0]\n"
+    testing::expect(sim.stdout() == lines.repeat(2))
+    testing::expect(try main(["kjq", "-Rs", "input_line_number", "a", "b", "empty"], io) == 0)
+    testing::expect(try main(["kjq", "-Rs", "input_line_number", "a", "empty", "b"], io) == 0)
+    testing::expect(sim.stdout().ends_with("0\n1\n"))
+    testing::expect(try main(["kjq", "-R", "error", "a", "b", "empty"], io) == 5)
+    testing::expect(sim.stderr() == """
+        jq: error (at a:1): a
+        jq: error (at b:1): bc
+        jq: error (at empty:0): d
+
+        """)
+}
+
+test "raw lines longer than a read" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try write("a", "a\nb", io)
+    try write("b", "${" ".repeat(140000)}\n${" ".repeat(80000)}\n", io)
+    let filter: String = "[length,input_line_number]"
+    testing::expect(try main(["kjq", "-Rc", filter, "a", "b"], io) == 0)
+    testing::expect(try main(["kjq", "-Rsc", filter, "a", "b"], io) == 0)
+    testing::expect(sim.stdout() == "[1,1]\n[140001,1]\n[80000,2]\n[220005,2]\n")
 }
 
 test "every way to the environment" (sim: testing::World) {

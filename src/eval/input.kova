@@ -25,7 +25,7 @@ pub struct Inputs {
     // Raw input. What comes before `line_start` has been given out.
     line: String = "",
     line_start: usize = 0,
-    // Raw: how many lines have been given out. Else how many came before this file.
+    // Raw: LFs in this file. JSON: LFs before this file.
     lines: usize = 0,
 }
 
@@ -73,7 +73,6 @@ fn (m: mut Machine)->slurp(io: std::Io) ?Value!Stop {
     m.inputs.is_slurp_done = true
     if m.inputs.is_raw {
         for m->read_line(io) {}
-        m.inputs.lines = m.inputs.line.count("\n")
         return m->string(m.inputs.line.clone())
     }
     let base: usize = m.kept.len()
@@ -154,6 +153,13 @@ fn (inputs: mut Inputs)->open_next(io: std::Io) bool {
         let path: String = inputs.files[inputs.next_file].clone()
         inputs.next_file += 1
         inputs.name = path.clone()
+        // jq starts numbering again even if the file cannot be opened. A pending
+        // token or raw line can still finish at EOF under the new name.
+        if inputs.is_raw {
+            inputs.lines = 0
+        } else {
+            inputs.lines = inputs.reader->start_file()
+        }
         let file: fs::FileReader!std::IoError = fs::FileReader.open(path, io)
         if file.error != null {
             let what: String
@@ -165,9 +171,6 @@ fn (inputs: mut Inputs)->open_next(io: std::Io) bool {
             stderr::print("jq: error: ${what}${reason(file.error)}\n", io)
             inputs.failures += 1
             continue
-        }
-        if !inputs.is_raw {
-            inputs.lines = inputs.reader->start_file()
         }
         inputs.file = own file
     }
@@ -239,7 +242,11 @@ fn (m: mut Machine)->read_line(io: std::Io) bool {
         return true
     }
     if got != null {
-        m.inputs.line->append(String.over(got))
+        let chunk: String = String.over(got)
+        if m.inputs.is_slurped {
+            m.inputs.lines += chunk.count("\n")
+        }
+        m.inputs.line->append(chunk)
     }
     m.inputs->after_read(got != null, null, io)
     return true

@@ -1,3 +1,12 @@
+## kjq 0.2.1
+
+- The command skips fields the filter doesn't read and can copy unchanged JSON straight to compact output. Sorting, arithmetic and counting characters also do less work.
+- With `--seq`, a record separator at the start of a read can cut a value short without crashing the command.
+- With `-R` and `-Rs`, line numbers start over at each file. A file that ends partway through a UTF-8 character no longer swallows bytes from the next file.
+- Comparisons keep the digits of number literals: `1 == 1.00000000000000002` is false. The line in `$__loc__` is a computed number, as in jq.
+- Error locations now follow jq more closely across reads and after comments. kjq replaces malformed UTF-8 in filters and file names as jq does.
+- Build from source with Kova 0.3.2. In Kova, pass `io` to `Machine->place` and the file and `io` to `Reader->lines_read`, which can now return an I/O error. In place of `Heap->selection`, use `open_array`, `append_item` and `close_array`.
+
 ## kjq 0.2.0
 
 - The command reads the environment only when the filter needs it.

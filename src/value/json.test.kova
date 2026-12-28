@@ -64,6 +64,25 @@ test "a stream in pieces of any size" (sim: testing::World) {
     }
 }
 
+test "a record separator cuts a container short across reads" (sim: testing::World) {
+    let text: String = "\u{FEFF}\x1E[\x1E2\n\x1E{\n\x1E3\n\x1E{\"x\":\x1E4\n\x1E]\x1E\x1E[\x1E\x1E5\n"
+    let expected: String = """
+        Truncated value at line 1, column 3
+        2
+        3
+        Truncated value at line 4, column 7
+        4
+        Unmatched ']' at line 5, column 2 (need RS to resync)
+        Truncated value at line 5, column 6
+        5
+
+        """
+    for piece in 1..=text.len() {
+        var r = Reader.for_sequence()
+        testing::expect(try r->read_with(text, piece, sim) == expected)
+    }
+}
+
 test "events of a stream" (sim: testing::World) {
     let text: String = "[1,[],{\"a\":{\"b\":2}}] 3 {}\n[4,{\"c\":5 6\n{\"d\":7,8}\n[9,"
     let expected: String = """

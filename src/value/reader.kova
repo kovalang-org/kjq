@@ -10,6 +10,8 @@ import std
 pub struct Reader {
     parser: Parser,
     buffer: List<u8>,
+    // Byte just before the buffer, even when a read starts with a record separator.
+    previous: u8,
     // The bytes that aren't read yet: `buffer[at..<end]`.
     at: usize,
     end: usize,
@@ -56,6 +58,7 @@ fn Reader.with(buffer: own List<u8>, end: usize) Reader {
     return Reader{
         parser: Parser{ .. },
         buffer: own buffer,
+        previous: 0,
         at: 0,
         end: end,
         is_ended: false,
@@ -128,6 +131,9 @@ pub fn (r: mut Reader)->next(h: mut Heap) ?Value!JsonError {
 }
 
 fn (r: mut Reader)->read_next(h: mut Heap) ?Value!JsonError {
+    if r.mark_read != null {
+        try r->skip_mark()
+    }
     if r.is_sequence {
         return try r->next_of_sequence(mut h)
     }
@@ -136,9 +142,6 @@ fn (r: mut Reader)->read_next(h: mut Heap) ?Value!JsonError {
         if r.is_skipping {
             return null
         }
-    }
-    if r.mark_read != null {
-        try r->skip_mark()
     }
     if r.parser.root != WHOLE && r.parser.place == Place.Top {
         if r.parser.pause > 0 {
@@ -192,7 +195,7 @@ fn (r: mut Reader)->next_of_sequence(h: mut Heap) ?Value!JsonError {
                 if (
                     !r.parser.stream.is_on
                     && v.error.message.starts_with("Unfinished JSON")
-                    && is_space(r.buffer[end - 1])
+                    && is_space(r.before(end))
                 ) {
                     continue
                 }
@@ -241,6 +244,13 @@ fn (r: mut Reader)->reset_parser(h: mut Heap) {
     r.parser->reset()
 }
 
+fn (r: Reader).before(end: usize) u8 {
+    if end == 0 {
+        return r.previous
+    }
+    return r.buffer[end - 1]
+}
+
 fn is_space(c: u8) bool {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n'
 }
@@ -259,7 +269,8 @@ fn (r: mut Reader)->skip_mark() !JsonError {
             if r.mark_read == BYTE_ORDER_MARK.len() {
                 r.mark_read = null
             }
-        } else if r.mark_read == 0 {
+        } else if r.mark_read == 0 || r.is_sequence {
+            // A sequence waits for the first separator even after a malformed mark.
             r.mark_read = null
         } else {
             r.mark_read = null
@@ -294,6 +305,7 @@ fn reserve_cells(cells: mut List<Value>) {
 fn (r: mut Reader)->make_room() {
     r->count(r.at)
     if r.at > 0 {
+        r.previous = r.buffer[r.at - 1]
         let left: usize = r.end - r.at
         for i in 0..<left {
             r.buffer[i] = r.buffer[r.at + i]

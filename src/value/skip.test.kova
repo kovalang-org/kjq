@@ -46,6 +46,7 @@ test "a key bit collision rolls back completed children and only changes retry t
     r.at = first.len()
     let part: ?Value = r->projected(mut h)
     testing::expect(part != null && r.parser.delay == 0)
+    testing::expect(h.bytes == "{\"aa\":{\"x\":3},\"z\":4}")
     if part != null {
         var out = ""
         h.write(mut out, part, COMPACT)
@@ -63,7 +64,86 @@ test "a repeated or escaped key still wins" (sim: testing::World) {
         for n in 1..<(s.len() + 1) {
             var r = Reader.new()
             r->project(List<Read>.from([Read{ key: "id", child: WHOLE, .. }]), 2)
-            testing::expect(try r->read_with(s, n, sim) == "{\"id\":3,\"other\":2}\n")
+            testing::expect(try r->read_with(s, n, sim) == "{\"id\":3}\n")
         }
+    }
+}
+
+test "resume projection below an escaped key and a nested array" (sim: testing::World) {
+    let prefix: String = "{\"\\u0061\":[null,"
+    let text: String = "${prefix}{\"x\":2,\"unused\":3}                ]}"
+    var r = Reader.new()
+    r->project(
+        List<Read>.from([
+            Read{ key: "x", child: WHOLE, .. },
+            Read{ index: 1, child: 2, .. },
+            Read{ key: "a", child: 3, .. },
+        ]),
+        4,
+    )
+    r.parser.pause = 2
+    testing::expect(try r->read_with(text, text.len() - 2, sim) == "{\"a\":[null,{\"x\":2}]}\n")
+}
+
+test "a discard checkpoint remembers commas, pending keys and broken escapes" (
+    sim: testing::World,
+) {
+    for tail in ["1e-", "falsex", "0,", "\"\\u12\"", "\"\\ud800\\u1234\"", "\"\\q\n\""] {
+        let text: String = "{\"drop\":[1,{\"a\":[0,\n${tail}]}],\"keep\":2}"
+        let expected: String = try read_stream(text, text.len(), sim)
+        for n in 1..<(text.len() + 1) {
+            var r = Reader.new()
+            r->project(List<Read>.from([Read{ key: "keep", child: WHOLE, .. }]), 2)
+            testing::expect(try r->read_with(text, n, sim) == expected)
+        }
+    }
+}
+
+test "child speculation promotes only committed text, including compact output" {
+    let row: String = "{\"id\":7,\"s\":\"x\"}"
+    let prefix: String = "{\"drop\":\"not retained\",\"a\":${row},\"b\":[1,2]"
+    var r = Reader.new()
+    r->project(
+        List<Read>.from([
+            Read{ key: "id", child: WHOLE, .. },
+            Read{ key: "a", child: OUTPUT | 2, .. },
+            Read{ key: "b", child: WRITE, next: 3, .. },
+        ]),
+        4,
+    )
+    var h = Heap.new()
+    h.bytes->append("before")
+    var i: usize = 0
+    for end in [",]", "}"] {
+        let s: String = "${prefix}${end}                    "
+        let v: ?Value!Fault = r.parser->projected_child(s.bytes(), mut i, mut h, 4)
+        testing::expect(v.error == null)
+        if v.error == null && v != null {
+            testing::expect(end == "}" && h.bytes.index_of("not retained") == null)
+            var out = ""
+            h.write(mut out, v, COMPACT)
+            testing::expect(out == "{\"a\":${row},\"b\":[1,2]}")
+            let a: ?Value = h.member(v, "a")
+            testing::expect(a != null && h.member(a, "id") != null)
+        } else {
+            testing::expect(end == ",]" && i == 0 && h.bytes == "before")
+            testing::expect(h.cells.len() == 0 && r.parser.items.len() == 0)
+        }
+    }
+}
+
+test "only a retained array item needs placeholders before it" (sim: testing::World) {
+    let s: String = "[0,[1,2],3,4,5,{\"x\":6},7,8,9]"
+    for n in 1..=8 {
+        var r = Reader.new()
+        r->project(
+            List<Read>.from([
+                Read{ index: 2, child: WHOLE, .. },
+                Read{ index: 5, child: WHOLE, next: 2, .. },
+                Read{ index: 99, child: WHOLE, next: 3, .. },
+            ]),
+            4,
+        )
+        testing::expect(try r->read_with(s, n, sim) == "[null,null,3,null,null,{\"x\":6}]\n")
     }
 }

@@ -198,7 +198,7 @@ fn (p: mut Parser)->miss() {
 fn (r: mut Reader)->projected(h: mut Heap) ?Value {
     let s: []u8 = r.buffer[..<r.end]
     var i: usize = r.at
-    if i == s.len() {
+    if i == s.len() || s.len() - i > BUFFER_SIZE {
         return null
     }
     if s[i] == '\n' {
@@ -231,37 +231,59 @@ fn (r: mut Reader)->projected(h: mut Heap) ?Value {
     return part
 }
 
-// A top-level array need not fit in a single piece to project its items.
-// Each call starts at depth one at most. Both the call stack and the bit
-// stack below hold up to 32 containers, well below jq's depth limit.
-fn (p: mut Parser)->projected_item(s: []u8, at: mut usize, shift: usize, h: mut Heap) ?Value {
-    var read: u32 = WRITE
-    if p.root != WRITE {
-        // Mixed use of the array itself needs every item whole.
-        if (p.root & OUTPUT) != 0 {
-            return null
-        }
-        read = p.wanted(p.root, "", true, p.items.len())
-        if read == WHOLE {
-            return null
-        }
+fn (p: Parser).child_read() u32 {
+    if p.read == NONE {
+        return NONE
     }
+    if p.place == Place.Item {
+        return p.wanted(p.read, "", true, p.items.len() - p.first + p.keys.skipped)
+    }
+    if p.place == Place.MemberValue {
+        return p.keys.child
+    }
+    return WHOLE
+}
+
+// At most 32 demanded levels and another 32 discarded levels can be
+// open together. The caller leaves room for a pending key at each one.
+fn (p: mut Parser)->projected_child(s: []u8, at: mut usize, h: mut Heap, read: u32) ?Value!Fault {
     let cells: usize = h.cells.len()
     let first: usize = p.items.len()
     var i: usize = at
-    let v: ?Value = p->container(s, mut i, shift, mut h, read, 32)
+    p.checkpoint.after = 0
+    var v: ?Value = p->container(s, mut i, 0, mut h, read, 32)
     if v == null {
+        if read == NONE && p.checkpoint.after != 0 && p.place != Place.Key {
+            try p->resume_discard()
+            at.* = p.checkpoint.after
+            return null
+        }
         p->miss()
         p.items->keep_first(first)
         h.cells->keep_first(cells)
     } else {
+        // A complete top-level record costs one bounded copy. Children
+        // can accumulate across many reads, so promote only their retained
+        // text. Until this commit, every offset is relative to s.
+        if read != NONE {
+            for j in cells..<h.cells.len() {
+                let cell: Value = h.cells[j]
+                if cell.kind == kind::STRING || cell.kind == kind::NUMBER || cell.kind == SPAN {
+                    h.cells[j].at = u64(h.bytes.len())
+                    h.bytes->append(text_in(String.over(s), cell))
+                }
+            }
+            if v.kind == SPAN {
+                v = h->add_text(SPAN, true, text_in(String.over(s), v))
+            }
+        }
         p.delay = 0
         at.* = i
     }
     return v
 }
 
-// Only append cells. The ordinary parser copies the text as usual on success;
+// Only append cells. The caller promotes the text on success;
 // on failure there is no text or hash table to undo.
 fn (p: mut Parser)->container(
     s: []u8,
@@ -400,8 +422,14 @@ fn (p: mut Parser)->container(
                 let b: u8x16 = u8x16.load(s[i..<(i +% 16)])
                 i +%= ((b -% zero) >= ten).first() ?? 16
                 if s[i] == '.' {
-                    i = text::plain_number_end(s, start)
-                    if i == start {
+                    // The integer starts nonzero, so even a fraction
+                    // beginning with zero is canonical here.
+                    i +%= 1
+                    let point: usize = i
+                    for i < s.len() && s[i] -% '0' < 10 {
+                        i +%= 1
+                    }
+                    if i == point {
                         return null
                     }
                 }
@@ -478,6 +506,9 @@ fn (p: mut Parser)->container(
                 }
             }
             i +%= 1
+            if read == NONE {
+                p.checkpoint = Checkpoint{ after: i, nest: nest }
+            }
         }
     }
     if i >= s.len() || s[i] != closing_for(nest) {

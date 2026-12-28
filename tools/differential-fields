@@ -7,6 +7,7 @@ import random
 import sys
 import socket
 import subprocess
+import threading
 
 sys.dont_write_bytecode = True
 import oracle
@@ -28,7 +29,60 @@ BYTES += [bytes.fromhex(x) for x in ('80', 'bf', 'c080', 'c1bf', 'e08080', 'eda0
 SPACE = [b'', b' ', b'\t', b'\r', b'\n', b'\r\n', b' \n\t\r', b' ' * 32]
 
 
+# Walk the cut across a different window every 128 cases, including the
+# transitions into and back out of a discarded subtree. Some start after
+# several MiB of skipped text, either one string or many small members.
+def window(seed):
+    group, cut = divmod(seed, 128)
+    r = random.Random(group)
+    damage = r.choice(ATOMS + BAD + [br'"\u1\"x"', br'"\ud800\u1234"', b'1.00', b'1.x'])
+    middle = (br'\"\ud83d\ude00",' + damage + b']},\n' +
+              br'"\u0061":[{"id":1,"id":2,"x":false},{"\u0069d":3}]}')
+    prefix = b'{"a":null,"unused":{"a":['
+    if group % 64 == 0:
+        if group % 128:
+            prefix += b'{"drop":[123,"text",null]},\n' * 130000
+        else:
+            prefix += b'"' + b'x' * (4 << 20) + b'",'
+    prefix += b'"' + b'z' * 32
+    data = prefix + middle + b' ' * 48
+    pos = len(prefix) - 16 + cut
+    query = r.choice(['.a[].id', '.a[1].id', '.a[0].id, .a[1].id', '.a', '.missing'])
+    return query, [data[i:min(i + 32768, pos)] for i in range(0, pos, 32768)] + [data[pos:]]
+
+
+def send(writer, parts):
+    with writer:
+        try:
+            for part in parts:
+                if part:
+                    writer.sendall(part)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # An error may stop the reader before the last packet.
+
+
+# Every possible cut, including after a validated comma with several
+# containers still open. Go beyond the speculative scanner's depth too.
+def cuts():
+    prefix = b'{"a":{"id":0},"unused" : [1,{"x":[true,\n'
+    suffix = br',false]}],"\u0061" : {"id":2,"\u0069d":3}}'
+    for token in [br'"\ud83d\ude00\"\\"', '"é😀"'.encode(), b'"\xff"', b'1.25e-2', b'null',
+                  b'[' * 39 + b'0,1' + b']' * 39, b'[' * 39 + b'0,]' + b']' * 38,
+                  b'1e-', b'falsex', b'null null', b'{"x":0,}', b'[0,]', br'"\u12"',
+                  br'"\ud800\u0031"', br'"\u1\""', b'"\n"', b'"\\q"', b'"unfinished']:
+        data = prefix + token + suffix
+        for i in range(len(data) + 1):
+            yield '.a.id', [data[:i], data[i:]]
+
+
+CUTS = list(cuts())
+
+
 def case(seed):
+    if seed < len(CUTS):
+        return CUTS[seed]
+    if (seed - len(CUTS)) % 8 == 0:
+        return window((seed - len(CUTS)) // 8)
     r = random.Random(seed)
     pick = r.choice
     keys, atoms = (KEYS, ATOMS) if r.randrange(2) else (KEYS[:5], ATOMS[:6] + ATOMS[7:9])
@@ -110,25 +164,28 @@ def compare(group):
         query, parts = case(seed)
         args = [random.Random(seed).choice(['-ce'] * 10 + ['-cre', '-cje', '-cSe', '-cae', '-cCe', '-e']), query]
         want = subprocess.run([oracle.JQ, *args], input=b''.join(parts), capture_output=True, env=oracle.ENVIRONMENT, close_fds=False)
-        # SOCK_SEQPACKET preserves boundaries, unlike a pipe. Limit the
-        # number of sends so all packets fit before the reader starts.
         def run(binary):
+            # Preserve packet boundaries; stream large cases while kjq reads.
             reader, writer = socket.socketpair(type=socket.SOCK_SEQPACKET)
-            with reader, writer:
-                writer.setblocking(False)
-                for part in [*parts[:64], b''.join(parts[64:])]:
-                    if part:
-                        writer.sendall(part)
-                writer.shutdown(socket.SHUT_WR)
-                return subprocess.run([binary, *args], stdin=reader, capture_output=True, env=oracle.ENVIRONMENT, close_fds=False)
+            feeder = None
+            if len(parts[0]) == 32768:
+                feeder = threading.Thread(target=send, args=(writer, parts))
+                feeder.start()
+            else:
+                send(writer, [*parts[:64], b''.join(parts[64:])])
+            with reader:
+                got = subprocess.run([binary, *args], stdin=reader, capture_output=True, env=oracle.ENVIRONMENT, close_fds=False)
+            if feeder:
+                feeder.join()
+            return got
         got = run(program)
         if built:
             full = run(built)
             if (full.returncode, full.stdout, full.stderr) != (got.returncode, got.stdout, got.stderr):
-                return seed, query, parts, full, got
+                return seed, query, parts[-2:], full, got
         if (want.returncode < 0 or want.returncode != got.returncode or want.stdout != got.stdout
                 or want.stderr != got.stderr):
-            return seed, query, parts, want, got
+            return seed, query, parts[-2:], want, got
         counts['parse error' if b'parse error:' in want.stderr else 'evaluation error' if want.stderr else 'valid'] += 1
     return counts
 

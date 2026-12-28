@@ -56,7 +56,7 @@ test "skip whitespace and UTF-8 only where decoding is unobservable" (sim: testi
     let io: std::Io = sim.io()
     let s: String = "{\n  \"id\" \t:\r1 , \"é\": 2, \"z\": [ \"東京\", {   } ] \n}"
     testing::expect(projected(".id", s, io) == "{\"id\":1}")
-    testing::expect(projected(".\"é\"", s, io) == "{\"id\":1,\"é\":2,\"z\":[\"東京\",{}]}")
+    testing::expect(projected(".\"é\"", s, io) == "{\"é\":2}")
 }
 
 test "bounded reads preserve keys, positions and iteration order" (sim: testing::World) {

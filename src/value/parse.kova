@@ -28,6 +28,7 @@ enum Place implements std::Equality {
 }
 
 struct Outer {
+    read: u32,
     place: Place,
     first: usize,
     keys: Keys,
@@ -38,6 +39,9 @@ struct Outer {
 struct Keys {
     starts: u64 = 0,
     ends: u64 = 0,
+    child: u32 = WHOLE,
+    // Discarded members, or array positions since the last retained item.
+    skipped: usize = 0,
     may_repeat: bool = false,
 }
 
@@ -55,6 +59,7 @@ fn (keys: mut Keys)->add(first: u8, last: u8, len: usize) {
 struct Parser {
     edges: List<Read> = List<Read>.new(),
     root: u32 = WHOLE,
+    read: u32 = WHOLE,
     pause: usize = 0,
     delay: usize = 0,
     // The items so far of all open containers, the innermost last.
@@ -72,6 +77,8 @@ struct Parser {
     depth: usize = 0,
     // What is known of a token that the last call left unfinished. `end` counts from its start.
     begun: Token = Token{ .. },
+    checkpoint: Checkpoint = Checkpoint{ .. },
+    discarded: DiscardedString = DiscardedString{ .. },
     stream: Stream = Stream{ .. },
 }
 
@@ -88,8 +95,9 @@ fn fault(message: String, end: usize) Fault {
 // Reads on from `at` until a value at the top is complete. Null if `bytes` end before: then `at`
 // is where the text of the next call has to start, unless `is_last`.
 //
-// The heap gets the text of all tokens in one piece, with what stands between them: a token at `k` of
-// `bytes` will be at `k + shift`. Whoever reads a text before, or adds another, copies first.
+// In whole containers, copy tokens in runs: a token at `k` of `bytes` will be at `k + shift`.
+// Whoever reads a text before, or adds another, copies first. In projected containers, settle
+// one token at a time so there is no pending run across a gap.
 fn (p: mut Parser)->next(bytes: []u8, at: mut usize, is_last: bool, h: mut Heap) ?Value!Fault {
     if p.stream.is_closing {
         p.begun = Token{ .. }
@@ -109,6 +117,19 @@ fn (p: mut Parser)->next(bytes: []u8, at: mut usize, is_last: bool, h: mut Heap)
     let count: u8x16 = u8x16.filled(0x5F)
     for i < len {
         let c: u8 = bytes[i]
+        if p.read != WHOLE {
+            // Projected frames settle each token below. Leave out punctuation
+            // and whitespace too, even when a discarded array spans many reads.
+            shift = h.bytes.len() -% i
+            if p.discarded.open || (c == '"' && p.discards_token()) {
+                if !try p.discarded->scan(bytes, mut i, mut h) {
+                    break
+                }
+                p->retain_token(mut h, bytes, i, i, text_value(kind::STRING, 0, 0))
+                p.has_value = true
+                continue
+            }
+        }
         if is_stream && is_mark(c) {
             i += 1
             let event: ?Value = try p->stream_mark(c, i, mut h)
@@ -123,6 +144,9 @@ fn (p: mut Parser)->next(bytes: []u8, at: mut usize, is_last: bool, h: mut Heap)
         match c {
             ' ', '\n', '\t', '\r' => {
                 i += 1
+                if i < len && bytes[i] <= 32 {
+                    i = run_end(bytes, i)
+                }
                 continue
             }
             '"' => {
@@ -186,19 +210,30 @@ fn (p: mut Parser)->next(bytes: []u8, at: mut usize, is_last: bool, h: mut Heap)
             }
             '[', '{' => {
                 var part: ?Value = null
-                if p.depth == 1 && p.root != WHOLE {
-                    if p.pause > 0 {
-                        p.pause -%= 1
-                    } else if p.place == Place.Item && !p.has_value {
-                        part = p->projected_item(bytes, mut i, shift, mut h)
+                var read: u32 = p.root
+                if p.read != WHOLE && !p.has_value {
+                    read = p.child_read()
+                    if read != WHOLE {
+                        if p.pause > 0 {
+                            p.pause -%= 1
+                        } else if p.depth + 128 < MAX_PARSE_DEPTH {
+                            let start: usize = i
+                            part = try p->projected_child(bytes, mut i, mut h, read)
+                            if part == null && start != i {
+                                continue
+                            }
+                        }
                     }
+                    shift = h.bytes.len() -% i
+                } else if p.place != Place.Top {
+                    read = WHOLE
                 }
                 if part == null {
                     i += 1
                     if c == '[' {
-                        try p->open(Place.Item, i)
+                        try p->open(Place.Item, i, read)
                     } else {
-                        try p->open(Place.Key, i)
+                        try p->open(Place.Key, i, read)
                     }
                     continue
                 }
@@ -253,7 +288,7 @@ fn (p: mut Parser)->next(bytes: []u8, at: mut usize, is_last: bool, h: mut Heap)
                     }
                     let word: String = String.over(bytes[i..<end])
                     h->copy_text(bytes, h.bytes.len() -% shift, i)
-                    let known: ?Value = h->literal(word)
+                    let known: ?Value = h->literal(word, p.read != WHOLE && p.discards_token())
                     shift = h.bytes.len() -% end
                     if known == null {
                         return literal_fault(literal_message(word), end, len)
@@ -286,7 +321,12 @@ fn (p: mut Parser)->next(bytes: []u8, at: mut usize, is_last: bool, h: mut Heap)
             p->stream_value(v)
             continue
         }
-        p.items->push(v)
+        if p.read == WHOLE {
+            p.items->push(v)
+        } else {
+            p->retain_token(mut h, bytes, h.bytes.len() -% shift, i, v)
+            shift = h.bytes.len() -% i
+        }
         // What mostly comes next, at once.
         if i < len {
             if p.place == Place.Key {
@@ -310,7 +350,9 @@ fn (p: mut Parser)->next(bytes: []u8, at: mut usize, is_last: bool, h: mut Heap)
     for end > at && is_space(bytes[end - 1]) {
         end -= 1
     }
-    h->copy_text(bytes, h.bytes.len() -% shift, end)
+    if p.read == WHOLE {
+        h->copy_text(bytes, h.bytes.len() -% shift, end)
+    }
     at.* = i
     if !is_last {
         if p.depth > 0 {
@@ -318,7 +360,7 @@ fn (p: mut Parser)->next(bytes: []u8, at: mut usize, is_last: bool, h: mut Heap)
         }
         return null
     }
-    if i < len {
+    if i < len || p.discarded.open {
         return fault("Unfinished string at EOF", len)
     }
     if p.place != Place.Top {
@@ -344,7 +386,7 @@ fn (h: mut Heap)->copy_text(bytes: []u8, from: usize, to: usize) {
     }
 }
 
-fn (p: mut Parser)->open(place: Place, end: usize) !Fault {
+fn (p: mut Parser)->open(place: Place, end: usize, read: u32) !Fault {
     let depth: usize = p.depth + usize(u8(p.place == Place.MemberValue))
     if depth >= MAX_PARSE_DEPTH {
         return fault("Exceeds depth limit for parsing", end)
@@ -352,8 +394,14 @@ fn (p: mut Parser)->open(place: Place, end: usize) !Fault {
     if p.has_value {
         return fault("Expected separator between values", end)
     }
-    p.outer->push(Outer{ place: p.place, first: p.first, keys: p.keys })
+    p.outer->push(Outer{ read: p.read, place: p.place, first: p.first, keys: p.keys })
     p.keys = Keys{ .. }
+    // A span needs the complete container in one piece. On fallback
+    // keep it whole, including any fields not otherwise inspected.
+    p.read = read
+    if (read & OUTPUT) != 0 {
+        p.read = WHOLE
+    }
     p.depth = depth + 1
     p.place = place
     p.first = p.items.len()
@@ -390,7 +438,7 @@ fn (p: mut Parser)->close_array(h: mut Heap, end: usize) Value!Fault {
     if p.place != Place.Item {
         return fault("Unmatched ']'", end)
     }
-    if !p.has_value && p.items.len() > p.first {
+    if !p.has_value && (p.keys.skipped != 0 || p.items.len() > p.first) {
         return fault("Expected another array element", end)
     }
     let v: Value = h->add_run(kind::ARRAY, p.items[p.first..], false)
@@ -407,7 +455,7 @@ fn (p: mut Parser)->close_object(h: mut Heap, end: usize) Value!Fault {
         if p.place != Place.Key {
             return fault("Unmatched '}'", end)
         }
-        if p.items.len() > p.first {
+        if p.keys.skipped != 0 || p.items.len() > p.first {
             return fault("Expected another key-value pair", end)
         }
     }
@@ -425,6 +473,7 @@ fn (p: mut Parser)->leave() {
     p.items->keep_first(p.first)
     let outer: ?Outer = p.outer->pop()
     if outer != null {
+        p.read = outer.read
         p.place = outer.place
         p.first = outer.first
         p.keys = outer.keys
@@ -440,8 +489,10 @@ fn (p: mut Parser)->reset() {
     p.first = 0
     p.keys = Keys{ .. }
     p.has_value = false
+    p.read = WHOLE
     p.depth = 0
     p.begun = Token{ .. }
+    p.discarded = DiscardedString{ .. }
     p->reset_stream()
 }
 
@@ -468,13 +519,22 @@ fn is_mark(c: u8) bool {
     return is_misplaced(c) || c == '[' || c == '{'
 }
 
-fn (h: mut Heap)->literal(word: String) ?Value {
+fn (h: mut Heap)->literal(word: String, discard: bool) ?Value {
     match word {
         "null" => return NULL
         "true" => return TRUE
         "false" => return FALSE
         // To jq the text of a number ends at a NUL.
-        _ => return h->number_from(word[..<(word.index_of("\0") ?? word.len())])
+        _ => {
+            let number: String = word[..<(word.index_of("\0") ?? word.len())]
+            if !discard {
+                return h->number_from(number)
+            }
+            if text::scan_number(number) == null {
+                return null
+            }
+            return NULL
+        }
     }
 }
 
@@ -582,52 +642,60 @@ fn (h: mut Heap)->unescape(raw: String) ?String {
         if i == raw.len() {
             break
         }
-        let c: u8 = raw[i]
-        i += 1
-        if c == 0x7F {
-            h.scratch->push(c)
-            continue
-        }
-        if c != '\\' {
-            return "Invalid string: control characters from U+0000 through U+001F must be escaped"
-        }
-        let escape: u8 = raw[i]
-        i += 1
-        match escape {
-            '"', '\\', '/' => h.scratch->push(escape)
-            'b' => h.scratch->push('\x08')
-            'f' => h.scratch->push('\x0C')
-            'n' => h.scratch->push('\n')
-            'r' => h.scratch->push('\r')
-            't' => h.scratch->push('\t')
-            'u' => {
-                if i + 4 > raw.len() {
-                    return "Invalid \\uXXXX escape"
-                }
-                var c_value: ?u32 = u32.parse_hex(raw[i..<(i + 4)])
-                if c_value == null {
-                    return "Invalid characters in \\uXXXX escape"
-                }
-                i += 4
-                if c_value >= 0xD800 && c_value <= 0xDBFF {
-                    let low: ?u32
-                    if i + 6 <= raw.len() && raw[i..].starts_with("\\u") {
-                        low = u32.parse_hex(raw[(i + 2)..<(i + 6)])
-                    } else {
-                        low = null
-                    }
-                    if low == null || low < 0xDC00 || low > 0xDFFF {
-                        return "Invalid \\uXXXX\\uXXXX surrogate pair escape"
-                    }
-                    i += 6
-                    c_value = 0x10000 + ((c_value - 0xD800) << 10) + (low - 0xDC00)
-                }
-                // Half a pair becomes U+FFFD.
-                utf8::push(mut h.scratch, c_value)
-            }
-            _ => return "Invalid escape"
+        let message: ?String = h->escape(raw, mut i)
+        if message != null {
+            return message
         }
     }
     text::append_text(mut h.bytes, h.scratch)
+    return null
+}
+
+fn (h: mut Heap)->escape(raw: String, i: mut usize) ?String {
+    let c: u8 = raw[i]
+    i.* += 1
+    if c == 0x7F {
+        h.scratch->push(c)
+        return null
+    }
+    if c != '\\' {
+        return "Invalid string: control characters from U+0000 through U+001F must be escaped"
+    }
+    let escape: u8 = raw[i]
+    i.* += 1
+    match escape {
+        '"', '\\', '/' => h.scratch->push(escape)
+        'b' => h.scratch->push('\x08')
+        'f' => h.scratch->push('\x0C')
+        'n' => h.scratch->push('\n')
+        'r' => h.scratch->push('\r')
+        't' => h.scratch->push('\t')
+        'u' => {
+            if i + 4 > raw.len() {
+                return "Invalid \\uXXXX escape"
+            }
+            var c_value: ?u32 = u32.parse_hex(raw[i..<(i + 4)])
+            if c_value == null {
+                return "Invalid characters in \\uXXXX escape"
+            }
+            i.* += 4
+            if c_value >= 0xD800 && c_value <= 0xDBFF {
+                let low: ?u32
+                if i + 6 <= raw.len() && raw[i..].starts_with("\\u") {
+                    low = u32.parse_hex(raw[(i + 2)..<(i + 6)])
+                } else {
+                    low = null
+                }
+                if low == null || low < 0xDC00 || low > 0xDFFF {
+                    return "Invalid \\uXXXX\\uXXXX surrogate pair escape"
+                }
+                i.* += 6
+                c_value = 0x10000 + ((c_value - 0xD800) << 10) + (low - 0xDC00)
+            }
+            // Half a pair becomes U+FFFD.
+            utf8::push(mut h.scratch, c_value)
+        }
+        _ => return "Invalid escape"
+    }
     return null
 }

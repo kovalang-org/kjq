@@ -1,0 +1,137 @@
+import kjq::kind
+
+struct Checkpoint {
+    after: usize = 0,
+    nest: u64 = 0,
+}
+
+fn (p: mut Parser)->resume_discard() !Fault {
+    // All bytes through this comma are known good. Recreate only
+    // the open frames, outermost first. An object around another
+    // container has a (discarded) key waiting for its value.
+    var bit: u64 = 1
+    for bit <= (p.checkpoint.nest >> 1) {
+        bit <<= 1
+    }
+    for bit > 1 {
+        bit >>= 1
+        if p.place == Place.Key {
+            p.items->push(text_value(kind::STRING, 0, 0))
+            p.place = Place.MemberValue
+        }
+        if (p.checkpoint.nest & bit) == 0 {
+            try p->open(Place.Item, p.checkpoint.after, NONE)
+        } else {
+            try p->open(Place.Key, p.checkpoint.after, NONE)
+        }
+    }
+    p.keys.skipped = 1
+}
+
+fn (p: Parser).discards_token() bool {
+    return !p.has_value && p.child_read() == NONE
+}
+
+// The grammar still sees every key (including a non-string in key
+// position). An unused pair comes off the stack together. A comma after
+// the last such pair must still make the closing brace an error.
+fn (p: mut Parser)->retain_token(h: mut Heap, bytes: []u8, from: usize, end: usize, v: Value) {
+    if p.place == Place.Key {
+        if p.read != NONE && v.kind == kind::STRING {
+            if v.is_plain {
+                p.keys.child = p.wanted(
+                    p.read,
+                    String.over(bytes[(from + 1)..<(end - 1)]),
+                    false,
+                    0,
+                )
+                if p.keys.child != NONE {
+                    h->copy_text(bytes, from, end)
+                }
+            } else {
+                p.keys.child = p.wanted(p.read, h.text(v), false, 0)
+                if p.keys.child == NONE {
+                    h.bytes->keep_first(usize(v.at))
+                }
+            }
+            if p.keys.child == NONE {
+                p.items->push(text_value(kind::STRING, 0, 0))
+                return
+            }
+        }
+        p.items->push(v)
+    } else if p.child_read() == NONE {
+        p.keys.skipped += 1
+        if p.place == Place.MemberValue {
+            p.items->pop()
+        }
+    } else {
+        // Only a later hit needs placeholders. A missing index or the
+        // tail after the last hit can span arbitrarily many reads.
+        if p.place == Place.Item {
+            for _ in 0..<p.keys.skipped {
+                p.items->push(NULL)
+            }
+            p.keys.skipped = 0
+        }
+        h->copy_text(bytes, from, end)
+        p.items->push(v)
+    }
+}
+
+struct DiscardedString {
+    open: bool = false,
+    message: ?String = null,
+}
+
+// jq diagnoses an escape only at the closing quote. Until then, remember
+// the first error and keep finding the end, even across refills. An
+// unfinished escape stays in the reader (at most a surrogate pair).
+fn (d: mut DiscardedString)->scan(s: []u8, at: mut usize, h: mut Heap) bool!Fault {
+    var i: usize = at + usize(u8(!d.open))
+    d.open = true
+    for i < s.len() {
+        i = plain_end(s, i, false)
+        if i == s.len() {
+            break
+        }
+        if s[i] == '"' {
+            if d.message != null {
+                return fault(d.message, i + 1)
+            }
+            at.* = i + 1
+            d.open = false
+            return true
+        }
+        let slash: bool = s[i] == '\\'
+        if slash && i + 1 == s.len() {
+            break
+        }
+        if d.message == null {
+            var end: usize = s.len()
+            if slash && s[i + 1] == 'u' {
+                // Do not let hex validation read through a closing quote.
+                end = i + 2
+                for end < s.len() && end < i + 12 && s[end] != '"' {
+                    if s[end] == '\\' && end + 1 < s.len() {
+                        end += 1
+                    }
+                    end += 1
+                }
+                if end == s.len() && end < i + 12 {
+                    break
+                }
+            }
+            var next: usize = i
+            h.scratch->clear()
+            d.message = h->escape(String.over(s[..<end]), mut next)
+            if d.message == null {
+                i = next
+                continue
+            }
+        }
+        i += 1 + usize(u8(slash))
+    }
+    at.* = i
+    return false
+}

@@ -206,6 +206,9 @@ test "UTF-8 across blocks, reads and closing quotes" (sim: testing::World) {
         ["\x80\x80\x80", "���"],
         ["\xE2\x82\\\"", "�\\\""],
         ["\xE2\x82abcdefghijklmnop", "�abcdefghijklmnop"],
+        ["\\\\\\\"\\u0416\\n\\\\", "\\\\\\\"Ж\\n\\\\"],
+        ["\\u0416\\ud83d\\ude00 日\\/é", "Ж😀 日/é"],
+        ["日\\n\xE2\x82\\t日", "日\\n�\\t日"],
     ]
     for n in [_]usize([11, 12, 13, 14, 15, 27, 28, 29, 30, 31]) {
         let prefix: String = "é${"x".repeat(n)}"
@@ -455,5 +458,14 @@ test "UTF-8 checks across records, errors and refills" (sim: testing::World) {
     let expected: String = "${first}Unmatched ']' at line 2, column 1\n\"�x\"\n\"日\"\n"
     for piece in 1..=text.len() {
         testing::expect(try read_stream(text, piece, sim) == expected)
+    }
+}
+
+test "text just past what is checked at once is checked too" (sim: testing::World) {
+    for n in 4092..=4095 {
+        let start: String = "\"é${"a".repeat(n)}"
+        testing::expect(
+            try read_stream("${start}\xC3x\"", start.len() + 3, sim) == "${start}�x\"\n",
+        )
     }
 }

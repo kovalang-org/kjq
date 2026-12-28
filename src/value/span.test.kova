@@ -84,6 +84,9 @@ test "checking compact text preserves the ordinary parser at every cut" (sim: te
         "{\"\":1,\"\":2}",
         "{\"a\":1,\"\\u0061\":2}",
         "{\"x\":{\"a\":1,\"b\":2,\"a\":3}}",
+        // The marks of both names start at the same place.
+        "{\"k6\":1,\"k23\":2,\"k23\":3}",
+        "[\"é\x7F\"]",
         "[1e3,0.0000001,007]",
         "[\"\\/\",\"\x7f\",\"\\u001B\"]",
         "[falsex]",

@@ -96,6 +96,10 @@ test "projected strings can cross a UTF-8 window or end it with a bad byte" (sim
             r->project(List<Read>.from([Read{ key: "id", child: WHOLE, .. }]), 2)
             testing::expect(try r->read_with(s, piece, sim) == want)
         }
+        let past: String = "{\"id\":\"é${"a".repeat(n)}"
+        var r = Reader.new()
+        r->project(List<Read>.from([Read{ key: "id", child: WHOLE, .. }]), 2)
+        testing::expect(try r->read_with("${past}\xC3x\"}", 9999, sim) == "${past}�x\"}\n")
     }
 }
 

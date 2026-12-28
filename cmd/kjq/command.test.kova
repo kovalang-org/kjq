@@ -255,3 +255,47 @@ test "names that shadow the environment, and those that don't" (sim: testing::Wo
         -L ; . ; import "d" as $d; $d, $ENV.A => [3] "b"
         """, sim)
 }
+
+test "each cut preserves earlier results and the first bad literal" (sim: testing::World) {
+    let records: String = "{}{\"id\":2}\n {\"id\":3} \r\t{\"id\":4}\ntruefalse                 "
+    for split in 0..=records.len() {
+        let prefix: String = "\u{FEFF}${" ".repeat(65533 - split)}"
+        try write("data", "${prefix}${records}", sim.io())
+        let before: usize = sim.stdout().len()
+        let errors: usize = sim.stderr().len()
+        testing::expect(try main(["kjq", "-ce", ".id", "data"], sim.io()) == FAILED)
+        testing::expect(sim.stdout()[before..] == "null\n2\n3\n4\n")
+        testing::expect(
+            sim.stderr()[errors..] == "jq: parse error: Invalid literal at line 3, column 10\n",
+        )
+    }
+}
+
+test "a failed evaluation in a piece uses its own location and the next input runs" (
+    sim: testing::World,
+) {
+    try write("a", "{}\n{\"id\":2}\n{\"id\":{\"k\":3}}\n{\"id\":{", sim.io())
+    try write("b", "\"k\":4}}\n", sim.io())
+    testing::expect(try main(["kjq", "-ce", ".id.k", "a", "b"], sim.io()) == 0)
+    testing::expect(sim.stdout() == "null\n3\n4\n")
+    testing::expect(sim.stderr() == "jq: error (at a:2): Cannot index number with string (\"k\")\n")
+}
+
+test "only the active filter may take the next input or stop before a bad tail" (
+    sim: testing::World,
+) {
+    try write("in", "1 2 3 4\n", sim.io())
+    for query in [
+        "input",
+        "first(inputs)",
+        "limit(2;inputs)",
+        "label $out | inputs | if . == 3 then break $out else . end",
+        "$__loc__.line",
+    ] {
+        testing::expect(try main(["kjq", "-c", query, "in"], sim.io()) == 0)
+    }
+    testing::expect(sim.stdout() == "2\n4\n2\n4\n2\n3\n2\n1\n1\n1\n1\n")
+    try write("end", "{}{}[1,]", sim.io())
+    testing::expect(try main(["kjq", "-c", "halt", "end"], sim.io()) == 0)
+    testing::expect(sim.stderr() == "")
+}

@@ -11,6 +11,8 @@ import std::math
 /// returns null.
 pub struct Reader {
     parser: Parser,
+    // Key mask for a flat record, null when child runs need staging.
+    direct: ?u64,
     buffer: List<u8>,
     // Byte just before the buffer, even when a read starts with a record separator.
     previous: u8,
@@ -64,6 +66,7 @@ pub fn Reader.new() Reader {
 fn Reader.with(buffer: own List<u8>, end: usize) Reader {
     return Reader{
         parser: Parser{ .. },
+        direct: null,
         buffer: own buffer,
         previous: 0,
         at: 0,
@@ -130,14 +133,12 @@ pub fn (r: mut Reader)->next(h: mut Heap) ?Value!JsonError {
         return try r->next_from(mut h, h.fullness())
     }
     if r.parser.root != WHOLE && r.parser.place == Place.Top {
-        if r.parser.pause > 0 {
-            r.parser.pause -%= 1
-        } else {
-            let part: ?Value = r->projected(mut h)
-            if part != null {
-                return part
-            }
+        let part: ?Value = r->more(mut h)
+        if part != null {
+            return part
         }
+        // A miss reserves one turn for the incremental parser.
+        r.parser.pause -= 1
     }
     let v: ?Value!Fault = r.parser->next(r.buffer[..<r.end], mut r.at, r.is_ended, mut h)
     if v.error == null {

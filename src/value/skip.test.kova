@@ -156,3 +156,51 @@ test "only a retained array item needs placeholders before it" (sim: testing::Wo
         testing::expect(try r->read_with(s, n, sim) == "[null,null,3,null,null,{\"x\":6}]\n")
     }
 }
+
+test "a missed step retries once in the parser and a hit clears the delay" {
+    var r = Reader.over("{} 1 2{}{}{}{}{}{}{}{}{}{}{}{}")
+    r->project(List<Read>.new(), NONE)
+    var h = Heap.new()
+    testing::expect(try r->next(mut h) != null)
+    testing::expect(r->more(mut h) == null && r.at == 2)
+    testing::expect(try r->next(mut h) != null && r.parser.delay == 1)
+    testing::expect(try r->next(mut h) != null && r.parser.delay == 3)
+    testing::expect(try r->next(mut h) != null && r.parser.pause == 0)
+    testing::expect(r->more(mut h) != null && r.parser.delay == 0)
+    testing::expect(r->more(mut h) != null)
+}
+
+test "direct object runs commit only after the last member and never span a nested run" {
+    let first: String = "{\"id\":1,\"x\":[2,3]}"
+    let duplicate: String = "{\"id\":2,\"id\":3}"
+    var r = Reader.over("${first}${duplicate}${first}                     ")
+    r->project(
+        List<Read>.from([
+            Read{ key: "id", child: WHOLE, .. },
+            Read{ key: "x", child: WRITE, next: 2, .. },
+        ]),
+        3,
+    )
+    var h = Heap.new()
+    let v: ?Value = try r->next(mut h)
+    testing::expect(v != null && r.at == first.len() && r.direct != null)
+    let before: usize = h.cells.len()
+    testing::expect(r->more(mut h) == null && r.at == first.len())
+    testing::expect(h.bytes == first && h.cells.len() == before && r.parser.items.len() == 0)
+    let retry: ?Value = try r->next(mut h)
+    testing::expect(retry != null)
+    if retry != null {
+        var out = ""
+        h.write(mut out, retry, COMPACT)
+        testing::expect(out == "{\"id\":3}")
+    }
+    testing::expect(r->more(mut h) != null)
+    for edge in [
+        Read{ key: "x", child: 2, .. },
+        Read{ index: 0, child: WHOLE, .. },
+        Read{ child: WRITE, .. },
+    ] {
+        r->project(List<Read>.from([Read{ key: "id", child: WHOLE, .. }, edge.clone()]), 3)
+        testing::expect(r.direct == null)
+    }
+}

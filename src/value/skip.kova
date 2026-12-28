@@ -52,6 +52,27 @@ pub fn (r: mut Reader)->project(edges: own List<Read>, root: u32) {
     }
     r.parser.edges = own edges
     r.parser.root = root
+    r.direct = r.parser.direct_names(root)
+}
+
+// A flat list of named reads can append straight into the final run:
+// a child span takes no cells, but a nested projection would split it.
+fn (p: Parser).direct_names(root: u32) ?u64 {
+    if (root & OUTPUT) != 0 || root == WHOLE {
+        return null
+    }
+    if root == NONE {
+        return 0
+    }
+    var edge: u32 = root
+    for edge > NONE {
+        let e: Read = p.edges[usize(edge - 2)]
+        if e.key == null || (e.child > NONE && e.child != WRITE) {
+            return null
+        }
+        edge = e.next
+    }
+    return p.edges[usize(root - 2)].names
 }
 
 fn key_bit(first: u8, size: usize) u64 {
@@ -193,42 +214,56 @@ fn (p: mut Parser)->miss() {
     }
 }
 
+pub fn (r: Reader).is_projected() bool {
+    return r.parser.root != WHOLE
+}
+
+/// After a complete input, take another from this piece without a refill.
+/// Only projected programs can run between steps: they cannot read ahead.
+/// On null, resume with next, which owns partial tokens and diagnostics.
+pub fn (r: mut Reader)->more(h: mut Heap) ?Value {
+    if r.parser.root == WHOLE || r.parser.pause != 0 {
+        return null
+    }
+    let v: ?Value = r->projected(mut h)
+    if v == null {
+        // Count this attempt in place of the one next would make.
+        r.parser.pause += 1
+    }
+    return v
+}
+
 // At top level there is no pending container state. Never consume a
 // byte on failure: the ordinary parser owns errors and partial tokens.
 fn (r: mut Reader)->projected(h: mut Heap) ?Value {
+    if r.at == r.end || r.end -% r.at > BUFFER_SIZE {
+        return null
+    }
     let s: []u8 = r.buffer[..<r.end]
-    var i: usize = r.at
-    if i == s.len() || s.len() - i > BUFFER_SIZE {
-        return null
-    }
-    if s[i] == '\n' {
-        i +%= 1
-    }
-    if i < s.len() && s[i] <= 32 {
-        i = run_end(s, i)
-    }
-    if i == s.len() {
-        return null
-    }
-    if s[i] != '{' && s[i] != '[' {
-        r.parser->miss()
-        return null
-    }
-    let start: usize = i
     let cells: usize = h.cells.len()
-    let read: u32 = r.parser.root
-    let shift: usize = h.bytes.len() -% i
-    let part: ?Value = r.parser->container(s, mut i, shift, mut h, read, 32)
+    let part: ?Value = r.parser->container<Record>(
+        s,
+        mut r.at,
+        0,
+        mut h,
+        r.parser.root,
+        32,
+        r.direct,
+    )
     if part == null {
-        r.parser->miss()
-        r.parser.items->clear()
-        h.cells->keep_first(cells)
+        r->rollback(mut h, cells)
         return null
     }
     r.parser.delay = 0
-    h.bytes->append(String.over(s[start..<i]))
-    r.at = i
     return part
+}
+
+fn (r: mut Reader)->rollback(h: mut Heap, cells: usize) {
+    if run_end(r.buffer[..<r.end], r.at) != r.end {
+        r.parser->miss()
+    }
+    r.parser.items->clear()
+    h.cells->keep_first(cells)
 }
 
 fn (p: Parser).child_read() u32 {
@@ -251,7 +286,7 @@ fn (p: mut Parser)->projected_child(s: []u8, at: mut usize, h: mut Heap, read: u
     let first: usize = p.items.len()
     var i: usize = at
     p.checkpoint.after = 0
-    var v: ?Value = p->container(s, mut i, 0, mut h, read, 32)
+    var v: ?Value = p->container<Child>(s, mut i, 0, mut h, read, 32, null)
     if v == null {
         if read == NONE && p.checkpoint.after != 0 && p.place != Place.Key {
             try p->resume_discard()
@@ -266,11 +301,12 @@ fn (p: mut Parser)->projected_child(s: []u8, at: mut usize, h: mut Heap, read: u
         // can accumulate across many reads, so promote only their retained
         // text. Until this commit, every offset is relative to s.
         if read != NONE {
-            for j in cells..<h.cells.len() {
-                let cell: Value = h.cells[j]
+            let source: String = String.over(s)
+            for cell in mut h.cells[cells..] {
                 if cell.kind == kind::STRING || cell.kind == kind::NUMBER || cell.kind == SPAN {
-                    h.cells[j].at = u64(h.bytes.len())
-                    h.bytes->append(text_in(String.over(s), cell))
+                    let text: String = text_in(source, cell)
+                    cell.at = u64(h.bytes.len())
+                    h.bytes->append(text)
                 }
             }
             if v.kind == SPAN {
@@ -283,30 +319,104 @@ fn (p: mut Parser)->projected_child(s: []u8, at: mut usize, h: mut Heap, read: u
     return v
 }
 
-// Only append cells. The caller promotes the text on success;
-// on failure there is no text or hash table to undo.
-fn (p: mut Parser)->container(
+// Specialize the destination, not the grammar. Record takes the separator
+// and writes flat objects in place. Arrays and nested plans use Child,
+// which stages the parent while its children append their own runs.
+interface Walk {
+    fn Self.record() bool
+}
+
+struct Record implements Walk {}
+
+struct Child implements Walk {}
+
+fn Record.record() bool {
+    return true
+}
+
+fn Child.record() bool {
+    return false
+}
+
+fn collect<W: Walk>(p: mut Parser, h: mut Heap, v: Value) {
+    if W.record() {
+        h.cells->push(v)
+    } else {
+        p.items->push(v)
+    }
+}
+
+fn scalar(c: u8, start: usize, end: usize, shift: usize) Value {
+    match c {
+        '"' => return text_value(kind::STRING, start +% 1 +% shift, end -% start -% 2)
+        't' => return TRUE
+        'f' => return FALSE
+        'n' => return NULL
+        _ => return text_value(kind::NUMBER, start +% shift, end -% start)
+    }
+}
+
+// Only append cells. Text is promoted after validation.
+fn (p: mut Parser)->container<W: Walk>(
     s: []u8,
     at: mut usize,
-    shift: usize,
+    inherited: usize,
     h: mut Heap,
     read: u32,
     left: usize,
+    direct: ?u64,
 ) ?Value {
-    if left == 0 {
+    if !W.record() && left == 0 {
         return null
     }
-    if (read & OUTPUT) != 0 {
+    // A root owns its separator and promotes the record only on success.
+    // All descendants use its offset, or zero for an incremental child.
+    var begin: usize = at
+    var shift: usize = inherited
+    if W.record() {
+        if s[begin] == '\n' {
+            begin +%= 1
+        }
+        if begin < s.len() && s[begin] <= 32 {
+            begin = run_end(s, begin)
+        }
+        if begin == s.len() || (s[begin] != '{' && s[begin] != '[') {
+            return null
+        }
+        shift = h.bytes.len() -% begin
+    }
+    if W.record() && (direct == null || s[begin] == '[') {
+        var end: usize = begin
+        let part: ?Value = p->container<Child>(s, mut end, shift, mut h, read, left, null)
+        if part != null {
+            if read != NONE {
+                h.bytes->append(String.over(s[begin..<end]))
+            }
+            at.* = end
+        }
+        return part
+    }
+    if !W.record() && (read & OUTPUT) != 0 {
         return p.span(s, mut at, shift, mut h, read & ~OUTPUT)
     }
-    let first: usize = p.items.len()
+    var first: usize = 0
+    if W.record() {
+        first = h.cells.len()
+        if read != NONE {
+            h.cells->push(EMPTY_OBJECT)
+        }
+    } else {
+        first = p.items.len()
+    }
     // One bit per open container, low bit for the innermost. Only
     // demanded children need another call, and thus a separate run.
-    let object: bool = s[at] == '{'
+    let object: bool = W.record() || s[begin] == '{'
     var nest: u64 = 2 | u64(u8(object))
-    var i: usize = at + 1
+    var i: usize = begin +% 1
     var names: u64 = 0
-    if read > NONE {
+    if W.record() {
+        names = direct ?? 0
+    } else if read > NONE {
         names = p.edges[usize(read - 2)].names
     }
     let least: u8x16 = u8x16.filled(32)
@@ -339,11 +449,11 @@ fn (p: mut Parser)->container(
                 let key: usize = i +% 1
                 var n: usize = stop.first() ?? 16
                 var end: usize = key +% n
-                var local: bool = nest == 3
+                var ascii: bool = true
                 if s[end] != '"' {
                     end = quote_at(s, end, false, least, count, quote, slash)
                     if end == 0 {
-                        local = false
+                        ascii = false
                         if nest == 3 && read > NONE && !p.edges[usize(read - 2)].ascii_only {
                             return null
                         }
@@ -368,7 +478,7 @@ fn (p: mut Parser)->container(
                 if s[i] <= 32 {
                     i = spaces(s, i)
                 }
-                if local {
+                if nest == 3 && names != 0 && ascii {
                     let bit: u64 = key_bit(s[key], n)
                     if (names & bit) != 0 {
                         if (seen & bit) != 0 || i >= s.len() {
@@ -382,7 +492,7 @@ fn (p: mut Parser)->container(
                             child = p.wanted(read, String.over(s[key..<end]), false, 0)
                         }
                         if child != NONE {
-                            p.items->push(text_value(kind::STRING, key +% shift, n))
+                            collect<W>(mut p, mut h, text_value(kind::STRING, key +% shift, n))
                         }
                     }
                 }
@@ -390,10 +500,10 @@ fn (p: mut Parser)->container(
                 if i < s.len() && s[i] <= 32 {
                     i = spaces(s, i)
                 }
-                if nest == 2 && read != NONE {
+                if !W.record() && nest == 2 && read != NONE {
                     child = p.wanted(read, "", true, p.items.len() - first)
                     if child == NONE {
-                        p.items->push(NULL)
+                        collect<W>(mut p, mut h, NULL)
                     }
                 }
             }
@@ -439,12 +549,20 @@ fn (p: mut Parser)->container(
                         return null
                     }
                     var next: usize = i
-                    let v: ?Value = p->container(s, mut next, shift, mut h, child, left - 1)
+                    let v: ?Value = p->container<Child>(
+                        s,
+                        mut next,
+                        shift,
+                        mut h,
+                        child,
+                        left - 1,
+                        null,
+                    )
                     i = next
                     if v == null {
                         return null
                     }
-                    p.items->push(v)
+                    collect<W>(mut p, mut h, v)
                     child = NONE
                 } else {
                     if nest >= (1 << 32) {
@@ -466,17 +584,7 @@ fn (p: mut Parser)->container(
                 }
             }
             if child != NONE {
-                match c {
-                    '"' => {
-                        p.items->push(
-                            text_value(kind::STRING, start +% 1 +% shift, i -% start -% 2),
-                        )
-                    }
-                    't' => p.items->push(TRUE)
-                    'f' => p.items->push(FALSE)
-                    'n' => p.items->push(NULL)
-                    _ => p.items->push(text_value(kind::NUMBER, start +% shift, i -% start))
-                }
+                collect<W>(mut p, mut h, scalar(c, start, i, shift))
             }
             if i >= s.len() {
                 return null
@@ -506,7 +614,7 @@ fn (p: mut Parser)->container(
                 }
             }
             i +%= 1
-            if read == NONE {
+            if !W.record() && read == NONE {
                 p.checkpoint = Checkpoint{ after: i, nest: nest }
             }
         }
@@ -514,9 +622,27 @@ fn (p: mut Parser)->container(
     if i >= s.len() || s[i] != closing_for(nest) {
         return null
     }
-    at.* = i +% 1
     if read == NONE {
+        at.* = i +% 1
         return NULL
+    }
+    if W.record() {
+        // The reserved header and all pairs are still contiguous.
+        let n: usize = h.cells.len() -% first -% 1
+        if n > LINEAR {
+            return null
+        }
+        at.* = i +% 1
+        if n == 0 {
+            h.cells->keep_first(first)
+            return EMPTY_OBJECT
+        }
+        var result: Value = EMPTY_OBJECT
+        result.size = u32(n)
+        h.cells[first] = result
+        result.at = u64(first +% 1)
+        h.bytes->append(String.over(s[begin..<at]))
+        return result
     }
     let v: Value
     if object {
@@ -524,6 +650,7 @@ fn (p: mut Parser)->container(
             return null
         }
         if p.items.len() == first {
+            at.* = i +% 1
             return EMPTY_OBJECT
         }
         // As add_run, with no tables, holes, lent values or spare cells.
@@ -540,6 +667,7 @@ fn (p: mut Parser)->container(
         v = h->add_run(kind::ARRAY, p.items[first..], false)
     }
     p.items->keep_first(first)
+    at.* = i +% 1
     return v
 }
 

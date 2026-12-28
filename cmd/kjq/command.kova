@@ -202,6 +202,9 @@ fn (command: mut Command)->run_inputs(io: std::Io) u8 {
             }
             status = command->run_one(input, io)
             command.machine.heap->reset(mark)
+            if status == 0 && command.machine.inputs.reader.is_projected() {
+                status = command->run_piece(mark, io)
+            }
             if command.machine.halted != null {
                 break
             }
@@ -223,6 +226,26 @@ fn (command: mut Command)->run_inputs(io: std::Io) u8 {
         return u8(!last)
     }
     return status
+}
+
+// A projected filter cannot open another file or read ahead. Stop before
+// the next step if the evaluator has to report an error or output fails.
+fn (command: mut Command)->run_piece(mark: value::Mark, io: std::Io) u8 {
+    if command.machine.inputs.failures != 0 {
+        return 0
+    }
+    for !command.machine.output.is_broken && command.machine.halted == null {
+        let record: ?value::Value = command.machine.inputs.reader->more(mut command.machine.heap)
+        if record == null {
+            break
+        }
+        let status: u8 = command->run_one(record, io)
+        command.machine.heap->reset(mark)
+        if status != 0 {
+            return status
+        }
+    }
+    return 0
 }
 
 // Runs the filter on an input and returns jq's exit status.

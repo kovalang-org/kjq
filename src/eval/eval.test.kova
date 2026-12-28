@@ -300,6 +300,8 @@ test "only calls that can reach a cycle need the small entry" (sim: testing::Wor
     }
 }
 
+// Two stacks leave room for the pending work, but not a full expression
+// dispatcher per level. Development builds also keep heap-use checks live.
 test "pending expressions fit their stack budget" (sim: testing::World) {
     let cases = """
         8000 .+1|f|.+1 => 8000
@@ -345,6 +347,7 @@ test "pending expressions fit their stack budget" (sim: testing::World) {
     }
 }
 
+// Each repeats a step inside itself without end. None may overflow the stack.
 test "recursion without end is an error" (sim: testing::World) {
     let steps: [19]String = [
         "1 + f",
@@ -378,6 +381,7 @@ test "recursion without end is an error" (sim: testing::World) {
     }
 }
 
+// Results go from one stack to the next, and so do errors and early ends.
 test "many results deeper than one stack holds" (sim: testing::World) {
     let countdown: String = "def r: if . > 0 then (. - 1 | r), . else 0, error(\"end\") end; "
     expect_all("""
@@ -639,6 +643,7 @@ test "whole scalar runs preserve the first bound and give back a failed run" (si
     testing::expect(run(source, "null", sim.io()) == "[[10000,1],[9999,null]]")
 }
 
+// What a run leaves behind when it ends early must not reach the next input.
 test "file errors use the words of the C library" (sim: testing::World) {
     var inputs = Inputs.over("")
     inputs->after_read(false, std::IoError.Device, sim.io())

@@ -114,25 +114,21 @@ fn (h: mut Heap)->open_run(kind: u8, room: usize) usize {
     return h.cells.len()
 }
 
-// Parser items are owned. An array needs just its header and cells,
-// with neither an object table nor room for further items.
 fn (h: mut Heap)->parsed_array(items: []Value) Value {
-    var v: Value = EMPTY_ARRAY
-    if items.len() != 0 {
-        v.size = u32(items.len())
-        h.cells->push(v)
-        v.at = u64(h.cells.len())
-        h.cells->append(items)
-    }
-    return v
+    return h->add_run(kind::ARRAY, items, false)
 }
 
-// Of members no more than `LINEAR` cells. `may_be_lent` unless the caller knows that none of `items` is.
+// Arrays of any size and objects of at most `LINEAR` cells need no table. Their value,
+// before we set its position, is also the run header. Parser items are already owned.
 fn (h: mut Heap)->add_run(kind: u8, items: []Value, may_be_lent: bool) Value {
+    var v: Value = EMPTY_ARRAY
+    v.kind = kind
     if items.len() == 0 {
-        return Value{ kind: kind, is_plain: false, is_lent: false, is_part: false, size: 0, at: 0 }
+        return v
     }
-    let at: usize = h->open_run(kind, items.len())
+    v.size = u32(items.len())
+    h.cells->push(v)
+    v.at = u64(h.cells.len())
     if may_be_lent {
         for item in items {
             let kept: Value = h->keep(item)
@@ -141,14 +137,7 @@ fn (h: mut Heap)->add_run(kind: u8, items: []Value, may_be_lent: bool) Value {
     } else {
         h.cells->append(items)
     }
-    return Value{
-        kind: kind,
-        is_plain: false,
-        is_lent: false,
-        is_part: false,
-        size: u32(items.len()),
-        at: u64(at),
-    }
+    return v
 }
 
 // Whether `v` can grow to `cells` where it is though others see it: they see nothing past its end,

@@ -186,6 +186,11 @@ fn (h: mut Heap)->with_room(whole: Value, cells: usize) Value {
     if cells <= old && !is_tight {
         return v
     }
+    // Grow a large object to fit its new hash table. Otherwise the same
+    // table size can cost two copies and two rounds of hashing every key.
+    if v.kind == kind::OBJECT && cells > LINEAR && !is_tight {
+        return h->copy_run(v, 0, usize(v.size), table_size(cells), true)
+    }
     let room: usize = math::max(4, cells + cells / 2)
     let at = usize(v.at)
     if v.kind == kind::ARRAY && at + old == h.cells.len() && at > h.sealed {

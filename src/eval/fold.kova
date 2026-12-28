@@ -1,3 +1,4 @@
+import kjq::builtin
 import kjq::query
 import kjq::value
 import std
@@ -179,10 +180,16 @@ fn (m: mut Machine)->take_first(
 
 fn (m: mut Machine)->count_down(left: u32, v: Value, next: u32, io: std::Io) !Stop {
     let before: Value = m.kept[usize(left)]
-    m.kept[usize(left)] = try m->operate(query::Operator.Subtract, before, Value.number(1.0))
+    // Subtract only on a result: a nonnumeric limit on an empty stream needn't fail.
+    let now: Value!builtin::Raised = builtin::subtract(mut m.heap, before, Value.number(1.0))
+    if now.error != null {
+        return m->fail(now.error)
+    }
+    // Subtracting a number can only give a computed number.
+    let more: bool = m.heap.number(now) > 0.0
+    m.kept[usize(left)] = now
     try m->emit(next, v, io)
-    let now: Value = m.kept[usize(left)]
-    if (try m->compare(now, Value.number(0.0))) <= 0 {
+    if !more {
         return m->stop_at(left)
     }
 }

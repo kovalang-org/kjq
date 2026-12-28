@@ -140,7 +140,27 @@ fn add_all(h: mut value::Heap, v: value::Value) value::Value!Raised {
     if v.kind == kind::ARRAY && v.len() > 0 {
         total = h.item(v, 0)
         start = 1
-        if total.kind == kind::NUMBER && v.len() > 1 {
+        if total.kind == kind::ARRAY && v.len() > 1 {
+            var count: usize = total.len()
+            for item in h.items(v)[1..] {
+                if item.kind != kind::ARRAY || count + item.len() > usize(u32.MAX) {
+                    break
+                }
+                count += item.len()
+                start += 1
+            }
+            // Adding only empty arrays returns the first array itself.
+            if count > total.len() {
+                let run: value::ArrayRun = h->open_array(count)
+                for i in 0..<start {
+                    let part: value::Value = h.item(v, i)
+                    for j in 0..<part.len() {
+                        h->append_item(h.item(part, j))
+                    }
+                }
+                total = h->close_array(run)
+            }
+        } else if total.kind == kind::NUMBER && v.len() > 1 {
             var sum: f64 = h.number(total)
             for item in h.items(v)[1..] {
                 if item.kind != kind::NUMBER || item.has_digits() {
@@ -195,7 +215,7 @@ fn flatten_to(h: mut value::Heap, v: value::Value, depth: value::Value) value::V
         return raise(mut h, "flatten depth must not be negative")
     }
     try check_iterable(mut h, v)
-    var flat = List<value::Value>.new()
+    let flat: value::ArrayRun = h->open_array(0)
     var open = List<Nested>.from([Nested{ v: v, next: 0 }])
     for open.len() > 0 {
         let top: mut Nested = mut open[open.len() - 1]
@@ -206,19 +226,20 @@ fn flatten_to(h: mut value::Heap, v: value::Value, depth: value::Value) value::V
         let item: value::Value = child(h, top.v, top.next)
         top.next += 1
         if item.kind != kind::ARRAY {
-            flat->push(item)
+            h->append_item(item)
             continue
         }
         if depth.kind != kind::NUMBER {
+            h->discard_array(flat)
             return pair_error(mut h, depth, value::Value.number(1.0), "cannot be subtracted")
         }
         if h.number(depth) == f64(open.len() - 1) {
-            flat->push(item)
+            h->append_item(item)
         } else {
             open->push(Nested{ v: item, next: 0 })
         }
     }
-    return h->array(flat)
+    return h->close_array(flat)
 }
 
 fn reverse(h: mut value::Heap, v: value::Value) value::Value!Raised {

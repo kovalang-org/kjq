@@ -114,8 +114,8 @@ fn (h: Heap).compare_containers(first: Value, second: Value, initial: usize) ?i3
     }
 }
 
-// A NaN is less than any number, itself included.
-fn (h: Heap).compare_numbers(a: Value, b: Value) i32 {
+/// A NaN is less than any number, itself included.
+pub fn (h: Heap).compare_numbers(a: Value, b: Value) i32 {
     if a.size == 0 && b.size == 0 {
         let p: f64 = f64.from_bits(a.at)
         let q: f64 = f64.from_bits(b.at)

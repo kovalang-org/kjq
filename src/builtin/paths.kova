@@ -38,6 +38,9 @@ pub fn index(h: mut value::Heap, v: value::Value, key: value::Value) value::Valu
                 STRING_KIND => {
                     let count: usize = utf8::count(h.text(v))
                     let range: Range = try range_of(mut h, count, key)
+                    if count == v.len() {
+                        return v.part(range.from, range.to)
+                    }
                     return part_of(h, v, range)
                 }
                 _ => {}

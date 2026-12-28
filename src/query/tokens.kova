@@ -243,6 +243,7 @@ fn (parser: mut Parser)->skip_space() {
             }
         } else if is_space(source[at]) {
             last = at
+            at += 1
             for at < source.len() && is_space(source[at]) {
                 at += 1
             }

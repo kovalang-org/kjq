@@ -349,6 +349,9 @@ fn parse_rounded(digits: u64, exponent: i64) f64 {
 /// Compares two literals that `scan_number` takes, neither of them `nan`, by every digit they have:
 /// below 0 if `a` is less than `b`, 0 if they are equal.
 pub fn compare_literals(a: String, b: String) i32 {
+    if a == b {
+        return 0
+    }
     let x: Decimal = Decimal.of(a)
     let y: Decimal = Decimal.of(b)
     let sign: i32 = x.sign(a)

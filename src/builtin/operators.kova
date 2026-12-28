@@ -258,7 +258,7 @@ fn is_equal(h: value::Heap, first: value::Value, second: value::Value) ?bool {
         match a.kind {
             NULL_KIND, FALSE_KIND, TRUE_KIND => {}
             NUMBER_KIND => {
-                if h.compare(a, b) != 0 {
+                if h.compare_numbers(a, b) != 0 {
                     return false
                 }
             }
@@ -421,8 +421,12 @@ fn has_item(h: value::Heap, items: []value::Value, wanted: value::Value) bool {
 
 // As `is_contained`, if not both are arrays or both objects.
 fn has_leaf(h: value::Heap, a: value::Value, b: value::Value) bool {
-    if a.kind == kind::STRING && b.kind == kind::STRING {
-        return b.len() == 0 || h.text(a).contains(h.text(b))
+    if a.kind != b.kind {
+        return false
     }
-    return a.kind == b.kind && h.compare(a, b) == 0
+    match a.kind {
+        STRING_KIND => return b.len() == 0 || h.text(a).contains(h.text(b))
+        NUMBER_KIND => return h.compare_numbers(a, b) == 0
+        _ => return true
+    }
 }

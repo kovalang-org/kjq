@@ -267,6 +267,26 @@ fn (p: mut Parser)->walk<D: Destination>(
                     } else if p.place == Place.Top {
                         read = p.root
                     }
+                } else if (
+                    i +% 1 < len
+                    && bytes[i +% 1] > 32
+                    && p.root == WRITE
+                    && (p.place == Place.Item || p.place == Place.MemberValue)
+                    && !p.has_value
+                ) {
+                    // The root didn't fit in a span, but its children still can, unless they
+                    // are indented. The run of pending text goes on through one, so there is
+                    // nothing to copy or undo.
+                    if p.pause > 0 {
+                        p.pause -%= 1
+                    } else if p.depth + 128 < MAX_PARSE_DEPTH {
+                        part = p.span(bytes, mut i, shift, mut h, NONE)
+                        if part == null {
+                            p->miss()
+                        } else {
+                            p.delay = 0
+                        }
+                    }
                 }
                 if part == null {
                     i += 1

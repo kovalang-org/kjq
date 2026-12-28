@@ -1,3 +1,4 @@
+import kjq::kind
 import std::testing
 
 // Check the representation as well as the bytes. A fallback should not
@@ -27,6 +28,29 @@ test "a checked span is retained and moved as text" {
             h.write(mut out, kept[0], COMPACT)
             testing::expect(out == "[${s},${s}]")
         }
+    }
+}
+
+test "a root that doesn't fit keeps its children as text" (sim: testing::World) {
+    // The space keeps the root and "in" out, not what is inside them.
+    let s: String = "{\"a\": [1],\"b\":{\"c\":[2]},\"in\":{\"d\": [\"\u{E9}\"],\"e\":[{}]},\"b\":[3,{\"f\":4}]}                "
+    let expected: String = "{\"a\":[1],\"b\":[3,{\"f\":4}],\"in\":{\"d\":[\"\u{E9}\"],\"e\":[{}]}}\n"
+    var r = Reader.over(s)
+    r->project(List<Read>.new(), WRITE)
+    var h = Heap.new()
+    let v: Value = try r->next(mut h) ?? NULL
+    for name in ["a", "b"] {
+        testing::expect((h.member(v, name) ?? NULL).kind == SPAN)
+    }
+    let inner: Value = h.member(v, "in") ?? NULL
+    testing::expect(inner.kind == kind::OBJECT)
+    for name in ["d", "e"] {
+        testing::expect((h.member(inner, name) ?? NULL).kind == SPAN)
+    }
+    for piece in 1..=s.len() {
+        var cut = Reader.new()
+        cut->project(List<Read>.new(), WRITE)
+        testing::expect(try cut->read_with(s, piece, sim) == expected)
     }
 }
 

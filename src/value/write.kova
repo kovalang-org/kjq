@@ -129,7 +129,13 @@ fn (h: Heap).write_nested(out: mut String, value: Value, style: Style, colors: [
             }
             let depth: usize = open.len()
             let level: mut Level = mut open[depth - 1]
-            if level.next < level.end {
+            if !has_colors && level.order.len() == 0 && depth <= MAX_WRITE_DEPTH {
+                let next: ?Value = h.write_items(mut out, mut level, depth, style)
+                if next != null {
+                    v = next
+                    break
+                }
+            } else if level.next < level.end {
                 if level.written > 0 {
                     if has_colors {
                         out->append(colors[level.color()])
@@ -182,6 +188,41 @@ fn (h: Heap).write_nested(out: mut String, value: Value, style: Style, colors: [
             open->pop()
         }
     }
+}
+
+// With neither colors nor a separate member order, stay on this level through strings
+// and numbers with their final spelling. Return the first item that needs the full writer.
+fn (h: Heap).write_items(out: mut String, level: mut Level, depth: usize, style: Style) ?Value {
+    for level.next < level.end {
+        if level.written > 0 {
+            out->push(',')
+        }
+        new_line(mut out, depth, style)
+        var at: usize = level.next
+        if level.is_object {
+            out->push('"')
+            h.write_contents(mut out, h.cells[at], style)
+            if style.is_compact {
+                out->append("\":")
+            } else {
+                out->append("\": ")
+            }
+            at += 1
+        }
+        level.next = at + 1
+        level.written += 1
+        let v: Value = h.cells[at]
+        if v.kind == kind::STRING {
+            h.check(v)
+            h.write_string(mut out, v, style)
+        } else if v.has_digits() && v.is_plain {
+            h.check(v)
+            out->append(text_in(h.bytes, v))
+        } else {
+            return v
+        }
+    }
+    return null
 }
 
 const KEY_COLOR: usize = 7
@@ -245,14 +286,18 @@ fn (h: Heap).write_number(out: mut String, v: Value) {
 }
 
 fn (h: Heap).write_string(out: mut String, v: Value, style: Style) {
-    let s: String = text_in(h.bytes, v)
     out->push('"')
+    h.write_contents(mut out, v, style)
+    out->push('"')
+}
+
+fn (h: Heap).write_contents(out: mut String, v: Value, style: Style) {
+    let s: String = text_in(h.bytes, v)
     if v.is_plain && !style.ascii_only {
         out->append(s)
     } else {
         write_escaped(mut out, s, style.ascii_only)
     }
-    out->push('"')
 }
 
 fn write_escaped(out: mut String, s: String, ascii_only: bool) {

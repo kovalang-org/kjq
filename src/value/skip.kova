@@ -834,14 +834,11 @@ fn (p: mut Parser)->container<W: Walk>(
             return EMPTY_OBJECT
         }
         // As add_run, with no tables, holes, lent values or spare cells.
-        // For a few cells, pushing costs less than a bulk append.
         var result: Value = EMPTY_OBJECT
         result.size = u32(p.items.len() - first)
         h.cells->push(result)
         result.at = u64(h.cells.len())
-        for x in p.items[first..] {
-            h.cells->push(x)
-        }
+        h.cells->append(p.items[first..])
         v = result
     } else {
         v = h->parsed_array(p.items[first..])

@@ -1,6 +1,7 @@
 import kjq::kind
 import kjq::text
 import std
+import std::math
 import std::utf8
 
 // jq's grammar of JSON, one token at a time (`jv_parse.c`). It takes more than JSON, as every
@@ -57,6 +58,7 @@ fn (keys: mut Keys)->add(first: u8, last: u8, len: usize) {
 }
 
 struct Parser {
+    checked: Checked = Checked{ .. },
     edges: List<Read> = List<Read>.new(),
     root: u32 = WHOLE,
     row: Value = NULL,
@@ -147,14 +149,6 @@ fn (p: mut Parser)->walk<D: Destination>(
     p.begun.end = 1
     var i: usize = at
     var shift: usize = h.bytes.len() -% i
-    // Only a whole document already open at refill can check ahead: doing it for
-    // every new value would scan the rest of the buffer once per small record.
-    var valid_to: usize = 0
-    let continued: bool = !D.selective() && p.depth > 0
-    let quote: u8x16 = u8x16.filled('"')
-    let backslash: u8x16 = u8x16.filled('\\')
-    let least: u8x16 = u8x16.filled(0x20)
-    let count: u8x16 = u8x16.filled(0x5F)
     for i < len {
         let c: u8 = bytes[i]
         if D.selective() {
@@ -198,30 +192,8 @@ fn (p: mut Parser)->walk<D: Destination>(
                 continue
             }
             '"' => {
-                // Up to the first byte that isn't plain ASCII: the end of most strings. A string that was
-                // begun before isn't looked at from its start again, which would take quadratic time.
-                var until: usize = i +% offset
-                for until + 16 <= len {
-                    let block: u8x16 = u8x16.load(bytes[until..<(until + 16)])
-                    let special: mask8x16 = (
-                        (block -% least >= count) | (block == quote) | (block == backslash)
-                    )
-                    let hit: ?usize = special.first()
-                    if hit != null {
-                        until +%= hit
-                        if continued && bytes[until] >= 128 {
-                            if until >= valid_to {
-                                let bad: ?usize = utf8::index_of_invalid(bytes[until..])
-                                valid_to = until + (bad ?? (len - until))
-                            }
-                            // A quote in the checked prefix ends a plain string. At an invalid
-                            // or incomplete character, resume the ordinary scanner right there.
-                            until = plain_end(bytes[..<valid_to], until, false)
-                        }
-                        break
-                    }
-                    until +%= 16
-                }
+                // Never rescan the prefix of a string carried over from the last read.
+                let until: usize = p.checked->string_end(bytes, i +% offset)
                 if until < len && bytes[until] == '"' && offset == 1 {
                     v = text_value(kind::STRING, i +% 1 +% shift, until -% i -% 1)
                     if p.place == Place.Key {
@@ -710,6 +682,66 @@ fn literal_message(word: String) String {
     return "Invalid numeric literal"
 }
 
+fn ascii_end(bytes: []u8, from: usize) usize {
+    let len: usize = bytes.len()
+    var until: usize = from
+    let quote: u8x16 = u8x16.filled('"')
+    let backslash: u8x16 = u8x16.filled('\\')
+    let least: u8x16 = u8x16.filled(0x20)
+    let count: u8x16 = u8x16.filled(0x5F)
+    for until + 16 <= len {
+        let block: u8x16 = u8x16.load(bytes[until..<(until + 16)])
+        let special: mask8x16 = (block -% least >= count) | (block == quote) | (block == backslash)
+        let hit: ?usize = special.first()
+        if hit != null {
+            return until +% hit
+        }
+        until +%= 16
+    }
+    return plain_end(bytes, until, true)
+}
+
+// Offsets in this parser's input buffer. A failed projection can send
+// us back before the start of the last checked run.
+struct Checked {
+    start: usize = 0,
+    end: usize = 0,
+}
+
+fn (checked: mut Checked)->string_end(s: []u8, from: usize) usize {
+    let i: usize = ascii_end(s, from)
+    if i < s.len() && s[i] >= 128 {
+        return checked->high_end(s, i)
+    }
+    return i
+}
+
+fn (checked: mut Checked)->high_end(s: []u8, from: usize) usize {
+    var i: usize = from
+    for i < s.len() && s[i] >= 128 {
+        if i < checked.start || i >= checked.end {
+            // Avoid starting a vector check at an impossible lead byte.
+            if s[i] -% 0xC2 > 0x32 {
+                return i
+            }
+            // Bound lookahead for isolated high bytes in otherwise ASCII input.
+            let limit: usize = math::min(s.len(), i + 4096)
+            let bad: ?usize = utf8::index_of_invalid(s[i..<limit])
+            checked.start = i
+            checked.end = i + (bad ?? (limit - i))
+            if checked.end == i {
+                return i
+            }
+        }
+        i = plain_end(s[..<checked.end], i, false)
+        if i < checked.end {
+            return i
+        }
+        i = ascii_end(s, i)
+    }
+    return i
+}
+
 struct Token {
     // Where to read on: at first after its first byte.
     end: usize = 1,
@@ -722,24 +754,15 @@ struct Token {
 fn (token: mut Token)->scan_string(bytes: []u8) bool {
     var i: usize = token.end
     if token.is_plain {
-        let end: usize = plain_end(bytes, i, false)
-        if end == bytes.len() {
-            // Only a partial character needs another look on refill.
-            let valid: usize = utf8::index_of_invalid(bytes[i..<end]) ?? (end - i)
-            token.end = i + valid
-            if end - token.end > 3 {
-                token.is_plain = false
-                token.end = end
-            }
+        if (
+            i == bytes.len()
+            || (
+                bytes[i] >= 128 && bytes.len() - i <= 3 && plain_end(bytes, i, false) == bytes.len()
+            )
+        ) {
             return false
         }
-        if bytes[end] == '"' {
-            token.is_plain = utf8::is_valid(bytes[i..<end])
-            token.end = end
-            return true
-        }
-        i = end
-        token.is_plain = false
+        token.is_plain = bytes[i] == '"'
     }
     for i < bytes.len() {
         i = plain_end(bytes, i, false)

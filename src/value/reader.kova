@@ -336,6 +336,8 @@ fn reserve_cells(cells: mut List<Value>) {
 fn (r: mut Reader)->make_room() {
     r->count(r.at)
     if r.at > 0 {
+        r.parser.checked.start -= math::min(r.parser.checked.start, r.at)
+        r.parser.checked.end -= math::min(r.parser.checked.end, r.at)
         r.read_end -= r.at
         r.previous = r.buffer[r.at - 1]
         let left: usize = r.end - r.at

@@ -437,10 +437,23 @@ test "a plain string stays plain wherever a read ends" {
     for unit in ["\u{E9}", "\u{65E5}", "\u{1F600}"] {
         let text: String = "\"${unit.repeat(40)}\""
         for cut in 1..<text.len() {
-            var token = Token{ end: 1, .. }
-            testing::expect(!token->scan_string(text[..<cut].bytes()) && token.is_plain)
-            testing::expect(token->scan_string(text.bytes()) && token.is_plain)
-            testing::expect(token.end == text.len() - 1)
+            var p = Parser{ .. }
+            var h = Heap.new()
+            var at: usize = 0
+            let first: ?Value = try p->next(text[..<cut], mut at, false, mut h)
+            testing::expect(first == null && p.begun.is_plain)
+            let v: ?Value = try p->next(text, mut at, true, mut h)
+            testing::expect(v != null && v.is_plain && h.text(v) == text[1..<(text.len() - 1)])
         }
+    }
+}
+
+test "UTF-8 checks across records, errors and refills" (sim: testing::World) {
+    let first: String = "\"é${"a".repeat(40)}\"\n"
+    let last: String = "\"\xE2\x82x\"\n\"日\"\n"
+    let text: String = "${first}]\n${last}"
+    let expected: String = "${first}Unmatched ']' at line 2, column 1\n\"�x\"\n\"日\"\n"
+    for piece in 1..=text.len() {
+        testing::expect(try read_stream(text, piece, sim) == expected)
     }
 }

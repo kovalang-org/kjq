@@ -145,6 +145,15 @@ test "looking for a line feed keeps the next value and stops at the file end" (
         """)
 }
 
+test "a new file can continue a string but not a checked UTF-8 range" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    try write("a", "\"é\"\n", io)
+    try write("b", "\"\xC3x\"\n\"\xF0\x9F", io)
+    try write("c", "\x98\x80\"\n", io)
+    testing::expect(try main(["kjq", "-ncr", "input,inputs", "a", "b", "c"], io) == 0)
+    testing::expect(sim.stdout() == "é\n�x\n😀\n")
+}
+
 test "raw lines span files but their numbers start again" (sim: testing::World) {
     let io: std::Io = sim.io()
     try write("a", "a\nb", io)

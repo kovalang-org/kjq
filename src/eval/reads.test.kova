@@ -136,7 +136,7 @@ test "a projected result takes only the chosen branch and retains the last outpu
     m->project_inputs()
     m->begin(Machine.print)
     let printer: RecordPrinter = m.record_printer()
-    testing::expect(printer.steps.len() > 0)
+    testing::expect(printer.root != null)
     for _ in 0..<3 {
         let v: ?Value = try m.inputs.reader->next(mut m.heap)
         if v != null {

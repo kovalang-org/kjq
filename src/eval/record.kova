@@ -15,8 +15,7 @@ enum Destination {
     },
     Choose {
         last: u32,
-        yes: usize,
-        no: usize,
+        arms: usize,
     },
 }
 
@@ -27,62 +26,71 @@ struct Member {
 
 pub struct RecordPrinter {
     members: List<Member> = List<Member>.new(),
-    steps: List<Destination> = List<Destination>.new(),
+    root: ?Destination = null,
+    arms: List<Destination> = List<Destination>.new(),
 }
 
 /// After projection and begin(Machine.print). The read plan already bounds
 /// the depth and total number of nodes visited here.
 pub fn (m: Machine).record_printer() RecordPrinter {
     var printer = RecordPrinter{ .. }
-    if m.inputs.reader.is_projected() && !printer->bind(m, m.body) {
-        printer.steps->clear()
+    if m.inputs.reader.is_projected() {
+        printer.root = printer->bind(m, m.body)
     }
     return printer
 }
 
-fn (printer: mut RecordPrinter)->bind(m: Machine, id: u32) bool {
+fn (printer: mut RecordPrinter)->bind(m: Machine, id: u32) ?Destination {
     let node: Node = m.program.nodes[usize(id)]
     match node {
-        Node.Empty => printer.steps->push(Destination.Empty)
+        Node.Empty => return Destination.Empty
         Node.Field => {
             if node.of != query::IDENTITY {
-                return false
+                return null
             }
-            printer.steps->push(Destination.Field{ name: node.name })
+            return Destination.Field{ name: node.name }
         }
         Node.Object => return printer->bind_object(m, m.program.list(node.entries))
         Node.If => {
             let condition: Node = m.program.nodes[usize(node.condition)]
+            let last: u32
             match condition {
-                Node.Test => {
-                    if !printer->bind(m, node.then) {
-                        return false
-                    }
-                    let yes: usize = printer.steps.len() - 1
-                    if !printer->bind(m, node.otherwise) {
-                        return false
-                    }
-                    let no: usize = printer.steps.len() - 1
-                    printer.steps->push(
-                        Destination.Choose{ last: condition.last, yes: yes, no: no },
-                    )
-                }
-                _ => return false
+                Node.Test => last = condition.last
+                _ => return null
             }
+            let yes: ?Destination = printer->bind(m, node.then)
+            if yes == null {
+                return null
+            }
+            let no: ?Destination = printer->bind(m, node.otherwise)
+            if no == null {
+                return null
+            }
+            let arms: usize = printer.arms.len()
+            printer.arms->push(yes)
+            printer.arms->push(no)
+            return Destination.Choose{ last: last, arms: arms }
         }
-        _ => return false
+        _ => return null
     }
-    return true
 }
 
 pub fn (m: mut Machine)->print_record(printer: RecordPrinter, input: Value, io: std::Io) !Stop {
-    if input.kind != kind::OBJECT || printer.steps.len() == 0 {
+    if printer.root == null || input.kind != kind::OBJECT {
         try m->apply(input, io)
         return
     }
-    var at: usize = printer.steps.len() - 1
+    try m->print_fields(printer, printer.root, input, io)
+}
+
+fn (m: mut Machine)->print_fields(
+    printer: RecordPrinter,
+    first: Destination,
+    input: Value,
+    io: std::Io,
+) !Stop {
+    var step: Destination = first
     for {
-        let step: Destination = printer.steps[at]
         match step {
             Destination.Empty => return
             Destination.Field => {
@@ -95,9 +103,9 @@ pub fn (m: mut Machine)->print_record(printer: RecordPrinter, input: Value, io: 
             }
             Destination.Choose => {
                 if try m->test_scalar(step.last, input.lent()) {
-                    at = step.yes
+                    step = printer.arms[step.arms]
                 } else {
-                    at = step.no
+                    step = printer.arms[step.arms + 1]
                 }
             }
         }
@@ -106,10 +114,10 @@ pub fn (m: mut Machine)->print_record(printer: RecordPrinter, input: Value, io: 
 
 // Only literal, distinct keys have a fixed order. Include the separator
 // in the quoted key so that nothing but the fields varies between rows.
-fn (printer: mut RecordPrinter)->bind_object(m: Machine, entries: []u32) bool {
+fn (printer: mut RecordPrinter)->bind_object(m: Machine, entries: []u32) ?Destination {
     let out: Output = m.output
     if entries.len() == 0 || !out.style.is_compact || out.style.sort_keys || out.colors.len() != 0 {
-        return false
+        return null
     }
     let start: usize = printer.members.len()
     var keys = Set<String>.new()
@@ -119,21 +127,21 @@ fn (printer: mut RecordPrinter)->bind_object(m: Machine, entries: []u32) bool {
         let text: u32
         match key {
             Node.String => text = key.text
-            _ => return false
+            _ => return null
         }
         let name: u32
         match field {
             Node.Field => {
                 if field.of != query::IDENTITY {
-                    return false
+                    return null
                 }
                 name = field.name
             }
-            _ => return false
+            _ => return null
         }
         let spelling: String = m.program.strings[usize(text)]
         if keys.contains(spelling) {
-            return false
+            return null
         }
         keys->add(spelling.clone())
         var prefix = ","
@@ -144,8 +152,7 @@ fn (printer: mut RecordPrinter)->bind_object(m: Machine, entries: []u32) bool {
         prefix->push(':')
         printer.members->push(Member{ prefix: own prefix, name: name })
     }
-    printer.steps->push(Destination.Object{ start: start, end: printer.members.len() })
-    return true
+    return Destination.Object{ start: start, end: printer.members.len() }
 }
 
 fn (m: mut Machine)->print_object(members: []Member, input: Value, io: std::Io) {

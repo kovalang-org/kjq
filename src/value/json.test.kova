@@ -414,3 +414,15 @@ test "where a long token starts doesn't change how large the buffer grows" (sim:
         testing::expect(r.buffer.len() == (1 << 20))
     }
 }
+
+test "a plain string stays plain wherever a read ends" {
+    for unit in ["\u{E9}", "\u{65E5}", "\u{1F600}"] {
+        let text: String = "\"${unit.repeat(40)}\""
+        for cut in 1..<text.len() {
+            var token = Token{ end: 1, .. }
+            testing::expect(!token->scan_string(text[..<cut].bytes()) && token.is_plain)
+            testing::expect(token->scan_string(text.bytes()) && token.is_plain)
+            testing::expect(token.end == text.len() - 1)
+        }
+    }
+}

@@ -668,7 +668,8 @@ fn (token: mut Token)->scan_string(bytes: []u8) bool {
         if i < bytes.len() && bytes[i] >= 128 {
             i = unicode_end(bytes, i)
         }
-        if i + 16 > bytes.len() {
+        // Less than a block is left, and up to three bytes of a character that the end cuts.
+        if i + 16 + 3 > bytes.len() {
             let end: usize = plain_end(bytes, i, false)
             if end == bytes.len() {
                 token.end = i

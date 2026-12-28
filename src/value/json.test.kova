@@ -279,3 +279,11 @@ test "the order of values" {
     let equal: ?i32 = h.compare(one, other)
     testing::expect(equal == 0)
 }
+
+test "where a long token starts doesn't change how large the buffer grows" (sim: testing::World) {
+    for before in [_]usize([0, 1_000, 20_000, 33_000, 50_000, 65_000]) {
+        var r = Reader.new()
+        try r->read_with("${" ".repeat(before)}\"${"x".repeat(1_000_000)}\"", 1 << 20, sim)
+        testing::expect(r.buffer.len() == (1 << 20))
+    }
+}

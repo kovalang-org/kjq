@@ -127,3 +127,27 @@ test "a name repeats only inside its own object" (sim: testing::World) {
         testing::expect(try whole->read_with(s, s.len(), sim) == expected)
     }
 }
+
+test "compact text is whole characters" (sim: testing::World) {
+    let good: String = "[\"Санкт-Петербург, 東京都 😀 and \u{FFFD}\"]"
+    var r = Reader.over("${good}                ")
+    r->project(List<Read>.new(), WRITE)
+    var h = Heap.new()
+    testing::expect((try r->next(mut h) ?? NULL).kind == SPAN)
+    for bad in ["\xD0", "\x80", "\xE6\x9D", "\xED\xA0\x80", "\xF0\x9F\x98", "\xC0\xAF", "\xF5"] {
+        for item in [
+            "[\"Санкт-Петербург ${bad}\"]",
+            "[\"${bad}Санкт-Петербург\"]",
+            "[\"${bad}\",\"Санкт\"]",
+        ] {
+            let s: String = "${good}\n${item}\n${good}\n${item}                "
+            let expected: String = try read_stream(s, s.len(), sim)
+            testing::expect(expected.contains("\u{FFFD}\"") || expected.contains("\"\u{FFFD}"))
+            for piece in 1..=s.len() {
+                var cut = Reader.new()
+                cut->project(List<Read>.new(), WRITE)
+                testing::expect(try cut->read_with(s, piece, sim) == expected)
+            }
+        }
+    }
+}

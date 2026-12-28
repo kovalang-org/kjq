@@ -1,5 +1,4 @@
 import kjq::kind
-import std::utf8
 
 // OUTPUT adds a write to a list of reads. WRITE alone inspects nothing.
 pub const OUTPUT: u32 = 1 << 31
@@ -9,7 +8,7 @@ pub const WRITE: u32 = OUTPUT | NONE
 // lives in heap bytes; unlike a string it already includes its delimiters.
 const SPAN: u8 = 7
 
-fn (p: Parser).span(s: []u8, at: mut usize, shift: usize, h: mut Heap, read: u32) ?Value {
+fn (p: mut Parser)->span(s: []u8, at: mut usize, shift: usize, h: mut Heap, read: u32) ?Value {
     var names: u64 = 0
     if read != NONE {
         let edge: Read = p.edges[usize(read - 2)]
@@ -26,7 +25,7 @@ fn (p: Parser).span(s: []u8, at: mut usize, shift: usize, h: mut Heap, read: u32
         h.cells->push(EMPTY_OBJECT)
         h.cells->push(NULL)
     }
-    let end: usize = compact_end(s, at, 32, names, shift, mut h)
+    let end: usize = compact_end(s, at, 32, names, shift, mut h, mut p.checked)
     if end == 0 || end - at > usize(u32.MAX) || h.cells.len() - first > LINEAR + 1 {
         return null
     }
@@ -46,7 +45,15 @@ fn (p: Parser).span(s: []u8, at: mut usize, shift: usize, h: mut Heap, read: u32
 // A strict subset of the compact writer's language. A possible duplicate,
 // any different spelling or a short read sends the entire attempt back to
 // the parser. Like container, only append cells; the caller can undo that.
-fn compact_end(s: []u8, start: usize, left: usize, names: u64, shift: usize, h: mut Heap) usize {
+fn compact_end(
+    s: []u8,
+    start: usize,
+    left: usize,
+    names: u64,
+    shift: usize,
+    h: mut Heap,
+    checked: mut Checked,
+) usize {
     let object: bool = s[start] == '{'
     let closer: u8 = closing_for(u64(u8(object)))
     var i: usize = start +% 1
@@ -118,7 +125,7 @@ fn compact_end(s: []u8, start: usize, left: usize, names: u64, shift: usize, h: 
             let stop: mask8x16 = (b -% least >= count) | (b == quote) | (b == slash)
             i +%= 1 +% (stop.first() ?? 16)
             if s[i] != '"' {
-                i = compact_quote(s, i, !keep)
+                i = compact_quote(s, i, !keep, mut checked)
                 if i == 0 {
                     return 0
                 }
@@ -141,7 +148,7 @@ fn compact_end(s: []u8, start: usize, left: usize, names: u64, shift: usize, h: 
             if keep {
                 return 0
             }
-            i = compact_end(s, i, left - 1, 0, shift, mut h)
+            i = compact_end(s, i, left - 1, 0, shift, mut h, mut checked)
             if i == 0 {
                 return 0
             }
@@ -175,7 +182,7 @@ fn compact_end(s: []u8, start: usize, left: usize, names: u64, shift: usize, h: 
 
 // Only an unobserved string can keep its JSON escapes. A non-ASCII
 // sequence must be valid: the regular parser would otherwise repair it.
-fn compact_quote(s: []u8, start: usize, escaped: bool) usize {
+fn compact_quote(s: []u8, start: usize, escaped: bool, checked: mut Checked) usize {
     var i: usize = start
     for i +% 16 <= s.len() {
         let b: u8x16 = u8x16.load(s[i..<(i +% 16)])
@@ -203,9 +210,9 @@ fn compact_quote(s: []u8, start: usize, escaped: bool) usize {
             }
         }
         if s[i] >= 128 {
-            let c: ?utf8::Decoded = utf8::get(s, i)
-            if c != null && c.code_point != utf8::REPLACEMENT_CHARACTER {
-                i +%= c.encoded_length
+            let end: usize = checked->high_end(s, i)
+            if end != i {
+                i = end
                 continue
             }
         }

@@ -534,7 +534,7 @@ fn (p: mut Parser)->container<W: Walk>(
         return part
     }
     if !W.record() && (read & OUTPUT) != 0 {
-        return p.span(s, mut at, shift, mut h, read & ~OUTPUT)
+        return p->span(s, mut at, shift, mut h, read & ~OUTPUT)
     }
     var first: usize = 0
     if W.record() {

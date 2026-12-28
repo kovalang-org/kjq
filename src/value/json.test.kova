@@ -1,5 +1,6 @@
 import std
 import std::fs
+import std::math
 import std::testing
 
 // The expected results are jq 1.8.2's.
@@ -41,7 +42,7 @@ struct Pieces implements std::Reader {
 }
 
 fn (p: mut Pieces)->read(buf: mut []u8, io: std::Io) ?[]u8!std::IoError in buf {
-    return try p.file->read(mut buf[..<p.size], io)
+    return try p.file->read(mut buf[..<math::min(buf.len(), p.size)], io)
 }
 
 test "a stream in pieces of any size" (sim: testing::World) {
@@ -97,6 +98,34 @@ test "a token longer than the buffer" (sim: testing::World) {
     let text: String = "[\"${escaped}\",${"12".repeat(20)}]"
     for piece in 1..<30 {
         testing::expect(try read_stream(text, piece, sim) == "${text}\n")
+    }
+}
+
+test "UTF-8 across blocks, reads and closing quotes" (sim: testing::World) {
+    let cases: [_][2]String = [
+        ["é\u{800}\u{D7FF}\u{10000}\u{10FFFF}", "é\u{800}\u{D7FF}\u{10000}\u{10FFFF}"],
+        ["\xC0\xAF", "��"],
+        ["\xE0\x9F\xBF", "�"],
+        ["\xED\xA0\x80", "�"],
+        ["\xF0\x8F\xBF\xBF", "�"],
+        ["\xF4\x90\x80\x80", "�"],
+        ["\xF5\x80\x80\x80", "����"],
+        ["\xF0\x9F\x98", "�"],
+        ["\xF1\x80x", "�"],
+        ["\xF0\x9F\x92\xC2\xA2", "�¢"],
+        ["\x80\x80\x80", "���"],
+        ["\xE2\x82\\\"", "�\\\""],
+        ["\xE2\x82abcdefghijklmnop", "�abcdefghijklmnop"],
+    ]
+    for n in 27..<32 {
+        let prefix: String = "é${"x".repeat(n)}"
+        for c in cases {
+            let input: String = "\"${prefix}${c[0]}\"\"é\""
+            let expected: String = "\"${prefix}${c[1]}\"\n\"é\"\n"
+            for piece in 1..=input.len() {
+                testing::expect(try read_stream(input, piece, sim) == expected)
+            }
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 import kjq::kind
 import kjq::text
 import std
+import std::math
 
 /// Reads the values of a stream, however they are cut into pieces. Its buffer grows to the longest
 /// token, not to the longest value.
@@ -36,6 +37,8 @@ const RECORD: u8 = 0x1E
 
 const BUFFER_SIZE: usize = 1 << 16
 
+const GROW_ROOM: usize = 32 << 20
+
 const BYTE_ORDER_MARK: String = "\u{FEFF}"
 
 /// A reader of JSON text sequences.
@@ -47,7 +50,7 @@ pub fn Reader.for_sequence() Reader {
 }
 
 pub fn Reader.new() Reader {
-    return Reader.with(List<u8>.filled(BUFFER_SIZE, 0), 0)
+    return Reader.with(List<u8>.new(), 0)
 }
 
 fn Reader.with(buffer: own List<u8>, end: usize) Reader {
@@ -86,8 +89,14 @@ pub fn (r: mut Reader)->stream(gives_errors: bool) {
 /// Reads one piece of `from`. Call it when `next` returns null. False at the end of `from`; a value
 /// can go on from one file into the next.
 pub fn (r: mut Reader)->fill(from: mut std::Reader, io: std::Io) bool!std::IoError {
+    if r.is_ended {
+        return false
+    }
     r->make_room()
-    let got: ?[]u8 = try from->read(mut r.buffer[r.end..], io)
+    // Reuse the space of a long token without reading giant chunks thereafter.
+    // make_room leaves at least half the buffer free.
+    let limit: usize = math::max(BUFFER_SIZE, r.end * 2)
+    let got: ?[]u8 = try from->read(mut r.buffer[r.end..<limit], io)
     if got == null {
         return false
     }
@@ -249,7 +258,26 @@ fn (r: mut Reader)->skip_mark() !JsonError {
     r.counted = r.at
 }
 
-// Moves what isn't read yet to the front, or doubles a buffer that is full of it.
+// When a container needs another buffer, let each run that has grown as large as a buffer
+// grow in place up to 32 MiB. Otherwise each doubling copies and faults in the same pages
+// again. Reserving address space doesn't touch the unused pages.
+fn (p: mut Parser)->reserve_for_more(h: mut Heap) {
+    if h.bytes.len() >= BUFFER_SIZE && h.bytes.len() < GROW_ROOM {
+        h.bytes->reserve(GROW_ROOM - h.bytes.len())
+    }
+    reserve_cells(mut h.cells)
+    reserve_cells(mut p.items)
+}
+
+fn reserve_cells(cells: mut List<Value>) {
+    let room: usize = GROW_ROOM / 16
+    if cells.len() >= BUFFER_SIZE / 16 && cells.len() < room {
+        cells->reserve(room - cells.len())
+    }
+}
+
+// Moves what isn't read yet to the front. For a long token, make room for another read
+// without allocating a second buffer just to fill the first with zeroes.
 fn (r: mut Reader)->make_room() {
     r->count(r.at)
     if r.at > 0 {
@@ -261,8 +289,22 @@ fn (r: mut Reader)->make_room() {
         r.counted = 0
         r.end = left
     }
-    if r.end > r.buffer.len() / 2 {
-        r.buffer->append(List<u8>.filled(r.buffer.len(), 0))
+    let size: usize = r.buffer.len()
+    if size == 0 {
+        r.buffer = List<u8>.filled(BUFFER_SIZE, 0)
+        return
+    }
+    if r.end <= size / 2 {
+        return
+    }
+    if size == BUFFER_SIZE {
+        r.buffer->reserve(GROW_ROOM - size)
+    } else {
+        r.buffer->reserve(size)
+    }
+    let zeros = [4096]u8.filled(0)
+    for _ in 0..<(size / zeros.len()) {
+        r.buffer->append(zeros)
     }
 }
 

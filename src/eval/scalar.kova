@@ -416,8 +416,8 @@ fn (m: mut Machine)->test_scalar(last: u32, input: Value) bool!Stop {
         // Lend the input: the right operand can still refer to it.
         a = try m->scalar(last - 1, input.lent())
     }
-    if a.kind != b.kind {
-        return test_order(op, i32(a.kind) - i32(b.kind))
+    if a.kind != b.kind || a.kind < kind::NUMBER {
+        return test_order(op, a.kind, b.kind)
     }
     if a.kind == kind::NUMBER {
         let index: ?u32 = step.digits
@@ -426,9 +426,9 @@ fn (m: mut Machine)->test_scalar(last: u32, input: Value) bool!Stop {
             if short_integer(text) {
                 let digits: String = m.program.numbers[usize(index)]
                 if text.len() != digits.len() {
-                    return test_order(op, i32(text.len()) - i32(digits.len()))
+                    return test_order(op, text.len(), digits.len())
                 }
-                return test_text(op, text, digits)
+                return test_order(op, text, digits)
             }
         }
         let order: i32 = m.heap.numeric_order(
@@ -437,13 +437,10 @@ fn (m: mut Machine)->test_scalar(last: u32, input: Value) bool!Stop {
             m.converted(step.left, a),
             m.converted(step.right, b),
         )
-        return test_order(op, order)
+        return test_order(op, order, i32(0))
     }
     if a.kind == kind::STRING {
-        return test_text(op, m.heap.text(a), m.heap.text(b))
-    }
-    if !a.is_container() {
-        return test_order(op, 0)
+        return test_order(op, m.heap.text(a), m.heap.text(b))
     }
     let result: Value = try m->operate(op, a, b)
     return result.is_truthy()
@@ -474,17 +471,4 @@ fn (m: mut Machine)->truth(id: u32, frame: u32, input: Value, io: std::Io) bool!
     }
     let result: Value = try m->one(id, frame, input, false, io)
     return result.is_truthy()
-}
-
-// A predicate needs one comparison, not both equality and order.
-fn test_text(op: query::Operator, a: String, b: String) bool {
-    match op {
-        query::Operator.Equal => return a == b
-        query::Operator.NotEqual => return a != b
-        query::Operator.Less => return a < b
-        query::Operator.LessOrEqual => return a <= b
-        query::Operator.Greater => return a > b
-        query::Operator.GreaterOrEqual => return a >= b
-        _ => panic("not a comparison")
-    }
 }

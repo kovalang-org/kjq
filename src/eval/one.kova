@@ -835,7 +835,9 @@ fn (m: mut Machine)->operate(operator: query::Operator, a: Value, b: Value) Valu
                     query::Operator.Subtract => return Value.number(x - y)
                     query::Operator.Multiply => return Value.number(x * y)
                     _ => {
-                        return Value.boolean(test_order(operator, m.heap.numeric_order(a, b, x, y)))
+                        return Value.boolean(
+                            test_order(operator, m.heap.numeric_order(a, b, x, y), i32(0)),
+                        )
                     }
                 }
             }
@@ -921,14 +923,15 @@ fn (m: mut Machine)->write_as(format: query::Format, v: Value) Value!Stop {
     return text
 }
 
-fn test_order(operator: query::Operator, order: i32) bool {
-    match operator {
-        query::Operator.Equal => return order == 0
-        query::Operator.NotEqual => return order != 0
-        query::Operator.Less => return order < 0
-        query::Operator.LessOrEqual => return order <= 0
-        query::Operator.Greater => return order > 0
-        query::Operator.GreaterOrEqual => return order >= 0
+// A predicate needs one comparison, not both equality and order.
+fn test_order<T: std::Order & std::Equality>(op: query::Operator, a: T, b: T) bool {
+    match op {
+        query::Operator.Equal => return a == b
+        query::Operator.NotEqual => return a != b
+        query::Operator.Less => return a < b
+        query::Operator.LessOrEqual => return a <= b
+        query::Operator.Greater => return a > b
+        query::Operator.GreaterOrEqual => return a >= b
         _ => panic("not a comparison")
     }
 }

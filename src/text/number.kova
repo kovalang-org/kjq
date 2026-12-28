@@ -42,24 +42,39 @@ pub fn scan_number(text: String) ?NumberText {
 /// none.
 pub fn plain_number_end(text: []u8, from: usize) usize {
     let first: usize = from + usize(u8(from < text.len() && text[from] == '-'))
-    var end: usize = first
-    for end < text.len() && text[end] -% '0' < 10 {
-        end += 1
-    }
-    if end == first || (text[first] == '0' && end > first + 1) {
+    if first >= text.len() || text[first] -% '0' >= 10 {
         return from
+    }
+    var end: usize = first +% 1
+    if end < text.len() && text[end] -% '0' < 10 {
+        if text[first] == '0' {
+            return from
+        }
+        end +%= 1
+        if end < text.len() && text[end] -% '0' < 10 {
+            end = skip_digits(text, end +% 1)
+        }
     }
     if end == text.len() || text[end] != '.' {
         return end
     }
-    let point: usize = end
-    end += 1
-    for end < text.len() && text[end] -% '0' < 10 {
-        end += 1
-    }
+    let fraction: usize = skip_digits(text, end + 1)
     // Many zeros after `0.` are written another way.
-    if end == point + 1 || (text[first] == '0' && text[point + 1] == '0') {
+    if fraction == end + 1 || (text[first] == '0' && text[end + 1] == '0') {
         return from
+    }
+    return fraction
+}
+
+/// End of an exponent starting at `e` or `E`, or `e` if digits are missing.
+pub fn exponent_end(text: []u8, e: usize) usize {
+    var first: usize = e + 1
+    if first < text.len() && (text[first] == '+' || text[first] == '-') {
+        first += 1
+    }
+    let end: usize = skip_digits(text, first)
+    if end == first {
+        return e
     }
     return end
 }
@@ -557,8 +572,16 @@ fn digit_at(text: String, at: mut usize, last: usize) u8 {
 }
 
 // Where the run of digits at `start` ends.
-fn skip_digits(text: String, start: usize) usize {
+fn skip_digits(text: []u8, start: usize) usize {
     var at: usize = start
+    for at + 16 <= text.len() {
+        let b: u8x16 = u8x16.load(text[at..<(at + 16)])
+        let stop: ?usize = (b -% u8x16.filled('0') >= u8x16.filled(10)).first()
+        if stop != null {
+            return at +% stop
+        }
+        at +%= 16
+    }
     for at < text.len() && ascii::is_digit(text[at]) {
         at += 1
     }

@@ -92,6 +92,24 @@ fn fault(message: String, end: usize) Fault {
     return Fault{ message: message.clone(), end: end }
 }
 
+// Specialize the same grammar once for building a whole value. In that
+// mode neither a projection nor a stream event can interrupt the loop.
+interface Destination {
+    fn Self.selective() bool
+}
+
+struct Document implements Destination {}
+
+struct Selective implements Destination {}
+
+fn Document.selective() bool {
+    return false
+}
+
+fn Selective.selective() bool {
+    return true
+}
+
 // Reads on from `at` until a value at the top is complete. Null if `bytes` end before: then `at`
 // is where the text of the next call has to start, unless `is_last`.
 //
@@ -99,14 +117,25 @@ fn fault(message: String, end: usize) Fault {
 // Whoever reads a text before, or adds another, copies first. In projected containers, settle
 // one token at a time so there is no pending run across a gap.
 fn (p: mut Parser)->next(bytes: []u8, at: mut usize, is_last: bool, h: mut Heap) ?Value!Fault {
+    // A failed output span also falls back to keeping the entire root.
+    if !p.stream.is_on && (p.root == WHOLE || (p.root & OUTPUT) != 0) {
+        return try p->walk<Document>(bytes, mut at, is_last, mut h)
+    }
+    return try p->walk<Selective>(bytes, mut at, is_last, mut h)
+}
+
+fn (p: mut Parser)->walk<D: Destination>(
+    bytes: []u8,
+    at: mut usize,
+    is_last: bool,
+    h: mut Heap,
+) ?Value!Fault {
     if p.stream.is_closing {
         p.begun = Token{ .. }
         return p->close_event(mut h)
     }
     let len: usize = bytes.len()
-    let is_stream: bool = p.stream.is_on
-    // Only the offset is needed for numbers and plain ASCII. Leave the UTF-8 state
-    // in the parser until a string needs it.
+    // Only a string can need more than its offset on refill.
     var offset: usize = p.begun.end
     p.begun.end = 1
     var i: usize = at
@@ -117,35 +146,43 @@ fn (p: mut Parser)->next(bytes: []u8, at: mut usize, is_last: bool, h: mut Heap)
     let count: u8x16 = u8x16.filled(0x5F)
     for i < len {
         let c: u8 = bytes[i]
-        if p.read != WHOLE {
-            // Projected frames settle each token below. Leave out punctuation
-            // and whitespace too, even when a discarded array spans many reads.
-            shift = h.bytes.len() -% i
-            if p.discarded.open || (c == '"' && p.discards_token()) {
-                if !try p.discarded->scan(bytes, mut i, mut h) {
-                    break
+        if D.selective() {
+            if p.read != WHOLE {
+                // Projected frames settle each token below. Leave out punctuation
+                // and whitespace too, even when a discarded array spans many reads.
+                shift = h.bytes.len() -% i
+                if p.discarded.open || (c == '"' && p.discards_token()) {
+                    if !try p.discarded->scan(bytes, mut i, mut h) {
+                        break
+                    }
+                    p->retain_token(mut h, bytes, i, i, text_value(kind::STRING, 0, 0))
+                    p.has_value = true
+                    continue
                 }
-                p->retain_token(mut h, bytes, i, i, text_value(kind::STRING, 0, 0))
-                p.has_value = true
+            }
+            if p.stream.is_on && is_mark(c) {
+                i += 1
+                let event: ?Value = try p->stream_mark(c, i, mut h)
+                if event != null {
+                    at.* = i
+                    return event
+                }
+                shift = h.bytes.len() -% i
                 continue
             }
-        }
-        if is_stream && is_mark(c) {
-            i += 1
-            let event: ?Value = try p->stream_mark(c, i, mut h)
-            if event != null {
-                at.* = i
-                return event
-            }
-            shift = h.bytes.len() -% i
-            continue
         }
         let v: Value
         match c {
             ' ', '\n', '\t', '\r' => {
-                i += 1
+                let start: usize = i
+                i +%= 1
                 if i < len && bytes[i] <= 32 {
-                    i = run_end(bytes, i)
+                    i = indentation(bytes, i)
+                    // Do not fault in pages of text just for long indentation.
+                    if i -% start >= 16 {
+                        h->copy_text(bytes, h.bytes.len() -% shift, start)
+                        shift = h.bytes.len() -% i
+                    }
                 }
                 continue
             }
@@ -173,10 +210,6 @@ fn (p: mut Parser)->next(bytes: []u8, at: mut usize, is_last: bool, h: mut Heap)
                     i = until +% 1
                 } else {
                     var token: Token = p.begun
-                    // ASCII cannot complete a sequence left open by a previous block.
-                    if token.need != 0 && until > i + offset {
-                        token.is_plain = false
-                    }
                     token.end = until
                     if !token->scan_string(bytes) {
                         token.end -= i
@@ -210,23 +243,25 @@ fn (p: mut Parser)->next(bytes: []u8, at: mut usize, is_last: bool, h: mut Heap)
             }
             '[', '{' => {
                 var part: ?Value = null
-                var read: u32 = p.root
-                if p.read != WHOLE && !p.has_value {
-                    read = p.child_read()
-                    if read != WHOLE {
-                        if p.pause > 0 {
-                            p.pause -%= 1
-                        } else if p.depth + 128 < MAX_PARSE_DEPTH {
-                            let start: usize = i
-                            part = try p->projected_child(bytes, mut i, mut h, read)
-                            if part == null && start != i {
-                                continue
+                var read: u32 = WHOLE
+                if D.selective() {
+                    if p.read != WHOLE && !p.has_value {
+                        read = p.child_read()
+                        if read != WHOLE {
+                            if p.pause > 0 {
+                                p.pause -%= 1
+                            } else if p.depth + 128 < MAX_PARSE_DEPTH {
+                                let start: usize = i
+                                part = try p->projected_child(bytes, mut i, mut h, read)
+                                if part == null && start != i {
+                                    continue
+                                }
                             }
                         }
+                        shift = h.bytes.len() -% i
+                    } else if p.place == Place.Top {
+                        read = p.root
                     }
-                    shift = h.bytes.len() -% i
-                } else if p.place != Place.Top {
-                    read = WHOLE
                 }
                 if part == null {
                     i += 1
@@ -263,9 +298,15 @@ fn (p: mut Parser)->next(bytes: []u8, at: mut usize, is_last: bool, h: mut Heap)
             }
             _ => {
                 var end: usize = i
-                // Nor is a number.
+                // An exponent changes the spelling, not the stored digits. Keep
+                // it in the pending text run; only the writer needs its value.
+                var plain: bool = true
                 if offset == 1 {
                     end = text::plain_number_end(bytes, i)
+                    if end > i && end < len && (bytes[end] == 'e' || bytes[end] == 'E') {
+                        end = text::exponent_end(bytes, end)
+                        plain = false
+                    }
                 }
                 if (
                     end > i
@@ -274,7 +315,9 @@ fn (p: mut Parser)->next(bytes: []u8, at: mut usize, is_last: bool, h: mut Heap)
                     && p.place != Place.Top
                     && !p.has_value
                 ) {
-                    v = text_value(kind::NUMBER, i +% shift, end - i)
+                    var number: Value = text_value(kind::NUMBER, i +% shift, end - i)
+                    number.is_plain = plain
+                    v = number
                     i = end
                 } else {
                     end = i + offset
@@ -308,24 +351,29 @@ fn (p: mut Parser)->next(bytes: []u8, at: mut usize, is_last: bool, h: mut Heap)
         if p.has_value {
             return fault("Expected separator between values", i)
         }
-        if p.place == Place.Top || is_stream {
+        if p.place == Place.Top {
             h->copy_text(bytes, h.bytes.len() -% shift, i)
-            if p.place == Place.Top {
-                at.* = i
-                if is_stream {
-                    return p.stream->event(mut h, v)
-                }
-                return v
+            at.* = i
+            if p.stream.is_on {
+                return p.stream->event(mut h, v)
             }
-            shift = h.bytes.len() -% i
-            p->stream_value(v)
-            continue
+            return v
         }
-        if p.read == WHOLE {
-            p.items->push(v)
+        if D.selective() {
+            if p.stream.is_on {
+                h->copy_text(bytes, h.bytes.len() -% shift, i)
+                shift = h.bytes.len() -% i
+                p->stream_value(v)
+                continue
+            }
+            if p.read != WHOLE {
+                p->retain_token(mut h, bytes, h.bytes.len() -% shift, i, v)
+                shift = h.bytes.len() -% i
+            } else {
+                p.items->push(v)
+            }
         } else {
-            p->retain_token(mut h, bytes, h.bytes.len() -% shift, i, v)
-            shift = h.bytes.len() -% i
+            p.items->push(v)
         }
         // What mostly comes next, at once.
         if i < len {
@@ -367,6 +415,29 @@ fn (p: mut Parser)->next(bytes: []u8, at: mut usize, is_last: bool, h: mut Heap)
         return fault("Unfinished JSON term at EOF", i)
     }
     return null
+}
+
+// Indentation is usually a run of just one byte. Switch to the general
+// whitespace scan on a change of indentation, not once per vector.
+fn indentation(bytes: []u8, at: usize) usize {
+    if !is_space(bytes[at]) {
+        return at
+    }
+    let indent: u8x16 = u8x16.filled(bytes[at])
+    var i: usize = at +% 1
+    for i +% 16 <= bytes.len() {
+        let block: u8x16 = u8x16.load(bytes[i..<(i +% 16)])
+        let end: ?usize = (block != indent).first()
+        if end != null {
+            i +%= end
+            if bytes[i] > 32 {
+                return i
+            }
+            break
+        }
+        i +%= 16
+    }
+    return long_end(bytes, i)
 }
 
 fn text_value(of: u8, at: usize, size: usize) Value {
@@ -560,73 +631,42 @@ fn literal_message(word: String) String {
 struct Token {
     // Where to read on: at first after its first byte.
     end: usize = 1,
-    // Of a string.
+    // Once an escape, control or invalid byte has been seen we need the decoder.
     is_plain: bool = true,
-    // Low bits: continuation bytes expected at the start of the next block.
-    need: u8 = 0,
 }
 
-// Goes on to the quote that ends the string. False if `bytes` end before.
+// Keep scanning to the unescaped quote even on error: that is where jq
+// reports it. At most a partial vector remains undecided on refill.
 fn (token: mut Token)->scan_string(bytes: []u8) bool {
     var i: usize = token.end
-    for i < bytes.len() {
-        let block: u8x32
-        let prev: u8x32
-        if i + 32 <= bytes.len() {
-            block = u8x32.load(bytes[i..<(i + 32)])
-            prev = u8x32.load(bytes[(i - 1)..<(i + 31)])
-        } else {
-            block = u8x32.load_padded(bytes[i..], 0)
-            prev = u8x32.load_padded(bytes[(i - 1)..], 0)
+    if token.is_plain {
+        if i < bytes.len() && bytes[i] >= 128 {
+            i = unicode_end(bytes, i)
         }
-        let special: mask8x32 = (
-            (block == u8x32.filled('"'))
-            | (block == u8x32.filled('\\'))
-            | (block < u8x32.filled(0x20))
-            | (block == u8x32.filled(0x7F))
-        )
-        let n: usize = special.first() ?? 32
-        // Hit the padding. Resume at the start of this partial block after a refill.
-        if i + n == bytes.len() && n < 32 {
-            break
-        }
-        if token.is_plain {
-            // Each lead byte calls for one, two or three following bytes. Include the
-            // closing quote in the check: it can't stand for a missing continuation.
-            let leads: mask8x32 = block >= u8x32.filled(0xC0)
-            let more: mask8x32 = block >= u8x32.filled(0xE0)
-            let four: mask8x32 = block >= u8x32.filled(0xF0)
-            let need: u64 = (
-                u64(token.need)
-                | (u64(leads.to_bits()) << 1)
-                | (u64(more.to_bits()) << 2)
-                | (u64(four.to_bits()) << 3)
-            )
-            let have: mask8x32 = (block >= u8x32.filled(0x80)) & ~leads
-            // No overlong forms, surrogates or codes above U+10FFFF.
-            let bad: mask8x32 = (
-                (leads & (block < u8x32.filled(0xC2)))
-                | (block > u8x32.filled(0xF4))
-                | ((prev == u8x32.filled(0xE0)) & (block < u8x32.filled(0xA0)))
-                | ((prev == u8x32.filled(0xED)) & (block >= u8x32.filled(0xA0)))
-                | ((prev == u8x32.filled(0xF0)) & (block < u8x32.filled(0x90)))
-                | ((prev == u8x32.filled(0xF4)) & (block >= u8x32.filled(0x90)))
-            )
-            let wrong: u32 = (u32.wrap(need) ^ have.to_bits()) | bad.to_bits()
-            // Subtracting one flips all bits through the first hit (all bits if none).
-            let hits: u32 = special.to_bits()
-            token.is_plain = (wrong & (hits ^ (hits -% 1))) == 0
-            token.need = u8(need >> 32)
-        }
-        i += n
-        if n == 32 {
-            continue
+        if i + 16 > bytes.len() {
+            let end: usize = plain_end(bytes, i, false)
+            if end == bytes.len() {
+                token.end = i
+                return false
+            }
+            token.is_plain = utf8::is_valid(bytes[i..<end])
+            i = end
         }
         if bytes[i] == '"' {
             token.end = i
             return true
         }
         token.is_plain = false
+    }
+    for i < bytes.len() {
+        i = plain_end(bytes, i, false)
+        if i == bytes.len() {
+            break
+        }
+        if bytes[i] == '"' {
+            token.end = i
+            return true
+        }
         if bytes[i] == '\\' {
             if i + 1 == bytes.len() {
                 break
@@ -637,6 +677,65 @@ fn (token: mut Token)->scan_string(bytes: []u8) bool {
     }
     token.end = i
     return false
+}
+
+// A quote, a byte requiring the decoder, or a bounded tail. Start and
+// stop at character boundaries so a refill needs no continuation state.
+fn unicode_end(bytes: []u8, start: usize) usize {
+    var i: usize = start
+    var carry: u32 = 0
+    for i + 16 <= bytes.len() {
+        let block: u8x16 = u8x16.load(bytes[i..<(i + 16)])
+        let prev: u8x16 = u8x16.load(bytes[(i - 1)..<(i + 15)])
+        let special: mask8x16 = (
+            (block == u8x16.filled('"'))
+            | (block == u8x16.filled('\\'))
+            | (block < u8x16.filled(0x20))
+            | (block == u8x16.filled(0x7F))
+        )
+        // Each lead byte calls for one, two or three following bytes. Include the
+        // closing quote in the check: it can't stand for a missing continuation.
+        let leads: mask8x16 = block >= u8x16.filled(0xC0)
+        let more: mask8x16 = block >= u8x16.filled(0xE0)
+        var need: u32 = carry | (u32(leads.to_bits()) << 1) | (u32(more.to_bits()) << 2)
+        let have: mask8x16 = (block >= u8x16.filled(0x80)) & ~leads
+        // No overlong forms, surrogates or codes above U+10FFFF.
+        var bad: mask8x16 = leads & (block < u8x16.filled(0xC2))
+        let four: mask8x16 = block >= u8x16.filled(0xF0)
+        let low: mask8x16 = prev == u8x16.filled(0xE0)
+        let high: mask8x16 = prev == u8x16.filled(0xED)
+        if (low | high).any() {
+            bad |= (low & (block < u8x16.filled(0xA0))) | (high & (block >= u8x16.filled(0xA0)))
+        }
+        if (four | (prev >= u8x16.filled(0xF0))).any() {
+            need |= u32(four.to_bits()) << 3
+            bad |= (
+                (block > u8x16.filled(0xF4))
+                | ((prev == u8x16.filled(0xF0)) & (block < u8x16.filled(0x90)))
+                | ((prev == u8x16.filled(0xF4)) & (block >= u8x16.filled(0x90)))
+            )
+        }
+        let wrong: u16 = (u16.wrap(need) ^ have.to_bits()) | bad.to_bits()
+        // Subtracting one flips all bits through the first hit (all bits if none).
+        let hits: u16 = special.to_bits()
+        if (wrong & (hits ^ (hits -% 1))) != 0 {
+            break
+        }
+        let n: ?usize = special.first()
+        if n != null {
+            return i +% n
+        }
+        carry = need >> 16
+        i +%= 16
+    }
+    // The last proved block ends partway through one character.
+    if carry != 0 {
+        for bytes[i - 1] -% 0x80 < 64 {
+            i -= 1
+        }
+        i -= 1
+    }
+    return i
 }
 
 // Adds the text of a string token to the heap's. Returns jq's words for the first thing wrong with

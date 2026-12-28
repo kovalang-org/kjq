@@ -152,12 +152,11 @@ test "projected objects quote their keys and preserve nested values and duplicat
 ) {
     let io: std::Io = sim.io()
     let input: String = "{\"a\":[1,2],\"b\":{\"c\":3}}"
-    for f in [
-        "{\"x\\n\":.b, missing:.z, a}",
-        "{x:.a, y:.b, \"\\u0078\":.z}",
-        "if .a == null then .a else {a,b} end",
-        "{a, bad: (.b + 1)}",
-    ] {
+    let direct = "{\"x\\n\":.b, missing:.z, a}"
+    let branch = "if .a == null then .a else {a,b} end"
+    let repeated = "{x:.a, y:.b, \"\\u0078\":.z}"
+    let failing = "{a, bad: (.b + 1)}"
+    for f in [direct, branch, repeated, failing] {
         var m = Machine.new()
         m.output.style = value::COMPACT
         try m->load(f, [], [], io)
@@ -165,11 +164,12 @@ test "projected objects quote their keys and preserve nested values and duplicat
         m->project_inputs()
         m->begin(Machine.print)
         let printer: RecordPrinter = m.record_printer()
+        testing::expect((printer.root != null) == (f == direct || f == branch))
         let v: ?Value = try m.inputs.reader->next(mut m.heap)
         testing::expect(v != null)
         if v != null {
             let ended: !Stop = m->print_record(printer, v, io)
-            if f.contains("bad") {
+            if f == failing {
                 testing::expect(ended.error == Stop.Raised && m.output.text.len() == 0)
             } else {
                 testing::expect(ended.error == null && m.output.last == true)

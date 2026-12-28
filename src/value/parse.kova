@@ -210,10 +210,26 @@ fn (p: mut Parser)->walk<D: Destination>(
                     until +%= 16
                 }
                 if until < len && bytes[until] == '"' && offset == 1 {
+                    v = text_value(kind::STRING, i +% 1 +% shift, until -% i -% 1)
                     if p.place == Place.Key {
                         p.keys->add(bytes[i +% 1], bytes[until -% 1], until -% i)
+                        // A whole object keeps the key unconditionally. Take its separator here
+                        // when we can also see the first byte after it.
+                        if (
+                            !D.selective()
+                            && until +% 2 < len
+                            && bytes[until +% 1] == ':'
+                            && !p.has_value
+                        ) {
+                            p.items->push(v)
+                            p.place = Place.MemberValue
+                            i = until +% 2
+                            if bytes[i] == ' ' {
+                                i +%= 1
+                            }
+                            continue
+                        }
                     }
-                    v = text_value(kind::STRING, i +% 1 +% shift, until -% i -% 1)
                     i = until +% 1
                 } else {
                     var token: Token = p.begun

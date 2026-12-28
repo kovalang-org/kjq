@@ -268,14 +268,7 @@ fn (m: mut Machine)->take_step(rest: Rest, v: Value, io: std::Io) !Stop {
             try m->run(chosen, frame, rest.input, tracks, next, io)
         }
         Step.Iterate => try m->each(v, tracks, step.optional, next, io)
-        Step.Decide => {
-            if v.is_truthy() == step.decisive {
-                try m->emit(next, Value.boolean(step.decisive), io)
-                return
-            }
-            let truth = Rest{ step: Step.Truth, next: next, .. }
-            try m->run_with(step.right, frame, rest.input, false, truth, io)
-        }
+        Step.Decide => try m->decided(v.is_truthy(), step.right, step.decisive, rest, io)
         Step.Pass => try m->pass(next, v, io)
         Step.Unpack => try m->unpack_with(usize(step.first), usize(step.end), frame, v, next, io)
         Step.Operand => {
@@ -321,4 +314,19 @@ fn (m: mut Machine)->pass(next: u32, v: Value, io: std::Io) !Stop {
         }
         return sent.error
     }
+}
+
+fn (m: mut Machine)->decided(
+    holds: bool,
+    right: u32,
+    decisive: bool,
+    rest: Rest,
+    io: std::Io,
+) !Stop {
+    if holds == decisive {
+        try m->emit(rest.next, Value.boolean(decisive), io)
+        return
+    }
+    let truth = Rest{ step: Step.Truth, next: rest.next, .. }
+    try m->run_with(right, rest.frame, rest.input, false, truth, io)
 }

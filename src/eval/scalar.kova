@@ -1,0 +1,482 @@
+import kjq::builtin
+import kjq::kind
+import kjq::query
+import kjq::value
+import std
+
+// Only the innermost operation can read two fields. Further right operands
+// are constants, so starting at the inner end preserves jq's right-first order.
+enum Source {
+    Input,
+    Field {
+        name: u32,
+    },
+    String {
+        index: u32,
+    },
+    Null,
+    Boolean {
+        value: bool,
+    },
+    Number {
+        index: u32,
+    },
+}
+
+struct Calculation {
+    first: u32,
+    direct: bool,
+    immediate: f64,
+    digits: ?u32,
+    left: Source,
+    right: Source,
+    operator: ?query::Operator,
+}
+
+fn (m: Machine).source(id: u32, comparison: bool) ?Source {
+    let node: Node = m.program.nodes[usize(id)]
+    match node {
+        Node.Identity => return Source.Input
+        Node.Field => {
+            if node.of == query::IDENTITY && !node.optional {
+                return Source.Field{ name: node.name }
+            }
+        }
+        Node.Number => return Source.Number{ index: node.text }
+        _ => {}
+    }
+    if comparison {
+        match node {
+            Node.String => return Source.String{ index: node.text }
+            Node.Boolean => return Source.Boolean{ value: node.value }
+            Node.Null => return Source.Null
+            _ => {}
+        }
+    }
+    return null
+}
+
+// Append once per operator, never copy a child's code. Gaps, effects, and
+// expressions beyond the strict descent bound stay in the tree.
+fn (m: mut Machine)->prepare_scalars() {
+    for i in 0..<m.program.nodes.len() {
+        let node: Node = m.program.nodes[i]
+        match node {
+            Node.Pipe => {
+                m.program.nodes[i] = m.bind_pipe(node, node.left, node.right)
+                continue
+            }
+            _ => {}
+        }
+        if m.heights[i] == 0 || m.heights[i] >= SCOPED {
+            continue
+        }
+        let left: u32
+        let right: u32
+        let op: ?query::Operator
+        var comparison = false
+        match node {
+            Node.Binary => {
+                match node.operator {
+                    query::Operator.Add,
+                    query::Operator.Subtract,
+                    query::Operator.Multiply,
+                    query::Operator.Divide,
+                    query::Operator.Modulo => {}
+                    _ => comparison = true
+                }
+                op = node.operator
+                left = node.left
+                right = node.right
+            }
+            Node.Negate => {
+                left = node.of
+                right = query::NULL
+                op = null
+            }
+            _ => continue
+        }
+        var rhs: Source = Source.Input
+        if op != null {
+            let source: ?Source = m.source(right, comparison)
+            if source == null {
+                continue
+            }
+            rhs = source
+        }
+        let last = u32(m.code.len())
+        var first: u32 = last
+        let lhs: Source
+        let child: Node = m.program.nodes[usize(left)]
+        match child {
+            Node.Scalar => {
+                match rhs {
+                    Source.Number => {}
+                    _ => {
+                        if !comparison && op != null {
+                            continue
+                        }
+                    }
+                }
+                if child.last + 1 != last {
+                    continue
+                }
+                first = m.code[usize(child.last)].first
+                lhs = Source.Input
+            }
+            _ => {
+                let source: ?Source = m.source(left, comparison)
+                if source == null {
+                    continue
+                }
+                lhs = source
+            }
+        }
+        var digits: ?u32 = null
+        var direct = false
+        var immediate: f64 = 0.0
+        match rhs {
+            Source.Number => {
+                immediate = m.doubles[usize(rhs.index)]
+                direct = true
+                if comparison && short_integer(m.program.numbers[usize(rhs.index)]) {
+                    digits = rhs.index
+                }
+            }
+            _ => direct = op == null
+        }
+        match lhs {
+            Source.Input => {}
+            _ => direct = false
+        }
+        m.code->push(
+            Calculation{
+                first: first,
+                direct: direct,
+                immediate: immediate,
+                digits: digits,
+                left: lhs,
+                right: rhs,
+                operator: op,
+            },
+        )
+        if comparison {
+            m.program.nodes[i] = Node.Test{ last: last, left: left, right: right }
+        } else {
+            m.program.nodes[i] = Node.Scalar{ last: last, left: left, right: right }
+        }
+    }
+}
+
+fn (source: Source).member_of(input: Value) ?u32 {
+    match source {
+        Source.Field => {
+            if input.kind == kind::OBJECT {
+                return source.name
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn (m: Machine).field(input: Value, name: u32) Value {
+    return m.heap.member(input, m.program.strings[usize(name)]) ?? NULL
+}
+
+fn (m: mut Machine)->read_scalar(source: Source, input: Value, private: bool) Value!Stop {
+    match source {
+        Source.Field => {
+            if input.kind == kind::OBJECT {
+                return m.field(input, source.name)
+            }
+            if input.kind == kind::NULL {
+                return NULL
+            }
+            if private {
+                return Stop.None
+            }
+            let key: Value = m.strings[usize(source.name)]
+            return try m->look(input, key, false, false)
+        }
+        Source.Number => return m.numbers[usize(source.index)]
+        Source.Input => return input
+        Source.String => return m.strings[usize(source.index)]
+        Source.Null => return NULL
+        Source.Boolean => return Value.boolean(source.value)
+    }
+}
+
+fn (m: Machine).converted(source: Source, v: Value) f64 {
+    match source {
+        Source.Number => return m.doubles[usize(source.index)]
+        _ => return m.heap.number(v)
+    }
+}
+
+// No allocation, retention or effects. A zero divisor needs the ordinary
+// operator, with the original operands, to produce the diagnostic.
+fn accumulate(code: []Calculation, initial: f64, right: f64) ?f64 {
+    var x: f64 = initial
+    var y: f64 = right
+    for i, step in code {
+        if i != 0 {
+            y = step.immediate
+        }
+        let op: ?query::Operator = step.operator
+        if op == null {
+            x = -x
+            continue
+        }
+        match op {
+            query::Operator.Modulo => {
+                let rem: ?f64 = builtin::number_remainder(x, y)
+                if rem == null {
+                    return null
+                }
+                x = rem
+            }
+            query::Operator.Multiply => x *= y
+            query::Operator.Add => x += y
+            query::Operator.Subtract => x -= y
+            query::Operator.Divide => {
+                if y == 0.0 {
+                    return null
+                }
+                x /= y
+            }
+            _ => panic("not arithmetic")
+        }
+    }
+    return x
+}
+
+fn (m: Machine).span(last: u32) []Calculation in m {
+    return m.code[usize(m.code[usize(last)].first)..=usize(last)]
+}
+
+fn on_number(code: []Calculation, heap: Heap, input: Value) ?f64 {
+    if !code[0].direct || (code[0].operator == null && input.has_literal()) {
+        return null
+    }
+    return accumulate(code, heap.number(input), code[0].immediate)
+}
+
+fn (m: mut Machine)->scalar(last: u32, input: Value) Value!Stop {
+    if input.kind == kind::NUMBER {
+        let x: ?f64 = on_number(m.span(last), m.heap, input)
+        if x != null {
+            return Value.number(x)
+        }
+    }
+    return try m->calculate(last, input, false)
+}
+
+fn (m: mut Machine)->calculate(last: u32, input: Value, private: bool) Value!Stop {
+    let start: Calculation = m.code[usize(m.code[usize(last)].first)]
+    let b: Value
+    let right: ?u32 = start.right.member_of(input)
+    if right != null {
+        b = m.field(input, right)
+    } else {
+        b = try m->read_scalar(start.right, input.lent(), private)
+    }
+    let a: Value
+    let left: ?u32 = start.left.member_of(input)
+    if left != null {
+        a = m.field(input, left)
+    } else {
+        a = try m->read_scalar(start.left, input, private)
+    }
+    if (
+        a.kind == kind::NUMBER
+        && (
+            (start.operator != null && b.kind == kind::NUMBER)
+            || (start.operator == null && !a.has_literal())
+        )
+    ) {
+        var y: f64 = 0.0
+        if start.operator != null {
+            y = m.converted(start.right, b)
+        }
+        let x: ?f64 = accumulate(m.span(last), m.converted(start.left, a), y)
+        if x != null {
+            return Value.number(x)
+        }
+    }
+    if private {
+        return Stop.None
+    }
+    return try m->finish_calculation(usize(start.first), last, a, b)
+}
+
+fn (m: mut Machine)->finish_calculation(at: usize, last: u32, a: Value, b: Value) Value!Stop {
+    var result: Value = a
+    var right: Value = b
+    for i in at..=usize(last) {
+        let op: ?query::Operator = m.code[i].operator
+        if op == null {
+            result = try m->negate(result)
+        } else {
+            if i != at {
+                let source: Source = m.code[i].right
+                right = try m->read_scalar(source, NULL, false)
+            }
+            let held: Value = m.heap->keep(right)
+            result = try m->operate(op, result, held)
+        }
+    }
+    return result
+}
+
+fn transparent(node: u32) bool {
+    return node == query::IDENTITY || node == query::EMPTY
+}
+
+// Bind a continuation on an identity edge; empty has no successor.
+// Only a single, path-independent test can be moved before a pipe.
+fn (m: Machine).bind_pipe(pipe: Node, left: u32, right: u32) Node {
+    let head: Node = m.program.nodes[usize(left)]
+    match head {
+        Node.If => {
+            let condition: Node = m.program.nodes[usize(head.condition)]
+            match condition {
+                Node.Test => {}
+                _ => return pipe
+            }
+            if transparent(head.then) && transparent(head.otherwise) {
+                var yes: u32 = head.then
+                var no: u32 = head.otherwise
+                if yes == query::IDENTITY {
+                    yes = right
+                }
+                if no == query::IDENTITY {
+                    no = right
+                }
+                return Node.If{ condition: head.condition, then: yes, otherwise: no }
+            }
+        }
+        Node.Test => {
+            let sink: Node = m.program.nodes[usize(right)]
+            match sink {
+                Node.Not => {
+                    if sink.of == query::IDENTITY {
+                        return Node.Not{ of: left }
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return pipe
+}
+
+// Canonical unsigned integers in this range are exact doubles as well.
+fn short_integer(s: String) bool {
+    if s.len() == 0 || s.len() > 15 || (s.len() > 1 && s[0] == '0') {
+        return false
+    }
+    for c in s.bytes() {
+        if c -% '0' > 9 {
+            return false
+        }
+    }
+    return true
+}
+
+// The terminal test loads its right side before even starting the left span.
+fn (m: mut Machine)->test_scalar(last: u32, input: Value) bool!Stop {
+    let step: Calculation = m.code[usize(last)]
+    let op: ?query::Operator = step.operator
+    if op == null {
+        panic("expected a comparison")
+    }
+    let b: Value
+    let right: Source = step.right
+    match right {
+        Source.Number => b = m.numbers[usize(right.index)]
+        Source.String => b = m.strings[usize(right.index)]
+        _ => b = try m->read_scalar(right, input.lent(), false)
+    }
+    let a: Value
+    if step.first == last {
+        let left: Source = step.left
+        match left {
+            Source.Input => a = input
+            Source.Field => {
+                if input.kind == kind::OBJECT {
+                    a = m.field(input, left.name)
+                } else {
+                    a = try m->read_scalar(left, input, false)
+                }
+            }
+            _ => a = try m->read_scalar(left, input, false)
+        }
+    } else {
+        // Lend the input: the right operand can still refer to it.
+        a = try m->scalar(last - 1, input.lent())
+    }
+    if a.kind != b.kind {
+        return test_order(op, i32(a.kind) - i32(b.kind))
+    }
+    if a.kind == kind::NUMBER {
+        let index: ?u32 = step.digits
+        if index != null && a.len() != 0 && a.len() <= 15 {
+            let text: String = m.heap.text(a)
+            if short_integer(text) {
+                let digits: String = m.program.numbers[usize(index)]
+                if text.len() != digits.len() {
+                    return test_order(op, i32(text.len()) - i32(digits.len()))
+                }
+                return test_order(op, value::compare_texts(text, digits))
+            }
+        }
+        let order: i32 = m.heap.numeric_order(
+            a,
+            b,
+            m.converted(step.left, a),
+            m.converted(step.right, b),
+        )
+        return test_order(op, order)
+    }
+    if a.kind == kind::STRING {
+        match op {
+            query::Operator.Equal => return m.heap.text(a) == m.heap.text(b)
+            query::Operator.NotEqual => return m.heap.text(a) != m.heap.text(b)
+            _ => return test_order(op, value::compare_texts(m.heap.text(a), m.heap.text(b)))
+        }
+    }
+    if !a.is_container() {
+        return test_order(op, 0)
+    }
+    let result: Value = try m->operate(op, a, b)
+    return result.is_truthy()
+}
+
+// `enter` forwards filter parameters with their original frame. Even when
+// another argument is a generator this one can still be a scalar test.
+fn (m: Machine).test_index(id: u32, frame: u32) ?u32 {
+    var node: Node = m.program.nodes[usize(id)]
+    match node {
+        Node.Parameter => {
+            let arg: Argument = m.argument(frame, node.levels, node.index)
+            node = m.program.nodes[usize(arg.node)]
+        }
+        _ => {}
+    }
+    match node {
+        Node.Test => return node.last
+        _ => return null
+    }
+}
+
+fn (m: mut Machine)->truth(id: u32, frame: u32, input: Value, io: std::Io) bool!Stop {
+    let node: Node = m.program.nodes[usize(id)]
+    match node {
+        Node.Test => return try m->test_scalar(node.last, input)
+        _ => {}
+    }
+    let result: Value = try m->one(id, frame, input, false, io)
+    return result.is_truthy()
+}

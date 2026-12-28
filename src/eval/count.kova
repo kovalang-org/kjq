@@ -147,6 +147,9 @@ fn (m: Machine).height(node: Node) u8 {
         Node.String,
         Node.Global,
         Node.Variable => return 1
+        Node.Not => return m.above([node.of])
+        Node.Scalar => return m.above([node.left, node.right])
+        Node.Test => return m.above([node.left, node.right])
         Node.Call, Node.Scope => return SCOPED
         Node.Negate => return m.above([node.of])
         Node.Field => {

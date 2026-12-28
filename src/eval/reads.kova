@@ -112,11 +112,10 @@ fn (p: mut Plan)->reads(q: query::Program, id: u32, need: u32, depth: usize) u32
             let arms: u32 = p->both(yes, no)
             return p->both(condition, arms)
         }
-        Node.Binary => {
-            let a: u32 = try p->reads(q, node.left, value::WHOLE, d)
-            let b: u32 = try p->reads(q, node.right, value::WHOLE, d)
-            return p->both(a, b)
-        }
+        Node.Binary => return try p->operands(q, node.left, node.right, d)
+        Node.Scalar => return try p->operands(q, node.left, node.right, d)
+        Node.Test => return try p->operands(q, node.left, node.right, d)
+        Node.Not => return try p->reads(q, node.of, value::WHOLE, d)
         Node.Array => return try p->reads(q, node.body, items_need(need), d)
         Node.Comma => {
             var all: u32 = value::NONE
@@ -146,4 +145,10 @@ fn (p: mut Plan)->reads(q: query::Program, id: u32, need: u32, depth: usize) u32
         }
         _ => return Unbounded.ReadsAll
     }
+}
+
+fn (p: mut Plan)->operands(q: query::Program, left: u32, right: u32, d: usize) u32!Unbounded {
+    let a: u32 = try p->reads(q, left, value::WHOLE, d)
+    let b: u32 = try p->reads(q, right, value::WHOLE, d)
+    return p->both(a, b)
 }

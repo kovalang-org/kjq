@@ -127,25 +127,44 @@ fn (h: Heap).compare_numbers(a: Value, b: Value) i32 {
         }
         return 1
     }
-    if a.is_nan() {
-        return -1
-    }
-    if b.is_nan() {
-        return 1
-    }
-    // Two literals differ even where their `f64`s don't.
     if a.size > 0 && b.size > 0 {
         return text::compare_literals(text_in(h.bytes, a), text_in(h.bytes, b))
     }
-    let x: f64 = h.number(a)
-    let y: f64 = h.number(b)
-    if x < y {
-        return -1
-    }
-    return i32(u8(x != y))
+    return h.numeric_order(a, b, h.number(a), h.number(b))
 }
 
-fn compare_texts(a: String, b: String) i32 {
+/// The order of two numbers whose conversions are already available.
+pub fn (h: Heap).numeric_order(a: Value, b: Value, x: f64, y: f64) i32 {
+    if x == y {
+        if a.size > 0 && b.size > 0 {
+            return text::compare_literals(text_in(h.bytes, a), text_in(h.bytes, b))
+        }
+        return h.compare_tie(a, b)
+    }
+    if x < y || a.is_nan() {
+        return -1
+    }
+    return 1
+}
+
+// jq compares two literals (input or filter) as decimals. Arithmetic loses
+// that identity, even +0; sign changes keep it. A compact written number
+// round-trips to the same decimal by construction. Restore it only for a
+// double tie against a number with text. Two compact literals need no text.
+fn (h: Heap).compare_tie(a: Value, b: Value) i32 {
+    var digits = ""
+    if a.size == 0 && a.is_written() && b.size != 0 {
+        text::append_number(mut digits, f64.from_bits(a.at))
+        return text::compare_literals(digits, text_in(h.bytes, b))
+    }
+    if b.size == 0 && b.is_written() && a.size != 0 {
+        text::append_number(mut digits, f64.from_bits(b.at))
+        return text::compare_literals(text_in(h.bytes, a), digits)
+    }
+    return 0
+}
+
+pub fn compare_texts(a: String, b: String) i32 {
     if a == b {
         return 0
     }

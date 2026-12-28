@@ -1,0 +1,138 @@
+import kjq::kind
+import kjq::query
+import kjq::value
+import std
+
+// Only a single producer can own the final cells. Even a range can run
+// several times, for example if its upper bound is a generator.
+fn (m: Machine).whole_array(body: u32, frame: u32) bool {
+    var producer: Node = m.program.nodes[usize(body)]
+    match producer {
+        Node.Pipe => {
+            let filter: Node = m.program.nodes[usize(producer.right)]
+            match filter {
+                Node.Scalar => {}
+                _ => return false
+            }
+            producer = m.program.nodes[usize(producer.left)]
+        }
+        Node.Builtin => {}
+        _ => return false
+    }
+    match producer {
+        Node.Builtin => {
+            if producer.id == RANGE {
+                let bounds: []u32 = m.program.list(producer.arguments)
+                return m.is_single(bounds[0], frame) && m.is_single(bounds[1], frame)
+            }
+        }
+        Node.Iterate => return m.is_single(producer.of, frame)
+        _ => {}
+    }
+    return false
+}
+
+struct MapRun {
+    node: u32,
+    last: u32,
+    sink: u32,
+}
+
+fn (m: Machine).builder(next: u32) ?MapRun {
+    let step: Step = m.rests[usize(next)].step
+    match step {
+        Step.Then => {
+            if step.state != null {
+                return null
+            }
+            let sink: u32 = m.rests[usize(next)].next
+            match m.rests[usize(sink)].step {
+                Step.Whole => {
+                    let node: Node = m.program.nodes[usize(step.node)]
+                    match node {
+                        Node.Scalar => return MapRun{ node: step.node, last: node.last, sink: sink }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn (m: mut Machine)->map_range(
+    map: MapRun,
+    from: Value,
+    start: f64,
+    end: f64,
+    io: std::Io,
+) bool!Stop {
+    if !m.span(map.last)[0].direct {
+        return false
+    }
+    // The first number, unlike every increment, can have significant digits.
+    let first: Value = try m->one(map.node, 0, from, false, io)
+    let code: []Calculation = m.code[usize(m.code[usize(map.last)].first)..=usize(map.last)]
+    let run: value::ArrayRun = m.heap->open_array(mapped_hint(code, start, end))
+    m.heap->append_item(first)
+    var x: f64 = start
+    for {
+        x += 1.0
+        if x >= end {
+            break
+        }
+        let result: ?f64 = accumulate(code, x, code[0].immediate)
+        if result == null {
+            m.heap->discard_array(run)
+            return false
+        }
+        m.heap->append_item(Value.number(result))
+    }
+    m.heap->gather(m.heap->close_array(run))
+    return true
+}
+
+// Only immediate divisors can fail on a subsequent increment. In particular,
+// NaN % 0 succeeds, so the first result is not proof that % will keep working.
+fn mapped_hint(code: []Calculation, start: f64, end: f64) usize {
+    for step in code {
+        let op: ?query::Operator = step.operator
+        if op != null {
+            match op {
+                query::Operator.Divide, query::Operator.Modulo => {
+                    if -1.0 < step.immediate && step.immediate < 1.0 {
+                        return 0
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    return range_hint(start, end)
+}
+
+// Only numeric outputs have been appended on a miss. Nothing has been
+// published or retained; the ordinary iterator can start from item zero.
+fn (m: mut Machine)->map_array(map: MapRun, array: Value) bool {
+    let run: value::ArrayRun = m.heap->open_array(0)
+    for i in 0..<array.len() {
+        let item: Value = m.heap.item(array, i)
+        if item.kind == kind::NUMBER {
+            let x: ?f64 = on_number(m.span(map.last), m.heap, item)
+            if x != null {
+                m.heap->append_item(Value.number(x))
+                continue
+            }
+        }
+        let result: Value!Stop = m->calculate(map.last, item, true)
+        if result.error != null {
+            m.heap->discard_array(run)
+            return false
+        }
+        m.heap->append_item(result)
+    }
+    m.heap->gather(m.heap->close_array(run))
+    return true
+}

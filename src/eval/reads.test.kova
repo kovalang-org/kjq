@@ -110,3 +110,17 @@ test "a compact result and a built result agree through constructors and overlap
         }
     }
 }
+
+test "scalar chains retain both field reads" (sim: testing::World) {
+    let input: String = "{\"x\":1,\"price\":2,\"qty\":3,\"other\":4}"
+    testing::expect(projected(".price*.qty+1", input, sim.io()) == "{\"price\":2,\"qty\":3}")
+}
+
+test "a terminal comparison and either successor can demand different fields" (
+    sim: testing::World,
+) {
+    let row: String = "{\"p\":3,\"q\":2,\"z\":1,\"out\":0,\"other\":9}"
+    testing::expect(
+        projected("select(.p*.q>.z)|.out", row, sim.io()) == "{\"p\":3,\"q\":2,\"z\":1,\"out\":0}",
+    )
+}

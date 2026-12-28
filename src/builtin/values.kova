@@ -108,7 +108,7 @@ fn numeric_best(h: value::Heap, v: value::Value, is_min: bool) ?usize {
         }
         // As with sort keys, equal floating values may hide distinct literals.
         var less: bool = x < winner
-        if i > 0 && x == winner && item.has_digits() && items[best].has_digits() {
+        if i > 0 && x == winner && item.has_literal() && items[best].has_literal() {
             less = (h.compare(item, items[best]) ?? 0) < 0
         }
         if i == 0 || less == is_min {

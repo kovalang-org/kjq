@@ -192,14 +192,8 @@ fn (m: mut Machine)->branch(
             rest.step = Step.Choose{ then: node.then, otherwise: node.otherwise }
             try m->run_with(node.condition, frame, seen, false, rest, io)
         }
-        Node.And => {
-            rest.step = Step.Decide{ right: node.right, decisive: false }
-            try m->run_with(node.left, frame, seen, false, rest, io)
-        }
-        Node.Or => {
-            rest.step = Step.Decide{ right: node.right, decisive: true }
-            try m->run_with(node.left, frame, seen, false, rest, io)
-        }
+        Node.And => try m->decide(node.left, node.right, false, rest, io)
+        Node.Or => try m->decide(node.left, node.right, true, rest, io)
         Node.Alternative => {
             let is_found: usize = m.kept.len()
             m.kept->push(value::FALSE)
@@ -429,6 +423,15 @@ fn (m: mut Machine)->range(from: Value, to: Value, rest: u32, io: std::Io) !Stop
             m.heap->gather(m.heap->close_array(run))
             return
         }
+        Step.Then => {
+            let map: ?MapRun = m.builder(rest)
+            if map != null {
+                if try m->map_range(map, from, x, end, io) {
+                    return
+                }
+                m.rests[usize(map.sink)].step = Step.Gather
+            }
+        }
         _ => {}
     }
     var mark: value::Mark = m.heap->mark()
@@ -472,6 +475,13 @@ fn (m: mut Machine)->each(v: Value, tracks: bool, optional: bool, next: u32, io:
         }
         return m->fail(builtin::not_iterable(mut m.heap, v))
     }
+    let map: ?MapRun = m.builder(next)
+    if map != null {
+        if v.kind == kind::ARRAY && m->map_array(map, v) {
+            return
+        }
+        m.rests[usize(map.sink)].step = Step.Gather
+    }
     var mark: value::Mark = m.heap->mark()
     for i in 0..<v.len() {
         let item: Value = m.child(v, i)
@@ -499,4 +509,16 @@ fn (m: Machine).child_key(v: Value, i: usize) Value {
         return m.heap.key_at(v, i)
     }
     return Value.number(f64(i))
+}
+
+fn (m: mut Machine)->decide(left: u32, right: u32, decisive: bool, rest: Rest, io: std::Io) !Stop {
+    let last: ?u32 = m.test_index(left, rest.frame)
+    if last != null {
+        let holds: bool = try m->test_scalar(last, rest.input)
+        try m->decided(holds, right, decisive, rest, io)
+        return
+    }
+    var after: Rest = rest
+    after.step = Step.Decide{ right: right, decisive: decisive }
+    try m->run_with(left, rest.frame, rest.input, false, after, io)
 }

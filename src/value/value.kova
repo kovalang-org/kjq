@@ -133,9 +133,14 @@ pub fn (v: Value).is_written() bool {
     return v.is_plain
 }
 
-/// Whether it is a number with the digits it was read with, which may say more than its `f64`.
+/// Whether the number stores its decimal text in the heap.
 pub fn (v: Value).has_digits() bool {
     return v.kind == kind::NUMBER && v.size > 0
+}
+
+/// Written numbers include compact literals whose text can be recovered.
+pub fn (v: Value).has_literal() bool {
+    return v.kind == kind::NUMBER && (v.size > 0 || v.is_written())
 }
 
 /// jq's name of the type.

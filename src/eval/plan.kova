@@ -173,6 +173,7 @@ fn (m: mut Machine)->find_builtin(
 ) ?Node!query::Refused {
     // Those that are only another way to write something.
     match name {
+        "not/0" => return Node.Not{ of: query::IDENTITY }
         "empty/0" => return Node.Empty
         "env/0" => return Node.Global{ id: ENVIRONMENT }
         "select/1" => {

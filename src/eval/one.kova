@@ -3,7 +3,6 @@ import kjq::kind
 import kjq::query
 import kjq::value
 import std
-import std::math
 import std::stack
 
 // Fast entry for a subtree known not to recurse. Its children share that proof.
@@ -39,10 +38,26 @@ fn (m: mut Machine)->one(
                     v = try m->one(node.of, frame, input, tracks, io)
                 }
                 if !tracks && v.kind == kind::OBJECT {
-                    return m.heap.member(v, m.program.strings[usize(node.name)]) ?? NULL
+                    return m.field(v, node.name)
                 }
                 let key: Value = m.strings[usize(node.name)]
                 return try m->look(v, key, tracks, node.optional)
+            }
+            Node.Test => return Value.boolean(try m->test_scalar(node.last, input))
+            Node.Not => {
+                if node.of == query::IDENTITY {
+                    return Value.boolean(!input.is_truthy())
+                }
+                return Value.boolean(!(try m->truth(node.of, frame, input, io)))
+            }
+            Node.Scalar => {
+                if input.kind == kind::NUMBER {
+                    let x: ?f64 = on_number(m.span(node.last), m.heap, input)
+                    if x != null {
+                        return Value.number(x)
+                    }
+                }
+                return try m->calculate(node.last, input, false)
             }
             Node.Negate => {
                 var v: Value = input
@@ -71,20 +86,16 @@ fn (m: mut Machine)->one(
                 return try m->operate(node.operator, left, held)
             }
             Node.And => {
-                let left: Value = try m->one(node.left, frame, input.lent(), false, io)
-                if !left.is_truthy() {
+                if !(try m->truth(node.left, frame, input.lent(), io)) {
                     return value::FALSE
                 }
-                let right: Value = try m->one(node.right, frame, input, false, io)
-                return Value.boolean(right.is_truthy())
+                return Value.boolean(try m->truth(node.right, frame, input, io))
             }
             Node.Or => {
-                let left: Value = try m->one(node.left, frame, input.lent(), false, io)
-                if left.is_truthy() {
+                if try m->truth(node.left, frame, input.lent(), io) {
                     return value::TRUE
                 }
-                let right: Value = try m->one(node.right, frame, input, false, io)
-                return Value.boolean(right.is_truthy())
+                return Value.boolean(try m->truth(node.right, frame, input, io))
             }
             Node.Index => {
                 let key: Value = try m->one(node.key, frame, input.lent(), false, io)
@@ -102,7 +113,29 @@ fn (m: mut Machine)->one(
                 id = try m->bind_one(node, frame, input, io)
                 continue
             }
-            Node.Pipe, Node.If, Node.Alternative => {
+            Node.If => {
+                id = node.otherwise
+                let predicate: Node = m.program.nodes[usize(node.condition)]
+                let holds: bool
+                match predicate {
+                    Node.Test => holds = try m->test_scalar(predicate.last, input.lent())
+                    _ => {
+                        let v: Value = try m->one(node.condition, frame, input.lent(), false, io)
+                        holds = v.is_truthy()
+                    }
+                }
+                if holds {
+                    id = node.then
+                }
+                if id == query::IDENTITY {
+                    return input
+                }
+                if id == query::EMPTY {
+                    return Stop.None
+                }
+                continue
+            }
+            Node.Pipe, Node.Alternative => {
                 id = try m->next_node(node, frame, mut input, tracks, Machine.one, io)
                 continue
             }
@@ -559,26 +592,21 @@ fn (m: mut Machine)->collect(body: u32, frame: u32, input: Value, io: std::Io) V
 
 fn (m: mut Machine)->gather_all(body: u32, frame: u32, input: Value, io: std::Io) Value!Stop {
     let start: usize = m.heap.start_array()
-    // A gather alone says nothing about how many times a producer runs.
+    let place: usize = m.rests.len()
     var rest = Rest{ step: Step.Gather, next: 0, .. }
-    let node: Node = m.program.nodes[usize(body)]
-    match node {
-        Node.Builtin => {
-            if node.id == RANGE {
-                let bounds: []u32 = m.program.list(node.arguments)
-                if m.is_single(bounds[0], frame) && m.is_single(bounds[1], frame) {
-                    rest.step = Step.Whole
-                }
-            }
-        }
-        _ => {}
+    if m.whole_array(body, frame) {
+        rest.step = Step.Whole
     }
-    let ended: !Stop = m->run_with(body, frame, input, false, rest, io)
+    m.rests->push(rest)
+    let ended: !Stop = m->run(body, frame, input, false, u32(place), io)
+    // A map can withdraw the offer and stage individual items instead.
+    let step: Step = m.rests[place].step
+    m.rests->keep_first(place)
     if ended.error != null {
         m.heap->drop_gathered(start)
         return ended.error
     }
-    match rest.step {
+    match step {
         Step.Whole => return m.heap->take_array(start)
         _ => return m.heap->gathered_array(start)
     }
@@ -806,16 +834,9 @@ fn (m: mut Machine)->operate(operator: query::Operator, a: Value, b: Value) Valu
                     query::Operator.Add => return Value.number(x + y)
                     query::Operator.Subtract => return Value.number(x - y)
                     query::Operator.Multiply => return Value.number(x * y)
-                    query::Operator.Equal => return Value.boolean(x == y)
-                    query::Operator.NotEqual => return Value.boolean(x != y)
-                    // jq sorts NaN before everything, including itself.
-                    query::Operator.Less => return Value.boolean(x < y || math::is_nan(x))
-                    query::Operator.LessOrEqual => return Value.boolean(x <= y || math::is_nan(x))
-                    query::Operator.Greater => return Value.boolean(!(x <= y || math::is_nan(x)))
-                    query::Operator.GreaterOrEqual => {
-                        return Value.boolean(!(x < y || math::is_nan(x)))
+                    _ => {
+                        return Value.boolean(test_order(operator, m.heap.numeric_order(a, b, x, y)))
                     }
-                    _ => {}
                 }
             }
         }
@@ -898,4 +919,16 @@ fn (m: mut Machine)->write_as(format: query::Format, v: Value) Value!Stop {
         return m->fail(text.error)
     }
     return text
+}
+
+fn test_order(operator: query::Operator, order: i32) bool {
+    match operator {
+        query::Operator.Equal => return order == 0
+        query::Operator.NotEqual => return order != 0
+        query::Operator.Less => return order < 0
+        query::Operator.LessOrEqual => return order <= 0
+        query::Operator.Greater => return order > 0
+        query::Operator.GreaterOrEqual => return order >= 0
+        _ => panic("not a comparison")
+    }
 }

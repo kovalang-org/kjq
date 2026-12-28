@@ -120,6 +120,9 @@ fn recursive(q: query::Program, n: Node, nodes: []bool, parameters: bool) bool {
         }
         Node.Field => return nodes[usize(n.of)]
         Node.Iterate => return nodes[usize(n.of)]
+        Node.Not => return nodes[usize(n.of)]
+        Node.Scalar => return any_recursive(nodes, [n.left, n.right])
+        Node.Test => return any_recursive(nodes, [n.left, n.right])
         Node.Negate => return nodes[usize(n.of)]
         Node.Array => return nodes[usize(n.body)]
         Node.Scope => return nodes[usize(n.body)]

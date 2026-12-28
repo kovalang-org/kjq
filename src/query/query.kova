@@ -201,6 +201,20 @@ pub enum Node {
         id: u32,
         arguments: u32,
     },
+    // A bounded expression lowered by the evaluator. Keep its edges for read planning.
+    Scalar {
+        last: u32,
+        left: u32,
+        right: u32,
+    },
+    Test {
+        last: u32,
+        left: u32,
+        right: u32,
+    },
+    Not {
+        of: u32,
+    },
     Global {
         id: u32,
     },

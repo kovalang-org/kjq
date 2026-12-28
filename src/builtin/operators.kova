@@ -196,8 +196,11 @@ pub fn negate(h: mut value::Heap, v: value::Value) value::Value!Raised {
         return type_error(mut h, v, "cannot be negated")
     }
     if v.len() == 0 {
-        if v.is_written() && h.number(v) == 0.0 {
-            return v
+        if v.is_written() {
+            if h.number(v) == 0.0 {
+                return v
+            }
+            return value::Value.number(-h.number(v)).written()
         }
         return value::Value.number(-h.number(v))
     }

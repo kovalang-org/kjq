@@ -82,6 +82,8 @@ pub struct Machine {
     pub reads_environment: bool,
     // The program's constants.
     numbers: List<Value>,
+    doubles: List<f64>,
+    code: List<Calculation>,
     strings: List<Value>,
     // `$ENV`, named arguments and imported data, by the `id` of `Node.Global`.
     globals: List<Value>,
@@ -139,6 +141,8 @@ pub fn Machine.new() Machine {
         reads_or_prints: false,
         reads_environment: false,
         numbers: List<Value>.new(),
+        doubles: List<f64>.new(),
+        code: List<Calculation>.new(),
         strings: List<Value>.new(),
         globals: List<Value>.new(),
         frames: List<Frame>.new(),

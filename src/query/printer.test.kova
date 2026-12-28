@@ -321,6 +321,7 @@ fn (printer: mut Printer)->node(program: Program, id: u32) {
         }
         Node.UnknownVariable => printer.out->append("$${program.strings[usize(node.name)]}")
         Node.Builtin => printer.out->append("<${node.id}>")
+        Node.Scalar, Node.Test, Node.Not => panic("lowered after parsing")
         Node.Global => printer.out->append("<${node.id}>")
     }
 }

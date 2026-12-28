@@ -9,8 +9,9 @@
 - Run `tools/kova check`, `tools/kova test` and `tools/kova test --release` from the root. `tools/kova build --release` gives no warnings; it builds the command and the C library, `tools/kova build --release cmd/kjq` the command alone.
 - After a change to behaviour, build the release program and run `tools/conformance`: jq's own tests, against the list of known failures in `tools/known-failures`. It fails when a test that isn't listed fails, and when a listed one passes: `--update` takes that one out. The list never grows.
 - Then run `tools/differential`: random filters and inputs, compared with jq. While kjq knows only part of jq, `--supported` leaves out the rest, and `--only`, `--without` choose what to use (`--features` lists it).
+- Then `tools/torture --known <the last release>`: streams of records, broken input and short reads. Run it after any change to reading input or to what stays between records; `--memory <a build of main>` watches the peak too.
 - `tools/measure` gives instructions and processor time on real filters, relative to jq and bjq. It needs `tools/fetch-upstream.sh --measure`.
-- All three take another program as an argument.
+- All of them take another program as an argument.
 - Commits follow Conventional Commits (`fix(query): …`), with the why in the body.
 
 ## Modules

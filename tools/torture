@@ -1,0 +1,666 @@
+#!/usr/bin/env python3
+"""Compare a jq-like program with jq on streams of records: the inputs on which a faster path goes wrong.
+
+One seed is one run of the program, often over many records: values cut near the reader's 64 KiB and by short reads,
+damage in members the filter doesn't read, repeated and escaped keys, invalid UTF-8, numbers at the edges, deep nesting,
+state left from the last record, several files. tools/differential covers the filter language; this one its input.
+Results, messages, exit status must be jq's, and also the order of results and messages (a second run into one file).
+
+  tools/torture --known OLD --memory OLD --count 50000 --jobs 3 PROGRAM
+  tools/torture --known OLD --seed 123 --count 1 --shrink PROGRAM
+
+--known names a build whose differences from jq are accepted (PORTING.md): where PROGRAM does just the same they are
+counted, and shown with --all. --memory names a build whose peak memory PROGRAM may exceed by 10% (needs GNU time).
+Short reads need Linux: a packet socket gives one packet to each read. The seed alone decides how the input is cut.
+Exit status: 0 no difference that isn't known, 1 some, 2 can't run.
+"""
+
+import argparse
+import collections
+import contextlib
+import multiprocessing
+import os
+from pathlib import Path
+import random
+import re
+import socket
+import sys
+import tempfile
+import threading
+import time
+
+sys.dont_write_bytecode = True
+import generate
+import oracle
+
+BAD = [b'', b',', b':', b']', b'}', b'[1,]', b'[1 2]', b'{1:2}', b'{"a":}', b'{"x":1,}', b'{"x" 2}',
+       b'1e+', b'-', b'falsex', b'nul', b'true false', b'"\x00"', b'"\n"', b'"\x1f"', br'"\q"', br'"\u12"',
+       br'"\ux000"', br'"\ud800"', br'"\ud800\u0031"', b'"abc\\', b'\xff', b'/* */', b'\xef\xbb\xbf1']
+UTF = [bytes.fromhex(s) for s in ('80', 'bf', 'c080', 'c1bf', 'c2', 'c220', 'e08080', 'e282', 'e228a1', 'eda080',
+       'f0808080', 'f09f98', 'f4908080', 'f5808080', 'f888808080', 'fc8480808080', 'fe', 'ff', 'f09f9880', 'c3a9')]
+NUM = [x.encode() for x in generate.NUMBERS + generate.ODD_NUMBERS + ['nan', '-0', '0', '1.2345678901234567', '9'*1200]]
+FLOW = ['.', 'empty', 'input_line_number', '[., input_line_number, $__loc__]', 'try .a.b catch .',
+        '. as {id:$i} ?// [$i] | $i', 'getpath(["id"])', 'paths', 'to_entries', 'tostream',
+        'if . == 0 then halt else . end', 'if . == 0 then "oops" | halt_error(6) else . end',
+        'if . == 0 then error("zero") else . end', 'try input catch .', '., input', 'first(inputs)',
+        'limit(3; inputs)', 'label $out | inputs | if . == 0 then break $out else . end',
+        'reduce inputs as $x ([]; [.[],$x][-3:])', 'foreach inputs as $x (null; [$x, input_line_number])']
+PLACES = ['.id', '.a', '.a.b', '.a[1]', '.a[]?', '.""', '."é"', '."\ufffd"', '.k32', '.missing', '.[0]', '.[2]', '.[]?', '.unused', '."i\\u0064"']
+INDEXES = '0 1 2 00 1.0 1.9 -0 -1 -1.5 1e0 1e1000 nan null "id" 2147483647 2147483648 4294967295 4294967296 4294967297 18446744073709551617 :1 1: .id'.split()
+# Keys written in several ways: what a filter asks for, and bytes that are that key or nearly.
+KEYS = {'"\\ufffd"': [b'\xff', b'\xc3', b'\xe6\x97', b'\xf0\x9f\x98', '\ufffd'.encode(), br'\ufffd', br'\ud800', b'\xc3\xc3', b'\xed\xa0\x80'],
+        '"id\\ufffd"': [b'id\xff', b'id\xe6\x97', 'id\ufffd'.encode(), br'\u0069d\uDC00', b'id', b'id\xff\xff', b'\xffid'],
+        '"é"': ['é'.encode(), br'\u00e9', br'\u00E9', 'e\u0301'.encode(), b'\xc3', b'\xe9'],
+        '"日本"': ['日本'.encode(), br'\u65e5\u672c', '日'.encode() + b'\xe6\x9c', '日本'.encode() + b'\x80'],
+        '"😀"': ['😀'.encode(), br'\ud83d\ude00', b'\xf0\x9f\x98', br'\ude00\ud83d'],
+        '"id"': [b'id', br'\u0069\u0064', br'i\u0064', b'id ', b'i\x7f', b'Id'], '""': [b'', b'\x80', b' '], '"a\\"b"': [br'a\"b', br'a\u0022b', br'a\\b']}
+SPACE = re.compile(rb'"(?:[^"\\]|\\.)*"?|[][{},:]|[^][{},:"]+', re.DOTALL)
+PLAIN = "0 1 -1 42 -0 1.5 -0.25 0.1 0.10 1.0 100 1234567890123456 1.1234567890123456 1700000000123 0.5000 1234567890123456.1234567890123456".split()
+SPELLED = """12345678901234567 1.12345678901234567 1e2 1E2 1E+2 1e-7 0.00001 0.000001 0.0000001 0.0 -0.0 0e5 1.5e300 1e1000 -1e1000 100000000000000000000 9007199254740993
+    123456789012345678901234567890 nan 01 +1 .5 5. -.5 1.e2 0.1e1 00 - 1..2 1e""".split() + ["9" * 40 + ".5", "0." + "0" * 30 + "1", "1" + "0" * 400]
+WORDS = ["", "a", "plain text", "é", "日本", "😀", "\u2028", r"\n", r"\t", r"\"", r"\\", r"\b\f\r"]
+ODD_WORDS = ["\ufffd", r"\/", r"\u0041", r"\u00e9", r"\u001f", r"\u007f", "\x7f", r"\ud83d\ude00", r"\ud800", r"\u0000", r"\u000a", r"\u0022", r"\x", "\x01", "\t", "\udcff", "\udcc3x"]
+PANIC = rb"(?<= )at src/\S+:\d+:\d+"
+GROUP = 25  # seeds for a worker at a time
+TIME = "/usr/bin/time"
+
+
+def reads(r, depth=3):
+    """A filter whose reads of its input can be told from its text."""
+    pick = r.choice
+    if depth == 0 or r.random() < .25:
+        return pick(PLACES) if r.randrange(5) else f'.[{pick(INDEXES)}]?'
+    a, b, c = (reads(r, depth - 1) for _ in range(3))
+    return pick([f'({a} | {b})', f'({a}, {b})', f'[{a}]', f'{{id, x: {a}, "y": {b}}}', f'(if {a} then {b} else {c} end)',
+                 f'select({a} == {b})', f'({a} | select(. != {b}))', f'({a} // {b})', f'try ({a} | .b) catch .', f'({a} | {b})?',
+                 f'(if {a} == 1 then . else {b} end)', f'({a} | length)', f'(. as $x | {a} | [., $x.id])', f'({a} | not)', a, a])
+
+
+def characters(r, size):
+    """About `size` bytes of text, of characters of one to four bytes; half the time with one place that is damaged."""
+    some = "".join(r.choices("aé日😀\u0800\ud7ff\ue000\U0010ffff", r.choice(((9, 1, 1, 1, 0, 0, 0, 0), (0, 0, 1, 0, 0, 0, 0, 0), (1,) * 8)), k=97)).encode()
+    text = bytearray(b"x" * r.randrange(4) + some * (size // len(some) + 1))[:size]
+    if size and r.randrange(2):
+        at = r.choice((r.randrange(size), size - 1, 0))
+        text[at:at + r.randrange(3)] = r.choice(UTF + [br"\n", br"\u00e9", br"\\", b"\x7f"])
+    return bytes(text)
+
+
+def as_written(r, clean):
+    """Compact JSON much as jq writes it, so that it could be passed on as it came, with few places or none where jq would
+    change it: numbers and escapes spelled otherwise, keys that repeat or nearly, white space, broken pieces."""
+    pick, odd = r.choice, 0 if clean else r.choice((0, 0, 0, 0, .02, .1))
+    near = r.randrange(4) == 0 and not clean  # keys that begin alike
+
+    def text(size=1):
+        words = [pick(ODD_WORDS if r.random() < odd else WORDS) for _ in range(r.randrange(size + 1))]
+        return '"' + "".join(words) + pick(("", "", "x" * r.randrange(40))) + '"'
+
+    def value(depth):
+        kind = r.randrange(9)
+        if depth and kind < 3:
+            return "[" + ",".join(value(depth - 1) for _ in range(r.randrange(5))) + "]"
+        if depth and kind < 6:
+            return record(depth - 1)
+        return pick((text(3), pick(SPELLED if r.random() < odd else PLAIN), pick(PLAIN), pick(("null", "true", "false"))))
+
+    def record(depth, size=0):
+        size = size or r.randrange(7)
+        keys = [pick(('"id"', '"a"', '"b"', '"k%d"' % i, ('"longer key %d"' if near else '"%d longer key"') % i, '"%d"' % i, text() if near else '"x y%d"' % i)) for i in range(size)]
+        if r.random() >= odd * 3:
+            keys = list(dict.fromkeys(keys))
+        return "{" + ",".join(f"{key}:{value(depth)}" for key in keys) + "}"
+
+    row = record(r.randrange(5), pick((0, 0, 0, 0, 3, 16, 17, 60, 60 if clean else 130)))
+    if r.randrange(12) == 0 and not clean:
+        depth = r.randrange(26, 37)
+        row = pick(('{"id":1,"a":' + "[" * depth + row + "]" * depth + "}", '{"a":' * depth + row + "}" * depth))
+    elif r.randrange(5) == 0:
+        row = "[" + ",".join(record(2) for _ in range(r.randrange(5))) + "]"
+    if not odd and not clean and r.randrange(6):  # one thing that jq writes otherwise, or nearly, in what is else as it writes it
+        found = list(re.finditer(r'"((?:[^"\\]|\\.)*)"|-?\d+(?:\.\d+)?', row))
+        if r.randrange(6):  # mostly in a value
+            found = [m for m in found if row[m.end():m.end() + 1] != ":"]
+        if found:
+            m = pick(found)
+            if m[1] is None:
+                row = row[:m.start()] + pick(SPELLED + PLAIN) + row[m.end():]
+            else:
+                at = pick((m.start(1), m.end(1)))
+                row = row[:at] + pick(ODD_WORDS + WORDS) + row[at:]
+    if r.random() < odd * 2:
+        at = pick([i for i, c in enumerate(row) if c in "{}[],:"])
+        row = row[:at] + pick((" ", "\n", ",", "", "x")) + row[at + r.randrange(2):]
+    return row.encode("utf-8", "surrogateescape")
+
+
+def spaced(r, data):
+    """White space between tokens, in runs that end anywhere in a vector; sometimes a place or a byte that is wrong."""
+    words, often = SPACE.findall(data), r.choice((.05, .5, 1))
+    gaps = [r.choice((b" ", b"\n", b"\t", b"\r\n", b" " * r.randrange(70), b"\n" + b"  " * r.randrange(20))) if r.random() < often else b""
+            for _ in words]
+    if r.randrange(4) == 0:
+        at = r.randrange(len(words))
+        if r.randrange(2):
+            gaps[at] += r.choice((b"\x0b", b"\x0c", b"\0", b"\xa0", b"\xc2\xa0", b"\x85", b"\x1e", b"\x7f", b"\xef\xbb\xbf", b"\xe2\x80\xa8", b"/"))
+        else:
+            inside = r.randrange(len(words[at]) + 1)
+            words[at] = words[at][:inside] + r.choice((b" ", b"\n", b"\t", b"\r")) + words[at][inside:]
+    return b"".join(gap + word for gap, word in zip(gaps, words)) + r.choice((b"", b" ", b" " * 33))
+
+
+def damaged(r, data):
+    at = r.randrange(len(data) + 1)
+    return data[:at] + r.choice(BAD + UTF) + data[at + r.choice((0, 0, 1, 3)):]
+
+
+def document(r):
+    """JSON of up to some reads' length, whose few members that a filter may ask for lie among long ones of every kind."""
+    pick, size = r.choice, r.choice((300, 5000, 40000, 66000, 140000, 400000))
+    spelled = {"id": (b'"id"', br'"\u0069d"', br'"i\u0064"'), "a": (b'"a"', br'"\u0061"'), "é": ('"é"'.encode(), br'"\u00e9"', b'"\xc3"')}
+
+    def key(i):
+        return pick(spelled[pick(list(spelled))]) if r.randrange(4) == 0 else pick((b'"k%d"' % i, b'"/path/%d/{x}"' % i, b'"' + characters(r, r.randrange(60)) + b'"'))
+
+    def value(room, depth):
+        kind = r.randrange(9)
+        if room < 40 or depth == 0:
+            return pick((b"0", b"-1.50", b"true", b"null", b'"x"', b"[]", b"{}", b"1e2", b'{"id":[1]}', b"[1,2]", b'"\xff"', br'"\u00e9\n"'))
+        if kind == 0:
+            return b'"' + characters(r, room) + b'"'
+        if kind == 1:
+            return pick((b"[" + b"12.50," * (room // 6) + b"0]", b"1" * room, b"0." + b"25" * (room // 2), b"[" + b"[]," * (room // 3) + b"{}]", b" " * room + b"7"))
+        parts = r.choice((2, 5, 5, 30))
+        some = [value(r.randrange(room // parts * 2), depth - 1) for _ in range(parts)]
+        return b"[" + b",".join(some) + b"]" if kind < 5 else b"{" + b",".join(key(i) + b":" + part for i, part in enumerate(some)) + b"}"
+
+    some = [value(r.randrange(size), r.randrange(1, 6)) for _ in range(r.randrange(1, 5))]
+    fields = [key(i) + b":" + part for i, part in enumerate(some)] + [pick(spelled["id"]) + b":" + value(r.choice((0, 0, 90)), 1), pick(spelled["a"]) + b":" + value(r.choice((0, 200, size // 4)), 3)]
+    r.shuffle(fields)
+    whole = b"{" + b",".join(fields) + b"}" if r.randrange(5) else b"[" + b",".join(some + [b"{" + b",".join(fields) + b"}"]) + b"]"
+    if r.randrange(3) == 0:
+        whole = spaced(r, whole)
+    return damaged(r, whole) if r.randrange(4) == 0 else whole
+
+
+def siblings(r):
+    """A document of many small values in a row, mostly longer than a read, compact but for a few places: what can be passed
+    over or passed on in a run until one value doesn't fit."""
+    pick, size = r.choice, max(1, r.choice((900, 5000, 32700, 40000, 66000, 66000, 140000)) + r.randrange(-300, 300))
+    odd, plain = pick((0, 0, .001, .02, .3)), [b"%d" % r.randrange(10 ** n) for n in (1, 2, 5, 15)] + [b"-1", b"3.5", b"0"]
+    other = [b"01", b"-0", b"1.0", b"0.50", b"1e3", b"5e", b"3 4", b"- 1", b"1.", br'"\u0061"', b'"\xff"', b'{"a":1,"a":2}', b"[1 [2]]", b"[[1][2]]", b'{"a":[1]"b":2}', b"[1,,2]", b"[1}", b" 7", b"\n[8]"] + BAD
+    long = pick((4, 60, 3000))
+    kinds = r.sample([lambda n: b"[" + b",".join(some() for _ in range(n)) + b"]", lambda n: b'{"a":' + some() + b',"b":[1,{"c":2}]}', lambda n: b"[]", lambda n: pick(plain),
+                      lambda n: b'"' + characters(r, n) + b'"', lambda n: b"[[" + some() + b"],{}]", lambda n: b"[" * 33 + some() + b"]" * 33], r.randrange(1, 5))
+
+    def some():
+        return pick(other) if r.random() < odd else pick(plain)
+
+    items, room = [], size
+    while room > 0:
+        items.append(pick(kinds)(r.randrange(long)) if r.random() >= odd else some())
+        room -= len(items[-1]) + 1
+    if r.randrange(2):  # one inside a small value, among others that fit
+        items[r.randrange(len(items))] = pick((b"[%s]", b"[1,%s,2]", b'{"a":%s}', b'{"b":[%s],"a":1}')) % pick(other)
+    row = b"[" + b",".join(items) + b"]"
+    if r.randrange(4) == 0:
+        row = b"{" + b",".join(b'"k%d":' % (i % pick((3, 10**6, 10**6))) + item for i, item in enumerate(items)) + b"}"
+    elif r.randrange(4) == 0:  # past the depth jq allows, or just not, with enough before it that short cuts given up on the way down are tried again
+        depth, more = pick((9870, 9960, 9980, 9997)), pick((1, 2, 3, 19, 20, 31, 32))
+        row = b"[" * depth + (row[1:-1] + b"," if r.randrange(2) else b"") + b"[1,2]," * 9000 + pick((b"[" * more + b"1" + b"]" * more, b'{"a":' * more + b"1" + b"}" * more)) + b",[2]" + b"]" * depth
+    return pick((row, row, b'{"a":' + row + b',"id":1}'))
+
+
+def sort_keys(r):
+    """Texts of keys of one kind, on which a sort may rely until one doesn't fit: whole, short, of one length, alike at their start."""
+    pick, count = r.choice, r.choice((2, 5, 10, 16, 24, 32, 39, 40, 41, 50, 127, 128, 129, 255, 256, 257, 300, 511, 512, 513, 1023, 1024, 1025))
+    start, most = "a" * pick((0, 1, 7, 8, 9, 15, 16, 17, 31, 63, 64, 65, 130)), pick((1, 3, 17, 1000000))
+    kinds = [lambda n: str(n - 8), lambda n: str(pick((-2**31, 2**31 - 1, -2**31 - 1, 2**31, 2**53, 2**53 + 1, -2**54, 0, "-0", 10**25, 10**25 + 1))),
+             lambda n: repr(r.uniform(-1e20, 1e20)), lambda n: pick(("nan", "-0", "0", "1", "1.0", "1.000000000000001", "2.5", "1e1000")),
+             lambda n: pick(("null", "false", "true", str(n), f'"{n}"', "{}", "[]", f"[{n}]", f'{{"k":{n}}}')),
+             lambda n: f'[{n},{{"k":[{n}]}}]', lambda n: f'{{"a":[{n}],"b":"{n}"}}',
+             lambda n: f'"{start}{n}{pick(("", chr(92) + "u0000", chr(92) + "u00000", "é", "😃"))}"', lambda n: f'"{start}{n:016}{r.randrange(3)}"',
+             lambda n: f'"https://example.org/long/subdirectory/{n}"', lambda n: f'"2023-{n % 12 + 1:02}-{n % 28 + 1:02}T{n % 24:02}:{n % 60:02}:00Z"',
+             lambda n: f'"{r.getrandbits(128):032x}"']
+    kind, mixed = pick(kinds), r.randrange(8) == 0
+    keys = [(pick(kinds) if mixed else kind)(r.randrange(most)) for _ in range(count)]
+    if r.randrange(3):  # in order, as text at least
+        keys.sort(key=lambda k: (len(k), k), reverse=r.randrange(2) == 0)
+    if r.randrange(3) == 0:  # one that doesn't fit, often the last
+        keys[pick((-1, r.randrange(count)))] = pick(("null", "0.5", "nan", '""', f'"{start}"', f'"{start}A"', f'"{start}000000A000000000"', f'"{start}é"', '"\\u0000"', "[]"))
+    return [key.encode() for key in keys]
+
+
+def make(seed, g):
+    r = g.r = random.Random(seed)
+    g.odd = False
+    pick = r.choice
+    flags = pick(['-c', '-c', '-ce', '-cr', '-cj', '-ca', '-cS', '--tab', '--indent 3']).split()
+    mode = seed % 16
+    query = '.id'
+    rows = [b'{"id":0}']
+
+    def value():
+        return g.value(g.shape()).encode()
+
+    def obj(i, unused):
+        fields = [b'"id":' + str(i).encode(), b'"a":[1,2]', b'"unused":' + unused]
+        if r.randrange(3) == 0:
+            fields += [b'"k%d":%d' % (j, j+i) for j in range(pick([15, 16, 17, 32, 33, 65]))]
+        if r.randrange(2):
+            fields += [pick([b'"id"', br'"\u0069d"', b'""', '"é"'.encode(), b'"\xff"']) + b':' + value()]
+        r.shuffle(fields)
+        gap = pick([b'', b'', b' ', b'\n\t'])
+        return b'{' + gap + (b',' + gap).join(fields) + gap + b'}'
+
+    if seed % 256 == 0:  # also what the peak memory is taken from
+        n = pick([1 << 16, 1 << 20, 3 << 20])
+        big = pick([b'"' + b'x' * n + b'"', b'"' + '日'.encode() * (n // 3) + b'"', b'[' + b'1234,' * (n // 5) + b'0]',
+                    b'{' + b','.join(b'"k%d":[%d]' % (i, i) for i in range(n // 16)) + b'}'])
+        small = [b'{}', b'{"id":1}', b'{"id":2,"a":[1,2,3],"unused":"' + b'y' * 300 + b'"}'] * pick([10, 1000])
+        rows = small + [obj(2, big)] + small + ([b'{"' + b'x' * n + b'":0,"id":3}'] + small if r.randrange(2) else [])
+        query = pick(['.id', '.a', 'length', 'keys | map(length)', '.id, .a', 'empty', '.'])
+    elif seed % 5 == 0:  # any filter, over more records than one
+        case = g.make(seed)
+        if len(case.input) < 4096 and b'\n' in case.input:
+            case = case._replace(input=case.input * pick([1, 1, 3, 40]))
+        return case
+    elif seed % 32 == 21:  # what could be passed on as it came
+        rows = [as_written(r, clean=True) for _ in range(pick((0, 0, 1, 4)))] + [as_written(r, clean=False)]
+        if r.randrange(8):
+            rows.append(b'{"after":"a reader may want some bytes after a record"}')
+        if r.randrange(3) == 0:  # and more after it: a build may try less often once it has failed
+            rows += [as_written(r, r.randrange(3) > 0) for _ in range(r.randrange(20))]
+        a, b = pick(['.id', '.a', '.b', '.k0', '."1 longer key"', '.a.b?', '.a[0]?']), pick(['.id', '.a', '.b', '.missing', '."0"'])
+        query = pick(['.', '.', '.', '.', '., .', '{x: .}', f'select({a})', f'select({a})', f'., {a}', f'[., {a}, {b}]', f'if {a} then . else {b} end', '.[]?', f'select({a} == {b})', a, f'., {a}', f'{a}, .', f'{{x: {a}, y: {b}}}', f'[{a}, .]', '.[]?', f'.[]? | select({b}?)',
+                      f'if {a} then . else {b} end', f'{a} // .', '., .', '{x: .}', f'(., {a}) | .', f'., error({a})', f'try {a}.x catch .', '.[0]?, .[1]?',
+                      f'{a} | tojson', '., length', '.a, .', '{id, a, b}', '[.[]?]', f'select({a} | not)', 'del(.a?)', '. as $x | $x', f'., ({a} | keys?)'])
+        flags = pick([['-c']] * 24 + [['-cM'], ['-cC'], ['-cS'], ['-ca'], ['-cr'], ['-cj'], ['-ce'], ['-c', '--raw-output0'], ['-c', '--tab'], ['--tab', '-c'],
+                     ['--tab'], ['--indent', '0'], ['--indent', '7'], ['--indent', '1', '-c'], ['-c', '--indent', '2'], ['-c', '--seq'], ['-c', '--stream'], ['-cs'],
+                     ['-c', '--unbuffered'], ['-cR'], ['-cn'], ['-C'], [], ['-S'], ['-a'], ['-r'], ['-caS'], ['-crS']])
+        if '-cn' in flags:
+            query = pick(['inputs', '[inputs]', 'input, input_line_number'])
+    elif seed % 32 == 11:  # line numbers: jq counts a line feed that is in the same 4,091 bytes, from the line's start
+        rows = []
+        for _ in range(r.randrange(1, 9)):
+            row = pick([b'{}', b'[]', b'[1]', b'[[1,2],{"a":3}]', b'0', b'true', b'"\xc3\xa9"', '"日😀"'.encode(), b'{"a":1}', b'[1,', b'nul', b'"'])
+            after = pick([b'', b' ', b'  ', b'\t', b'\r', '"é"'.encode()]) + pick([b'\n', b'\n', b'\n\n', b'', b' ' * 5000 + b'\n'])
+            size = pick([0, 0, 4091, 4091, 8182, 65536, 65536 + 4091, 4096]) + r.randrange(-6, 7) - len(row) - pick([0, len(after)])
+            if size > 0 and r.randrange(3) == 0:
+                text = characters(r, size)
+                row = pick([b'"' + text + b'"', b'["' + text + b'"]', b' ' * r.randrange(size) + row])
+            elif size > 0:
+                row = pick([b' ' * size + row, b'[' + b' ' * size + b']', b' ' * (size - 1) + pick([b'\n', b' ', b',']) + row])
+            rows.append(row + after)
+        flags = pick([['-c'], ['-c'], ['-c', '--stream'], ['-c', '--seq'], ['-cs'], ['-cn'], ['-c', '--seq', '--stream'], ['-c', '--stream-errors']])
+        query = pick(['input_line_number', 'input_line_number', '.a.b.c', 'error', 'try error catch input_line_number', 'input_line_number, (inputs | input_line_number)',
+                      '[(tojson | length), input_line_number]', 'input_line_number, (.[]?.x.y | input_line_number)', 'first(inputs), input_line_number',
+                      '., try input catch ., input_line_number | tojson[:60]', '[limit(2; inputs)] | input_line_number, error("x")', 'input_filename, input_line_number'])
+        separator = b'\x1e' if '--seq' in flags else b''
+        data = pick([b'', b'', b'\xef\xbb\xbf', b'\xef\xbb', b'\n']) + b''.join(separator + row for row in rows)
+        return generate.Case(tuple(flags), query, data)
+    elif seed % 64 == 3:  # a token longer than the buffer, then many short ones that find it grown
+        size = pick([1 << 15, 1 << 16, 1 << 17, 1 << 18, 1 << 20]) + r.randrange(-70, 70)
+        text = characters(r, size)
+        long = pick([b'"' + text + b'"', b'{"' + text + b'":1,"id":[2]}', b'{"unused":"' + text + b'","id":3}', b'[' + b'7' * size + b',1]',
+                     b'["' + text, b'[' + b' ' * size + b'4]'])
+        few = [b'{"id":"' + characters(r, r.randrange(70)) + b'","a":' + value() + b'}' for _ in range(20)] + [b'0', b'""']
+        rows = [pick(few) for _ in range(pick([0, 5, 900]))] + [long] + [pick(few) for _ in range(pick([5, 900, 9000]))]
+        rows += pick([[], [], [long[::-1]], [long] + few])
+        query = pick(['.', 'length?', '.id?', 'input_line_number', 'if type == "string" then .[-5:] else . end'])
+    elif seed % 64 == 27:  # documents longer than a read, of which little is asked, with small records about them
+        few = [b'{"id":1,"a":{"id":2}}', b'{"a":[1,2,3],"id":"x"}', b'0', b'[]', b'{"id":{"a":1},"id":{"a":2}}', b'', b'{"id":"cut', b'{"id":1,"a":[1,', b'nul', b'"open']
+        rows = [document(r) if r.randrange(2) else pick(few[:6 if r.randrange(4) else None]) for _ in range(r.randrange(1, 9))]
+        some = pick(['.id', '.id?', '.a.id?', '.id?, .a?', '{id, a}', '.a[1]?', '.a', '.[-1]?', '.[0]?', '.a | length?', '."é"?', '.k1?', 'select(.id?) | .a', 'if .id? then .a else "none" end', '.a[]?', '[.id?, .a.id?, .a.a?]', 'empty', '1', '.', reads(r)])
+        query = pick([some] * 5 + [f'try ({some}) catch "caught"', f'{some}, (input | {some})', f'first(inputs | {some})', f'[., input] | .[1] | {some}', f'({some}) as $x | [$x, (try input catch "end" | {some})]', f'{some} | halt', f'{some}, error', f'[limit(2; inputs | {some})]', f'{some}, input_line_number'])
+        flags = pick([['-c']] * 6 + [['-c', '--seq']] * 3 + [['-cn'], ['-cs'], ['-ce'], ['-c', '--seq', '-s'], ['-c', '--seq', '-n'], ['-c', '--stream'], []])
+        if '-n' in flags or '-cn' in flags:
+            query = pick([f'inputs | {some}', f'[inputs | {some}] | length', f'first(inputs | {some})', f'input, input | {some}', f'reduce (inputs | {some}) as $x (0; . + 1)', f'try (inputs | {some}) catch "caught", (inputs | {some})'])
+        elif '-s' in flags or '-cs' in flags:
+            query = pick([f'.[] | {some}', f'.[1]? | {some}', f'map({some}) | length', 'length', f'.[-1] | {some}'])
+    elif seed % 64 == 59:  # long runs of small values, written as they came or passed over up to an index
+        rows = [siblings(r) for _ in range(pick([1, 1, 2]))]
+        if r.randrange(8) == 0:
+            rows[-1] = rows[-1][:r.randrange(len(rows[-1]))]
+        at = [f'.[{pick((0, 1, 2, 3, 7, 30, 32, 33, 100, 1000, 5000, -1))}]' for _ in range(3)]
+        some = pick(['.', '.', at[0], f'{at[0]}, {at[1]}', ', '.join(at), f'[{at[0]}, {at[0]}]', f'{at[0]} | .a?', f'{at[0]}{at[1]}?', f'{at[0]}, length', '.[1:3]', 'add?', 'flatten | length', '.[]?'])
+        query = pick(['.', '.', '., 1', some, some, some, f'.a | {some}', f'(.a?, .) | ({some})?', f'{some}, 1', f'[{some}]', f'({some}), (try input catch "end")', f'{some}, input_line_number'])
+        flags = pick([['-c'], ['-c'], ['-c'], ['-c', '--seq'], ['-cS'], ['-cj'], []])
+    elif mode == 0 and r.randrange(2):
+        before = b'{"id":"' + b'x' * (65536 - 8 - len(rows[0]) - r.randrange(140))
+        rows += [before + characters(r, r.randrange(100, 200)) + b'"}', b'"' + characters(r, 40) + b'"']
+        query = '.'
+    elif mode == 0:
+        # Walk every byte either side of the first refill, across a vector's width.
+        pad = b'x' * (65536 + seed//16 % 81 - 40 - len(rows[0]) - 8)
+        tail = pick(UTF + [br'\u0069', br'\"', b'\\', b''])
+        rows += [b'{"id":"'+pad+tail+b'","a":1}', obj(3, b'0')]
+        query = pick(['.', '.id', '.id | length'])
+    elif mode == 1:
+        n = pick([1, 15, 31, 63, 512, 9996, 9997, 9998, 9999, 10000, 10001])
+        rows += [obj(1, b'['*n + pick([b'0', pick(BAD)]) + b']'*n), obj(2, b'0')]
+        flags = ['-c']
+    elif mode <= 5 and r.randrange(2):  # members read and not read, their keys and texts of any bytes
+        names = r.sample(list(KEYS), 3)
+        asked, other = pick(names), pick(names)
+
+        def member(depth):
+            key = pick(KEYS[pick(names)]) if r.randrange(4) else characters(r, r.randrange(40))
+            inner = pick([lambda: b'"' + characters(r, r.randrange(70)) + b'"', lambda: pick(UTF).join([b'"', b'"']), value,
+                          lambda: b'%d' % r.randrange(99), lambda: b'[' + (some(depth - 1) if depth else b'1,"\xff"') + b']',
+                          lambda: some(depth - 1) if depth else b'{}'])()
+            return b'"' + key + b'":' + inner
+
+        def some(depth):
+            return b'{' + b','.join(member(depth) for _ in range(r.randrange(7))) + b'}'
+        rows += [some(2) for _ in range(r.randint(1, 8))]
+        if r.randrange(3):
+            rows = [spaced(r, row) for row in rows]
+        if r.randrange(4) == 0:
+            rows[-1] = damaged(r, rows[-1])
+        query = pick([f'.{asked}', f'.{asked}?, .{other}?', f'.{asked} | .{other}?', f'{{a: .{asked}, b: .{other}}}', f'.[]? | .{asked}?',
+                      f'.[1]?, .{asked}?', f'.[{pick(INDEXES)}] | .{asked}?', f'.{asked}[{pick(INDEXES)}]?', f'select(.{asked}) | .{other}', f'if .{asked} then .{other} else .id end', f'.{asked}[0]?', reads(r)])
+        if r.randrange(3) == 0:
+            rows = [b'[' + b','.join(rows) + b']']
+            query = pick([f'.[] | {query}', f'.[{pick(INDEXES)}] | {query}'])
+        rows *= pick([1, 1, 1, 5, 60])  # what is tried less often after it failed, and again later
+    elif mode <= 5:
+        query = reads(r)
+        rows += [obj(i, value()) for i in range(r.randint(2, 12))]
+        if mode == 5 and r.randrange(2):
+            rows += [b'{"a":{"b":1,"c":2},"id":0}', b'{"id":1,"a":{"c":3,"b":4}}']
+            query = pick(['.a.b,.a.c', '.a.b,.a', '.a.b,.a|.', '.a | {b,c}'])
+        if mode == 2:
+            query = pick(['.[1].id', '.[0].a, .[].id', '.[] | {id}', '.[2] | .a[0]', f'.[] | {query}', f'.[1] | {query}'])
+            rows = [b'[' + b','.join(rows) + b']'] * pick([1, 3])
+        if r.randrange(3) == 0:
+            rows[-1] = damaged(r, rows[-1])
+    elif mode <= 8:
+        n = r.randrange(40)
+        bad = b'['*n + pick(BAD) + b']'*n if mode == 6 else pick(BAD)
+        rows += [obj(1, b'true'), obj(2, bad), obj(3, b'false')]
+        if mode == 7:
+            if r.randrange(2):
+                rows[2] = rows[2][:r.randrange(len(rows[2]))]
+            else:
+                rows[2] = b'{"id":1,"unused":' + bad + b',"padding":"abcdefghijklmnop"}'
+        if mode == 8:
+            flags += pick([['--seq'], ['--stream'], ['--stream', '--seq'], ['-s', '--stream']])
+            if r.randrange(2):  # a string given up halfway, and what the next one takes over from it
+                rows[2:2] = [pick([b'', b'[', b'{"a":']) + b'"' + characters(r, r.randrange(1, 70)) + pick([b'', br'\\'[:1]]),
+                             b'"' + pick(UTF) + characters(r, r.randrange(70)) + b'"']
+            query = '.'
+    elif mode <= 10:
+        for i in range(4):
+            raw = b'"' + characters(r, r.randrange(200)) + b'"'
+            rows.append(pick([raw, b'{"id":' + raw + b',"unused":' + raw + b'}', b'{' + raw + b':' + raw + b'}']))
+        for i in range(4):
+            raw = b'"' + b'x'*r.randrange(80) + pick(UTF) + pick([b'', b'a', br'\n', pick(UTF)]) + b'"'
+            rows.append(b'{"id":'+raw+b',"unused":'+raw+b','+raw+b':1}')
+        query = pick(['.', '.id', '."�"', '.unused', 'keys'])
+    elif mode <= 12:
+        op = pick(['sort_by', 'group_by', 'unique_by', 'min_by', 'max_by'])
+        key = pick(['.', '-.', '.,-.', 'select(. != 0)', 'if . == 0 then empty else .,1 end', '[.]', '-., .', 'tostring', 'tostring[:9]', '. % 3'])
+        query = pick([f'{op}({key})', 'map(-.)', 'sort', 'map(.+1)', 'map(. * -1)', 'group_by(.)', 'sort_by(-.) | reverse', 'min, max', 'unique'])
+        rows = []
+        for _ in range(4):
+            nums = [pick(NUM) if r.randrange(9) else value() for _ in range(r.randrange(40))]
+            if mode == 12:
+                nums = [b'{"k":'+n+b'}' for n in nums]
+            rows.append(b'['+b','.join(nums)+b']')
+        if mode == 12:  # in order or almost, with equal keys: they must stay in the order they had
+            query = pick([f'{op}(.k)', f'{op}(.k, .j)', f'{op}(-.k?)', f'{op}(.k | tostring)', f'{op}([.k])', f'{op}({{a: .k}})', f'{op}(.k | select(. != null))', f'{op}(.k | type, .)', *[f'map(.k) | {pick(["sort", "unique", "group_by(.)"])}'] * 3])
+            step, size = pick([1, 1, 2, 7]), pick([2, 3, 20, 300])
+            form = pick([b'%d', b'"%03d"', b'"same start %03d"', b'[%d]', b'%d.5', b'9007199254740%03d', b'{"a":%d}', b'"x%03d\\u0000"'])
+            keys = [form % (i // step) for i in range(size)] if r.randrange(2) else sort_keys(r)
+            if r.randrange(2):
+                keys = [b'null', b'false', b'true', b'-0', b'0', b'0.0'] + keys + [b'"\xff"', b'[]', b'{}']
+            if r.randrange(4):
+                keys.reverse()
+            for _ in range(pick([0, 0, 1, 2])):
+                at = r.choice((0, len(keys) - 1, r.randrange(len(keys))))
+                keys[at] = pick(keys)
+            rows.append(b'[' + b','.join(b'{"k":%s,"i":%d,"j":%d}' % (key, i, i % 2) for i, key in enumerate(keys)) + b']')
+    else:
+        rows += [value(), b'0', b'false', value(), b'{}', b'[]', b'""', b'null', value()]
+        query = pick(FLOW)
+        if r.randrange(3) == 0:  # each record ends another way: what does the next one inherit?
+            ends = r.sample(['., error', 'empty', 'error', '.', 'false', 'null, .', '(., error)?', 'first(., error)', '.x.y.z',
+                             'label $f | ., break $f, 1', 'limit(1; ., .)', '[limit(2; ., ., error)]', 'try error catch ., .'], 3)
+            with_status = r.randrange(2)
+            if with_status:  # an exit status taken from the last result that counts
+                ends[r.randrange(3)] = 'empty'
+            query = 'if type == "%s" then %s elif . then %s else %s end' % (pick(['object', 'array', 'number', 'null', 'string']), *ends)
+            r.shuffle(rows)
+            if with_status:
+                flags.append('-e')
+                rows = rows[:r.randrange(2, 7)]
+        if mode == 14:
+            flags += pick([['-s'], ['-R'], ['-n'], ['--stream'], ['--seq'], ['--arg', 'v', 'é']])
+            if '--arg' in flags:
+                query = '$v, .'
+        if mode == 15:
+            rows *= pick([1, 2, 10, 200])
+            query = pick(['.', 'empty', 'input_line_number', 'try .id', 'select(.)'])
+    data = b''.join((b'\x1e' if '--seq' in flags else b'') + row + b'\n' for row in rows)
+    if r.randrange(4) == 0:
+        data = data[:-1]
+    if mode > 12 and '-e' not in flags and r.randrange(3) == 0:
+        flags.append('-e')
+    if mode == 15 and r.randrange(2):
+        data = data.replace(b'\n', b'\n\n')
+    return generate.Case(tuple(flags), query, data)
+
+
+def deliver(data, seed, is_jq):
+    """An open file or bytes for standard input. jq's own reads don't matter to it, so it always gets a plain file."""
+    if is_jq or seed % 3 == 0 or len(data) > 16384 and (seed % 3 == 2 or sys.platform != "linux"):
+        return data
+    r = random.Random(seed)
+    if len(data) > 16384:
+        reader, writer = socket.socketpair(type=socket.SOCK_SEQPACKET)
+
+        def feed():
+            at = 0
+            most = r.choice((4096, 32768, 32768))  # the reader always has room for that much
+            with writer, contextlib.suppress(OSError):  # the program may stop early
+                while at < len(data):
+                    size = r.randint(max(1, len(data) // 5000), most)
+                    writer.sendall(data[at:at + size])
+                    at += size
+        threading.Thread(target=feed, daemon=True).start()
+        return reader
+    if seed % 3 == 1 and sys.platform == "linux":
+        reader, writer = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        most = r.choice((100, 700, 4000) if seed % 32 == 21 else (1, 3, 16, 64, 200))
+        writer.setblocking(False)
+        with writer:
+            for _ in range(60):  # what the socket holds before anyone reads
+                if data:
+                    size = r.randint(1, most)
+                    writer.sendall(data[:size])
+                    data = data[size:]
+            if data:
+                writer.sendall(data)
+        return reader
+    if len(data) > 4096:
+        return data
+    rd, wr = os.pipe()
+    with os.fdopen(wr, "wb") as writer:
+        writer.write(data)
+    return os.fdopen(rd, "rb")
+
+
+def run(which, case, seed, merged=False, cut=True):
+    options, data = case.options, case.input
+    after = [o for o in options if not isinstance(o, str) and o[0] in ("--args", "--jsonargs")]
+    flat = [w for o in options if o not in after for w in ([o] if isinstance(o, str) else o)]
+    if merged:
+        flat.append("--unbuffered")  # else jq's messages overtake its results
+    args = [*which, *flat, " " + case.filter if case.filter[:1] == "-" else case.filter, *(w for o in after for w in o)]
+    if has_files(seed) and not after:
+        r = random.Random(seed)
+        at = r.choice((data.find(b"\n") + 1, len(data) // 2, len(data), r.randrange(len(data) + 1)))
+        for name, part in ("first", data[:at]), ("last", data[at:]):
+            (folder / name).write_bytes(part)
+        args += ["first", *(["missing"] if seed % 32 == 13 else []), "last"]
+    source = deliver(data, seed, which is jq or not cut)
+    try:
+        return oracle.run(args, source, 1, 1 << 30, 16 << 20, merged=merged)
+    finally:
+        if source is not data:
+            source.close()
+
+
+def has_files(seed):
+    return seed % 16 == 13 or seed % 64 == 43 or seed % 256 == 27
+
+
+def unplaced(result):
+    """A panic names a line of the source, which is another in each build."""
+    return result._replace(out=re.sub(PANIC, b"", result.out), err=re.sub(PANIC, b"", result.err))
+
+
+def one_less(want, got):
+    """Whether only numbers differ, and those by one: a line whose end hadn't come yet."""
+    number = re.compile(rb"\d+")
+    for old, new in (want.out, got.out), (want.err, got.err):
+        if number.sub(b"0", old) != number.sub(b"0", new) or any(len(a) > 9 or len(b) > 9 or int(a) != int(b) + 1 for a, b in zip(number.findall(old), number.findall(new)) if a != b):
+            return False
+    return want.status == got.status
+
+
+def compare(case, seed, cut=True):
+    """(kind of difference or '', jq's result, the program's)."""
+    want = run(jq, case, seed)
+    if want.failure:
+        return "jq failed", want, want
+    got = run(program, case, seed, cut=cut)
+    merged = want == got and bool(want.out and want.err)
+    if merged:
+        want, got = run(jq, case, seed, True), run(program, case, seed, True, cut)
+    if want == got:
+        return "", want, got
+    kind = got.failure or ("order" if merged else "output" if want.out != got.out else "message" if want.err != got.err else "status")
+    if cut and one_less(want, got) and run(program, case, seed, merged, cut=False) == want:
+        kind = "known line"  # of a pipe, PORTING.md
+    elif known and unplaced(run(known, case, seed, merged, cut)) == unplaced(got):
+        kind = "known " + kind
+    return kind, want, got
+
+
+def shrink(case, seed, kind):
+    left = 600
+
+    def fails(**changes):
+        nonlocal left
+        left -= 1
+        return left >= 0 and compare(case._replace(**changes), seed)[0] == kind
+
+    for option in case.options:
+        fewer = tuple(o for o in case.options if o is not option)
+        if fails(options=fewer):
+            case = case._replace(options=fewer)
+    lines = case.input.splitlines(keepends=True)
+    size = len(lines)
+    while size := size // 2:
+        at = 0
+        while at < len(lines):
+            if fails(input=b"".join(lines[:at] + lines[at + size:])):
+                del lines[at:at + size]
+            else:
+                at += size
+    case = case._replace(input=b"".join(lines))
+    case = case._replace(filter=generate.reduce_text(case.filter, lambda t: fails(filter=t), (".", "1", "[]")))
+    if len(case.input) < 20000:
+        encode = lambda t: t.encode("utf-8", "surrogateescape")
+        text = case.input.decode("utf-8", "surrogateescape")
+        case = case._replace(input=encode(generate.reduce_text(text, lambda t: fails(input=encode(t)), ("0", "[]", "{}"))))
+    return case
+
+
+def words(case):
+    return [w for o in case.options for w in ([o] if isinstance(o, str) else o)]
+
+
+def peaks(which, case, times=5):
+    """The peak memory of some runs, in KiB, sorted: it varies with where things are placed. GNU time starts the program: a child of this process counts its."""
+    sizes = []
+    for _ in range(times):
+        with tempfile.NamedTemporaryFile(dir=folder) as report:
+            oracle.run([TIME, "-qf", "%M", "-o", report.name, *which, *words(case), case.filter], case.input, 5, output=16 << 20)
+            sizes.append(int(report.read()))
+    return sorted(sizes)
+
+
+def start_worker(*settings):
+    global jq, program, known, memory, shrinks, generator, folder, scratch
+    jq, program, known, memory, shrinks = settings
+    oracle.start_worker()
+    generator = generate.Generator(generate.Allowed(without=("broken", "tests")))  # those are for tools/differential
+    scratch = tempfile.TemporaryDirectory()
+    folder = Path(scratch.name)
+    os.chdir(folder)
+
+
+def check(seed):
+    """(kind, text to print) of a seed."""
+    oracle.case = seed
+    case = make(seed, generator)
+    kind, want, got = compare(case, seed)
+    if not kind and memory and seed % 256 in (0, 91):
+        old, new = peaks(memory, case)[2], peaks(program, case)[2]
+        if new > old * 1.1 + 128:
+            old, new = peaks(memory, case, 25)[-1], peaks(program, case, 25)[12]  # one input can have two usual peaks
+        if new > old * 1.1 + 128:
+            return "memory", f"{seed}: memory: {old} KiB, now {new}: {oracle.shlex.join([*words(case), case.filter])}"
+    if not kind:
+        return kind, ""
+    if shrinks and kind != "jq failed":
+        case = shrink(case, seed, kind)
+        _, want, got = compare(case, seed)
+    lines = [f"{seed}: {kind}: {oracle.shlex.join([*words(case), case.filter])}"]
+    if shrinks:
+        plain = not has_files(seed) and compare(case, seed, cut=False)[0] == kind
+        lines.append("  " + (oracle.command_line([*program, *words(case), case.filter], case.input)[:600] if plain and len(case.input) < 600
+                             else f"input, needs the seed's files or reads: {case.input[:300]!r}"))
+    at = next((i for i, (a, b) in enumerate(zip(want.out + b"\0", got.out + b"\1")) if a != b), 0) if want.out != got.out else 0
+    for name, result in ("jq", want), ("program", got):
+        lines.append(f"  {name}: {result.status} {oracle.visible(result.out[max(0, at - 40):], 160)} | {oracle.visible(result.err, 200)}")
+    return kind, "\n".join(lines)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("program", nargs="?", default=str(oracle.KJQ))
+    p.add_argument("--known", help="a build whose differences are accepted")
+    p.add_argument("--memory", help="a build to compare peak memory with")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--count", type=int, default=2000)
+    p.add_argument("--step", type=int, default=1, help="use every STEP-th seed: what a seed tests goes by its remainder, see make()")
+    p.add_argument("--jobs", type=int, default=2)
+    p.add_argument("--shrink", action="store_true", help="make each case shown smaller")
+    p.add_argument("--all", action="store_true", help="show known differences too")
+    args = p.parse_args()
+    old = args.known and oracle.program(args.known)
+    base = args.memory and oracle.program(args.memory)
+    if base and not os.path.exists(TIME):
+        oracle.fail_usage(f"--memory needs {TIME}")
+    settings = oracle.program(str(oracle.JQ)), oracle.program(args.program), old, base, args.shrink
+    counts, start = collections.Counter(), time.monotonic()
+    context = multiprocessing.get_context("fork")  # the script has no name to import it by
+    with context.Pool(args.jobs, start_worker, settings) as pool:
+        for kind, text in pool.imap(check, range(args.seed, args.seed + args.count * args.step, args.step), GROUP):
+            counts[kind or "same"] += 1
+            if kind and kind != "jq failed" and (args.all or not kind.startswith("known ")):
+                print(text, flush=True)
+    bad = sum(n for kind, n in counts.items() if kind not in ("same", "jq failed") and not kind.startswith("known "))
+    print(f"{args.count} streams from seed {args.seed} in {time.monotonic() - start:.0f} s: "
+          + ", ".join(f"{n} {kind}" for kind, n in counts.most_common()) + f"; {bad} differ")
+    if set(counts) <= {"jq failed"}:
+        oracle.fail_usage("nothing compared: jq failed on every case")
+    return int(bad > 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

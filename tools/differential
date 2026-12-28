@@ -137,65 +137,9 @@ class Comparison:
                 if option not in case.options and before.options == case.options and option == ("-n",) and case.input.strip() not in (b"", b"null"):
                     if fails(options=(*case.options, option), input=b""):
                         case = case._replace(options=(*case.options, option), input=b"")
-            case = case._replace(filter=reduce_text(case.filter, lambda text: fails(filter=text), (".", "1", "null", "[]", "{}")))
-            case = case._replace(input=data_of(reduce_text(text_of(case.input), lambda text: fails(input=data_of(text)), ("1", "null", "[]", "{}", '""'))))
+            case = case._replace(filter=generate.reduce_text(case.filter, lambda text: fails(filter=text), (".", "1", "null", "[]", "{}")))
+            case = case._replace(input=data_of(generate.reduce_text(text_of(case.input), lambda text: fails(input=data_of(text)), ("1", "null", "[]", "{}", '""'))))
         return case
-
-
-def reduce_text(text, fails, simple):
-    """Shorten a filter or JSON as long as `fails` holds: take out ever smaller runs of words, put what is in brackets, or
-    something `simple`, for the whole of it, and last take out single characters."""
-    words = [word for _, word in generate.tokens(text)]
-    size = max(len(words) // 2, min(len(words), 4))
-    while size:
-        at = 0
-        while at < len(words):
-            shorter = words[:at] + words[at + size:]
-            if fails("".join(shorter)):
-                words = shorter
-            elif size > 1 and fails("".join(words[:at] + [simple[0]] + words[at + size:])):
-                words[at:at + size] = [simple[0]]
-                at += 1
-            else:
-                at += size if size > 4 else 1
-        size = size // 2 if size > 6 else size - 1
-    at = 0
-    while at < len(words):
-        end = closing(words, at)
-        candidates = [words[at + 1:end]] if end > at + 1 else []
-        candidates += [[new] for new in simple if len(new) < len("".join(words[at:end + 1]))
-                       or end == at and len(new) == len(words[at]) and new in simple and words[at].isalnum() and new < words[at]]
-        for new in candidates:
-            if fails("".join(words[:at] + new + words[end + 1:])):
-                words[at:end + 1] = new
-                break
-        else:
-            at += 1
-    text = "".join(words)
-    if len(text) <= 120:
-        at = 0
-        while at < len(text):
-            if fails(text[:at] + text[at + 1:]):
-                text = text[:at] + text[at + 1:]
-            else:
-                at += 1
-    return text
-
-
-def closing(words, at):
-    """Where the bracket or string that opens at a word ends; the word itself if it opens none."""
-    pairs = {"(": ")", "[": "]", "{": "}", "\\(": ")", '"': '"', "if": "end"}
-    if words[at] not in pairs:
-        return at
-    stack = [pairs[words[at]]]
-    for i in range(at + 1, len(words)):
-        if words[i] == stack[-1]:
-            stack.pop()
-            if not stack:
-                return i
-        elif words[i] in pairs and (stack[-1] != '"' or words[i] == "\\("):
-            stack.append(pairs[words[i]])
-    return at
 
 
 def message_shape(kind, want, got):
@@ -237,6 +181,7 @@ def check_group(job):
     """Compare the cases of a range of seeds: counts, and the differences as (seed, kind, case, shrunk case, shape)."""
     counts, found, forms = collections.Counter(seconds=-processor_seconds()), [], set()
     for seed in range(job[0], job[0] + job[1]):
+        oracle.case = seed
         case = generator.make(seed)
         kind, want, got = comparison.outcome(case)
         counts[want.failure or {0: "no error", oracle.REFUSED: "refused"}.get(want.status, "error")] += 1
@@ -262,6 +207,7 @@ def count_group(job):
     """What the cases of a range of seeds use, and with what success in jq."""
     uses, counts = collections.Counter(), collections.Counter(seconds=-processor_seconds())
     for seed in range(job[0], job[0] + job[1]):
+        oracle.case = seed
         case = generator.make(seed)
         want = comparison.expected(case)
         counts[want.failure or {0: "no error", oracle.REFUSED: "refused"}.get(want.status, "error")] += 1
@@ -317,7 +263,7 @@ def main():
     parser.add_argument("--seconds", type=float, help="stop after this long")
     parser.add_argument("--jobs", type=int, default=2, help="processes (default: 2)")
     parser.add_argument("--kinds", type=int, default=20, help="stop after this many different shapes of difference (default: 20)")
-    parser.add_argument("--timeout", type=int, default=10, help="seconds of processor time for the program (default: 10); jq has 1")
+    parser.add_argument("--timeout", type=int, default=JQ_SECONDS, help="seconds of processor time for the program (default: 1, as jq)")
     parser.add_argument("--memory", type=int, default=4096, help="MiB for the program (default: 4096); jq has 512")
     parser.add_argument("--only", type=listed, metavar="LIST")
     parser.add_argument("--without", type=listed, default=[], metavar="LIST")

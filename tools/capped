@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Run a command on macOS with a limit on the memory of everything it starts: tools/capped [--each MB] [--all MB] COMMAND...
+
+macOS refuses RLIMIT_AS and doesn't count mapped memory in RLIMIT_DATA, so a program that never stops growing takes the
+machine down with it. This looks at every process that the command has started, also those that have lost their parent or
+left the group, 20 times a second, by what macOS itself charges them for (with what is compressed or swapped out).
+One over --each (default 1024) is killed. If all together are over --all (default 6144), the largest is.
+When the command ends, or this program or its parent is killed, all that is left of them is killed.
+The command sees CAPPED=1. Exit status: the command's, 128 + the signal if it was killed by one.
+"""
+import argparse
+import ctypes
+import os
+import signal
+import subprocess
+import sys
+import time
+
+if sys.platform != "darwin":
+    sys.exit("capped: only for macOS; elsewhere use prlimit")
+
+LIB = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+
+
+class Usage(ctypes.Structure):  # struct rusage_info_v2 of <sys/resource.h>
+    _fields_ = [("uuid", ctypes.c_uint8 * 16)] + [(name, ctypes.c_uint64) for name in (
+        "user_time", "system_time", "idle_wakeups", "interrupt_wakeups", "pageins", "wired", "resident", "footprint",
+        "start", "exit", "child_user", "child_system", "child_idle", "child_interrupt", "child_pageins",
+        "child_elapsed", "read", "written")]
+
+
+def usage(pid):
+    """When the process began, which tells it from a later one of the same number, and its bytes. None if it is gone."""
+    found = Usage()
+    if LIB.proc_pid_rusage(pid, 2, ctypes.byref(found)) != 0:
+        return None
+    return found.start, found.footprint
+
+
+def children(pid):
+    room = 4096
+    pids = (ctypes.c_int * room)()
+    count = LIB.proc_listchildpids(pid, pids, ctypes.sizeof(pids))
+    return [p for p in pids[:max(0, min(count, room))] if p > 0]
+
+
+def kill(known, pid, why):
+    now = usage(pid)
+    if now and now[0] == known[pid]:
+        if why:
+            print(f"capped: killed {pid}: {why}", file=sys.stderr, flush=True)
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def watch(first, starter, each, everything):
+    """Until `first` or `starter` is gone. Runs apart from both, so that killing them doesn't stop it."""
+    known = {}
+    started = usage(first)
+    if started:
+        known[first] = started[0]
+    lived = usage(starter)
+    while True:
+        # A child is found through its parent once, and then followed whoever its parent is.
+        waiting = list(known)
+        while waiting:
+            for child in children(waiting.pop()):
+                if child not in known and child != os.getpid():
+                    now = usage(child)
+                    if now:
+                        known[child] = now[0]
+                        waiting.append(child)
+        sizes = {}
+        for pid in list(known):
+            now = usage(pid)
+            if now is None or now[0] != known[pid]:
+                del known[pid]
+            else:
+                sizes[pid] = now[1]
+        over = [pid for pid, size in sizes.items() if size > each]
+        for pid in over:
+            kill(known, pid, f"{sizes[pid] >> 20} MB, over {each >> 20}")
+        if not over and sum(sizes.values()) > everything:
+            largest = max(sizes, key=sizes.get)
+            kill(known, largest, f"the largest, {sizes[largest] >> 20} MB, of {sum(sizes.values()) >> 20}")
+        now = usage(starter)
+        if first not in known or now is None or now[0] != lived[0]:
+            for _ in range(3):  # what is being started meanwhile
+                for pid in list(known):
+                    for child in children(pid):
+                        now = usage(child)
+                        if child not in known and now:
+                            known[child] = now[0]
+                    kill(known, pid, "")
+                time.sleep(0.02)
+            return
+        time.sleep(0.05)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--each", type=int, default=1024, metavar="MB")
+    p.add_argument("--all", type=int, default=6144, metavar="MB")
+    p.add_argument("command", nargs=argparse.REMAINDER)
+    args = p.parse_args()
+    if not args.command:
+        p.error("no command")
+    ready, go = os.pipe()
+    # The command waits until it is watched.
+    first = os.fork()
+    if first == 0:
+        os.close(go)
+        os.read(ready, 1)
+        os.environ["CAPPED"] = "1"
+        try:
+            os.execvp(args.command[0], args.command)
+        except OSError as e:
+            print(f"capped: {args.command[0]}: {e.strerror}", file=sys.stderr, flush=True)
+            os._exit(127)
+    me = os.getpid()
+    if os.fork() == 0:
+        os.setsid()
+        for s in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+            signal.signal(s, signal.SIG_IGN)
+        os.write(go, b"x")
+        os.close(go)
+        watch(first, me, args.each << 20, args.all << 20)
+        os._exit(0)
+    os.close(ready)
+    os.close(go)
+    for s in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(s, lambda n, _: os._exit(128 + n))
+    _, status = os.waitpid(first, 0)
+    os.wait()  # the watcher, once nothing is left
+    sys.exit(128 + os.WTERMSIG(status) if os.WIFSIGNALED(status) else os.WEXITSTATUS(status))
+
+
+if __name__ == "__main__":
+    main()

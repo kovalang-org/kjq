@@ -1029,3 +1029,59 @@ class Generator:
             if "\0" not in text and self.allowed.filter(text):
                 return Case(tuple(options), text, self.input(shape, first))
         return Case(tuple(options), ".", self.input(shape))
+
+
+def reduce_text(text, fails, simple):
+    """Shorten a filter or JSON as long as `fails` holds: take out ever smaller runs of words, put what is in brackets, or
+    something `simple`, for the whole of it, and last take out single characters."""
+    words = [word for _, word in tokens(text)]
+    size = max(len(words) // 2, min(len(words), 4))
+    while size:
+        at = 0
+        while at < len(words):
+            shorter = words[:at] + words[at + size:]
+            if fails("".join(shorter)):
+                words = shorter
+            elif size > 1 and fails("".join(words[:at] + [simple[0]] + words[at + size:])):
+                words[at:at + size] = [simple[0]]
+                at += 1
+            else:
+                at += size if size > 4 else 1
+        size = size // 2 if size > 6 else size - 1
+    at = 0
+    while at < len(words):
+        end = closing(words, at)
+        candidates = [words[at + 1:end]] if end > at + 1 else []
+        candidates += [[new] for new in simple if len(new) < len("".join(words[at:end + 1]))
+                       or end == at and len(new) == len(words[at]) and new in simple and words[at].isalnum() and new < words[at]]
+        for new in candidates:
+            if fails("".join(words[:at] + new + words[end + 1:])):
+                words[at:end + 1] = new
+                break
+        else:
+            at += 1
+    text = "".join(words)
+    if len(text) <= 120:
+        at = 0
+        while at < len(text):
+            if fails(text[:at] + text[at + 1:]):
+                text = text[:at] + text[at + 1:]
+            else:
+                at += 1
+    return text
+
+
+def closing(words, at):
+    """Where the bracket or string that opens at a word ends; the word itself if it opens none."""
+    pairs = {"(": ")", "[": "]", "{": "}", "\\(": ")", '"': '"', "if": "end"}
+    if words[at] not in pairs:
+        return at
+    stack = [pairs[words[at]]]
+    for i in range(at + 1, len(words)):
+        if words[i] == stack[-1]:
+            stack.pop()
+            if not stack:
+                return i
+        elif words[i] in pairs and (stack[-1] != '"' or words[i] == "\\("):
+            stack.append(pairs[words[i]])
+    return at

@@ -218,6 +218,10 @@ fn (p: mut Parser)->walk<D: Destination>(
                     i = until +% 1
                 } else {
                     var token: Token = p.begun
+                    var plain: ?usize = null
+                    if token.is_plain {
+                        plain = until
+                    }
                     token.end = until
                     if !token->scan_string(bytes) {
                         token.end -= i
@@ -237,7 +241,13 @@ fn (p: mut Parser)->walk<D: Destination>(
                     } else {
                         h->copy_text(bytes, h.bytes.len() -% shift, i)
                         let start: usize = h.bytes.len()
-                        let message: ?String = h->unescape(bytes, i + 1, end - 1, mut p.checked)
+                        let message: ?String = h->unescape(
+                            bytes,
+                            i + 1,
+                            plain,
+                            end - 1,
+                            mut p.checked,
+                        )
                         if message != null {
                             return Fault{ message: own message, end: end }
                         }
@@ -809,13 +819,22 @@ fn (token: mut Token)->scan_string(bytes: []u8) bool {
     return false
 }
 
-// Adds the text of a string token, `bytes[from..<end]`, to the heap's. Returns jq's words for the
+// Adds the text of a string token, `bytes[from..<end]`, to the heap's. `plain` is where the
+// scan stopped at an escape or a broken character, if that is known. Returns jq's words for the
 // first thing wrong with it.
-fn (h: mut Heap)->unescape(bytes: []u8, from: usize, end: usize, checked: mut Checked) ?String {
+fn (h: mut Heap)->unescape(
+    bytes: []u8,
+    from: usize,
+    plain: ?usize,
+    end: usize,
+    checked: mut Checked,
+) ?String {
     let raw: String = String.over(bytes[..<end])
     let start: usize = h.bytes.len()
-    var i: usize = from
-    for {
+    var i: usize = plain ?? from
+    h.bytes->append(raw[from..<i])
+    let is_broken: bool = plain != null && bytes[i] >= 128
+    for !is_broken {
         // Escapes come in runs: a scan between two of them finds nothing.
         if bytes[i] != '\\' {
             var next: usize = i
@@ -840,10 +859,8 @@ fn (h: mut Heap)->unescape(bytes: []u8, from: usize, end: usize, checked: mut Ch
             return message
         }
     }
-    // jq repairs what is left without the escapes: a broken character can end in one.
-    h.bytes->keep_first(start)
+    // jq repairs text after undoing its escapes: a broken character can end in one.
     h.scratch->clear()
-    i = from
     for i < end {
         let next: usize = plain_end(raw, i, false)
         h.scratch->append(raw[i..<next])
@@ -853,6 +870,7 @@ fn (h: mut Heap)->unescape(bytes: []u8, from: usize, end: usize, checked: mut Ch
         }
         let message: ?String = unescape_one(mut h.scratch, raw, mut i)
         if message != null {
+            h.bytes->keep_first(start)
             return message
         }
     }

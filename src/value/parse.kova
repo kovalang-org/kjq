@@ -686,28 +686,27 @@ struct Token {
 }
 
 // Keep scanning to the unescaped quote even on error: that is where jq
-// reports it. At most a partial vector remains undecided on refill.
+// reports it. At most a partial character remains undecided on refill.
 fn (token: mut Token)->scan_string(bytes: []u8) bool {
     var i: usize = token.end
     if token.is_plain {
-        if i < bytes.len() && bytes[i] >= 128 {
-            let end: usize = plain_end(bytes, i, false)
-            i += utf8::index_of_invalid(bytes[i..<end]) ?? (end - i)
-        }
-        // A character that the end cuts is not wrong yet.
-        if i + 16 > bytes.len() {
-            let end: usize = plain_end(bytes, i, false)
-            if end == bytes.len() {
-                token.end = i
-                return false
+        let end: usize = plain_end(bytes, i, false)
+        if end == bytes.len() {
+            // Only a partial character needs another look on refill.
+            let valid: usize = utf8::index_of_invalid(bytes[i..<end]) ?? (end - i)
+            token.end = i + valid
+            if end - token.end > 3 {
+                token.is_plain = false
+                token.end = end
             }
-            token.is_plain = utf8::is_valid(bytes[i..<end])
-            i = end
+            return false
         }
-        if bytes[i] == '"' {
-            token.end = i
+        if bytes[end] == '"' {
+            token.is_plain = utf8::is_valid(bytes[i..<end])
+            token.end = end
             return true
         }
+        i = end
         token.is_plain = false
     }
     for i < bytes.len() {

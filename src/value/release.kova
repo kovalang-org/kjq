@@ -51,17 +51,18 @@ pub fn (h: mut Heap)->mark() Mark {
 ///
 /// What it leaves behind is at most twice as much as what it has to look at, and `SLACK`.
 pub fn (h: mut Heap)->release(mark: mut Mark, kept: mut []Value) {
-    if (
-        !h.is_moving()
-        && (
-            (kept.len() > 0 || h.gathered.len() > mark.gathered)
-            && h.size() < mark.size() + 2 * mark.survived + h.looked_at + h.least_garbage
-        )
-    ) {
-        return
+    let has_survivors: bool = kept.len() > 0 || h.gathered.len() > mark.gathered
+    if has_survivors && !h.is_moving() {
+        let size: usize = h.size()
+        if (
+            size < h.least_garbage
+            || size < mark.size() + 2 * mark.survived + h.looked_at + h.least_garbage
+        ) {
+            return
+        }
     }
     let base: Mark = h.base_for(mark)
-    if kept.len() > 0 || h.gathered.len() > mark.gathered {
+    if has_survivors {
         h->move_out(mut mark, base, mut kept)
     } else {
         h->forget(mark, base)
@@ -134,7 +135,8 @@ fn (h: Heap).size() usize {
 }
 
 fn (mark: Mark).size() usize {
-    return mark.cells * 16 + mark.text + mark.tables * 4
+    // These three allocations fit in the address space together.
+    return mark.cells *% 16 +% mark.text +% mark.tables *% 4
 }
 
 fn (h: mut Heap)->forget(mark: Mark, base: Mark) {

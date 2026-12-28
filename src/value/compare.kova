@@ -17,10 +17,28 @@ struct Pair {
 /// Which of the two jq sorts first: below 0 if it is `a`, 0 if they are equal; null if they are
 /// nested too deep to say.
 pub fn (h: Heap).compare(first: Value, second: Value) ?i32 {
-    if first.kind == second.kind && first.is_container() {
-        return h.compare_containers(first, second)
+    if first.kind != second.kind || !first.is_container() {
+        return h.compare_leaves(first, second)
     }
-    return h.compare_leaves(first, second)
+    if first.kind == kind::OBJECT {
+        return h.compare_containers(first, second, 0)
+    }
+    // Tuples of scalars need no traversal stack. Nested values still start
+    // one level down, as they would with the array on the stack.
+    for i in 0..<math::min(first.len(), second.len()) {
+        let a: Value = h.item(first, i)
+        let b: Value = h.item(second, i)
+        let order: ?i32
+        if a.kind == b.kind && a.is_container() {
+            order = h.compare_containers(a, b, 1)
+        } else {
+            order = h.compare_leaves(a, b)
+        }
+        if order != 0 {
+            return order
+        }
+    }
+    return compare_sizes(first.len(), second.len())
 }
 
 // Not of two arrays or two objects.
@@ -35,11 +53,14 @@ fn (h: Heap).compare_leaves(a: Value, b: Value) i32 {
     }
 }
 
-fn (h: Heap).compare_containers(first: Value, second: Value) ?i32 {
+fn (h: Heap).compare_containers(first: Value, second: Value, initial: usize) ?i32 {
     var open = List<Pair>.new()
     var a: Value = first
     var b: Value = second
     for {
+        if initial + open.len() > MAX_COMPARE_DEPTH {
+            return null
+        }
         var order: i32 = 0
         if a.kind != b.kind || !a.is_container() {
             order = h.compare_leaves(a, b)
@@ -48,6 +69,12 @@ fn (h: Heap).compare_containers(first: Value, second: Value) ?i32 {
                 Pair{ a: a, b: b, next: 0, a_order: List<u32>.new(), b_order: List<u32>.new() },
             )
         } else {
+            // jq compares arrays of object keys one level down, then the
+            // first two names another level down if both arrays have one.
+            let depth: usize = initial + open.len() + 1 + usize(u8(a.len() > 0 && b.len() > 0))
+            if depth > MAX_COMPARE_DEPTH {
+                return null
+            }
             let pair = Pair{
                 a: a,
                 b: b,
@@ -60,9 +87,6 @@ fn (h: Heap).compare_containers(first: Value, second: Value) ?i32 {
         }
         if order != 0 {
             return order
-        }
-        if open.len() > MAX_COMPARE_DEPTH {
-            return null
         }
         // The next two of the innermost pair that has more.
         for {

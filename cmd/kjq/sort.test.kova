@@ -1,0 +1,38 @@
+import std::testing
+
+test "sort keys consume one input each, from the left, even when the last key changes type" (
+    sim: testing::World,
+) {
+    try write("keys", "2 1 1 null 99", sim.io())
+    let f: String = "[7,8,9,10] | sort_by(input), input"
+    testing::expect(try main(["kjq", "-nc", f, "keys"], sim.io()) == 0)
+    testing::expect(sim.stdout() == "[10,8,9,7]\n99\n")
+}
+
+test "key errors precede comparisons and non-arrays show the complete tuple keys" (
+    sim: testing::World,
+) {
+    expect_all("""
+        [1,2,3] | try sort_by(if . == 3 then error("last") else reduce range(10002) as $i (0; [.]) end) catch . => "last"
+        {a:1,b:2} | try sort_by(.,.) catch . => "object ({\\"a\\":1,\\"b\\":2}) and array ([[1,1],[2,2]]) cannot be sorted, as they are not both arrays"
+        {a:1,b:2} | try group_by(.,.) catch . => "object ({\\"a\\":1,\\"b\\":2}) and array ([[1,1],[2,2]]) cannot be sorted, as they are not both arrays"
+        [2,0,1] | group_by(select(.>0), select(.>1)), unique_by(empty), sort_by(empty) => [[0],[1],[2]] [2] [2,0,1]
+        """, sim)
+}
+
+test "rounded ties preserve the comparison order of the original halves" (sim: testing::World) {
+    expect_all("""
+        [1.00000000000000000002,(1+0),1.00000000000000000001] | sort => [1.00000000000000000002,1,1.00000000000000000001]
+        [1.00000000000000000002,(1+0),1.00000000000000000001,2] | group_by(.) => [[1.00000000000000000001],[1.00000000000000000002,1],[2]]
+        [1.00000000000000000002,(1+0),1.00000000000000000001] + [range(253)|2] | sort | .[:3] => [1.00000000000000000001,1.00000000000000000002,1]
+        [1.00000000000000000002,(1+0),1.00000000000000000001,2] | unique_by([.]) => [1.00000000000000000001,1.00000000000000000002,2]
+        """, sim)
+}
+
+test "unique preserves shared singleton arrays when checking equality" (sim: testing::World) {
+    expect_all("""
+        [nan] as $x | [$x,$x] | unique => [[null]]
+        [[nan],[nan]] | unique => [[null],[null]]
+        [3,2,2,1] as $x | $x | unique, $x => [1,2,3] [3,2,2,1]
+        """, sim)
+}

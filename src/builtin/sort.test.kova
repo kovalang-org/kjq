@@ -1,0 +1,127 @@
+import kjq::value
+import std::testing
+
+// Sort positions so equal keys still have distinct identities.
+fn check_stability(h: mut value::Heap, keys: []value::Value) !Raised {
+    var items = List<value::Value>.new()
+    for i in 0..<keys.len() {
+        items->push(value::Value.number(f64(i)))
+    }
+    let by: value::Value = h->array(keys)
+    let all: value::Value = h->array(items)
+    let sorted: value::Value = try sort_by(mut h, all, by)
+    testing::expect(sorted.len() == keys.len())
+    for i in 1..<sorted.len() {
+        let a: usize = usize(h.number(h.item(sorted, i - 1)))
+        let b: usize = usize(h.number(h.item(sorted, i)))
+        let order: i32 = try compare(mut h, keys[a], keys[b])
+        testing::expect(order < 0 || (order == 0 && a < b))
+    }
+}
+
+test "integer keys keep input order through insertion, reversal, repair and stable digits" {
+    var h = value::Heap.new()
+    for n in [_]usize([0, 1, 2, 39, 40, 41, 255, 256, 511, 512, 513, 2048]) {
+        var keys = List<value::Value>.new()
+        for i in 0..<n {
+            keys->push(value::Value.number(f64(n - i)))
+        }
+        try check_stability(mut h, keys)
+        keys->reverse()
+        for i in 1..<n {
+            if i % 4 == 0 && i >= 32 {
+                let x: value::Value = keys[i]
+                keys[i] = keys[i - 1]
+                keys[i - 1] = x
+            }
+        }
+        try check_stability(mut h, keys)
+        for i in 0..<n {
+            keys[i] = value::Value.number(f64((i * 71) % 17) - 8.0)
+        }
+        try check_stability(mut h, keys)
+        if n > 2 {
+            keys[0] = value::Value.number(-2147483648.0)
+            keys[1] = value::Value.number(2147483647.0)
+            keys[2] = value::Value.number(-0.0)
+            try check_stability(mut h, keys)
+            keys[n - 1] = try h->read_text("1.0000000000000000000000001")
+            try check_stability(mut h, keys)
+        }
+    }
+}
+
+test "group boundaries use equality, including NaNs, signed zeros and kept digits" {
+    var h = value::Heap.new()
+    let by: value::Value = try h->read_text(
+        "[nan,0,-0,nan,9007199254740993,9007199254740992,1.00000000000000000001,1.0]",
+    )
+    let all: value::Value = try h->read_text("[0,1,2,3,4,5,6,7]")
+    let group_result: value::Value = try group_by(mut h, all, by)
+    testing::expect(json(h, group_result) == "[[0],[3],[1,2],[7],[6],[5],[4]]")
+    let unique_result: value::Value = try unique_by(mut h, all, by)
+    testing::expect(json(h, unique_result) == "[0,3,1,7,6,5,4]")
+    let min_result: value::Value = try min_by(mut h, all, by)
+    testing::expect(json(h, min_result) == "3")
+    let max_result: value::Value = try max_by(mut h, all, by)
+    testing::expect(json(h, max_result) == "4")
+}
+
+test "a string prefix is proved for every key, and never decides a tie" {
+    var h = value::Heap.new()
+    for n in [_]usize([0, 1, 7, 8, 15, 16, 63, 64, 65, 81]) {
+        let start: String = "x".repeat(n)
+        var keys = List<value::Value>.new()
+        for i in 0..<513 {
+            let a: usize = (i * 7) % 10
+            let b: usize = (i * 3) % 10
+            keys->push(h->string("${start}${a}-0123456789abc${b}${513 - i}"))
+        }
+        try check_stability(mut h, keys)
+        // Late failure of the high-nibble check, a short suffix, and a late
+        // mismatch in the shared prefix must all change the whole column.
+        keys[512] = h->string("${start}0-0123456789abcZ")
+        try check_stability(mut h, keys)
+        keys[511] = h->string("${start}0")
+        keys[510] = h->string("${start}0\u{0}")
+        keys[509] = h->string("${start}0\u{0}\u{0}")
+        try check_stability(mut h, keys)
+        keys[512] = h->string("a")
+        try check_stability(mut h, keys)
+        keys[512] = value::NULL
+        try check_stability(mut h, keys)
+    }
+}
+
+test "a singleton tuple counts for deep comparison and a failed group leaves no handles" {
+    var h = value::Heap.new()
+    let items: value::Value = try h->read_text("[0,1,2]")
+    for depth in 9_999..=10_000 {
+        let key: value::Value = nested(mut h, depth, false)
+        let tuple: value::Value = h->array([key])
+        let other: value::Value = h->array([nested(mut h, depth, false)])
+        let by: value::Value = h->array([value::EMPTY_ARRAY, tuple, other])
+        let mark: usize = h.start_array()
+        let message: String = result_of("_group_by_impl", mut h, [items, by])
+        if depth == 9_999 {
+            testing::expect(message == "[[0],[1,2]]")
+        } else {
+            testing::expect(message == "error \"Comparison too deep\"")
+        }
+        testing::expect(h.start_array() == mark)
+    }
+}
+
+test "comparison depth counts array elements and the array of object keys" {
+    var h = value::Heap.new()
+    var empty: value::Value = value::EMPTY_ARRAY
+    var object: value::Value = try h->read_text("{\"a\":1}")
+    for i in 0..=10_001 {
+        if i >= 9_998 {
+            testing::expect((h.compare(empty, empty) == null) == (i > 10_000))
+            testing::expect((h.compare(object, object) == null) == (i > 9_998))
+        }
+        empty = h->array([empty])
+        object = h->array([object])
+    }
+}

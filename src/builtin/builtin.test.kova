@@ -168,6 +168,23 @@ test "numeric key ties use digits only between two literals" {
     }
 }
 
+test "a whole key isn't a longer one with the same double" {
+    var h = value::Heap.new()
+    for text in [
+        "[1,1.00000000000000002]",
+        "[1.00000000000000002,1]",
+        "[[1.00000000000000002],[1]]",
+    ] {
+        let all: value::Value = try h->read_text(text)
+        let sorted: value::Value = try sort(mut h, all)
+        let one: value::Value = h.item(sorted, 0)
+        testing::expect(try compare(mut h, one, h.item(all, 1)) <= 0)
+        testing::expect(try compare(mut h, one, h.item(all, 0)) <= 0)
+        testing::expect((try unique(mut h, all)).len() == 2)
+        testing::expect((try group_by(mut h, all, all)).len() == 2)
+    }
+}
+
 test "a long array is sorted as a short one" {
     var h = value::Heap.new()
     let some: value::Value = try h->read_text("""

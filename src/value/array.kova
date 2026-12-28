@@ -53,15 +53,6 @@ pub fn (h: mut Heap)->close_array(run: ArrayRun) Value {
     return all
 }
 
-/// An array of the items at `places`.
-pub fn (h: mut Heap)->selection(v: Value, places: []u32) Value {
-    let run: ArrayRun = h->open_array(places.len())
-    for i in places {
-        h->append_item(h.item(v, usize(i)))
-    }
-    return h->close_array(run)
-}
-
 /// Take the single completed run after any intervening releases moved it.
 /// An empty operand may have prevented the producer from running at all.
 pub fn (h: mut Heap)->take_array(start: usize) Value {

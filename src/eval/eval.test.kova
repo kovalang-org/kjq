@@ -82,6 +82,43 @@ test "steps and their order" (sim: testing::World) {
         """, sim.io())
 }
 
+test "object members run key then value, checking the key before the next pair" (
+    sim: testing::World,
+) {
+    expect_all("""
+        {id, total: (.a*.b)} => {"id":1,"a":3,"b":4} => {"id":1,"total":12}
+        def f: if . > 0 then {a:., b:(.-1 | f)} | .b else "done" end; f => 3000 => "done"
+        {(error("key")): error("value")} => null => error: key
+        {(.): error("value"), z: error("later")} => 2 => error: value
+        [{(.): empty, z: error}], [{(empty): error}] => 2 => [] []
+        {"":1,(.):2} => "" "a" => {"":2}; {"":1,"a":2}
+        {a:1,(.):2} => "a" "b" => {"a":2}; {"a":1,"b":2}
+        {a:1,b:2,(.key):3} => {"key":"a"} => {"a":3,"b":2}
+        {a:1, ("b","a"): (2,3)} => null => {"a":1,"b":2} {"a":1,"b":3} {"a":2} {"a":3}
+        {id} => null [] 3 => {"id":null};  error: Cannot index array with string ("id");  error: Cannot index number with string ("id")
+        {a, b: (.a += [2]), c: (reduce range(10) as $i (.; .)), d: .a} => {"a":[1]} => {"a":[1],"b":{"a":[1,2]},"c":{"a":[1]},"d":[1]}
+        {a: [1], b: (try {x: [2], y: error("bad")} catch .), c: [3]} => null => {"a":[1],"b":"bad","c":[3]}
+        """, sim.io())
+}
+
+test "failed object operands leave no roots at release" (sim: testing::World) {
+    var m = Machine.new()
+    let loaded: !query::Refused = m->load("{a: [1], b: {c: error(.)}}", [], [], sim.io())
+    testing::expect(loaded.error == null)
+    let body: u32 = m.program.units[0].body
+    var mark: value::Mark = m.heap->mark()
+    let result: Value!Stop = m->one(body, 0, Value.number(1), false, sim.io())
+    testing::expect(result.error == Stop.Raised)
+    testing::expect(m.kept.len() == 0)
+    m->release(mut mark)
+}
+
+test "JSON formats escape constant keys and values just like input" (sim: testing::World) {
+    expect_all("""
+        {"plain":" ~", "a\\u007f":"é\\n"} as $o | [($o|@json), ($o|tojson)] == [tojson, @json] => {"plain":" ~","a\\u007f":"é\\n"} => true
+        """, sim.io())
+}
+
 test "key filters keep empty, compound and repeated keys in order" (sim: testing::World) {
     expect_all("""
         sort_by(select(. != 2)) => [3,1,2,1] => [2,1,1,3]

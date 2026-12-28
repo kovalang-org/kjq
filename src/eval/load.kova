@@ -63,7 +63,7 @@ fn (m: mut Machine)->prepare() {
         }
     }
     for i in m.strings.len()..<m.program.strings.len() {
-        m.strings->push(m.heap->string(m.program.strings[i]))
+        m.strings->push(m.heap->constant_string(m.program.strings[i]))
     }
     m->count_results()
     m.reads_or_prints = false

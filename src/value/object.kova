@@ -48,6 +48,13 @@ pub fn (h: Heap).member_in(v: Value, cell: usize) Value {
 /// An object from key and value in turn. Of two equal keys the first gives the place, the last the
 /// value. `pairs` is used as working space.
 pub fn (h: mut Heap)->object(pairs: mut []Value) Value {
+    // With at most one comparison there is no need to hash the keys.
+    if pairs.len() <= 4 {
+        if pairs.len() == 4 && h.is_same_text(pairs[0], pairs[2]) {
+            return h->add_run(kind::OBJECT, pairs[2..], true)
+        }
+        return h->add_run(kind::OBJECT, pairs, true)
+    }
     return h->add_members(mut pairs, true)
 }
 

@@ -224,6 +224,28 @@ test "one text" {
     }
 }
 
+test "constant strings are plain only when every JSON style can copy them" {
+    var h = Heap.new()
+    testing::expect(h->constant_string("").is_plain)
+    testing::expect(h->constant_string(" id/~").is_plain)
+    let escaped: [_]String = ["\"", "\\", "\n", "\u{0}", "\u{1f}", "\u{7f}", "é😀"]
+    for tail in escaped {
+        let s = "a long plain prefix${tail}"
+        let v: Value = h->constant_string(s)
+        testing::expect(!v.is_plain)
+        let raw: Value = h->string(s)
+        let styles: [_]Style = [COMPACT, Style{ sort_keys: true, ascii_only: true, .. }]
+        let colors: [_]String = ["0", "1", "2", "3", "4", "5", "6", "7"]
+        for style in styles {
+            var expected = ""
+            var actual = ""
+            h.write_in_colors(mut expected, raw, style, colors)
+            h.write_in_colors(mut actual, v, style, colors)
+            testing::expect(actual == expected)
+        }
+    }
+}
+
 test "styles" {
     var h = Heap.new()
     let v: Value = h->read("""{"b":[1,{}],"a":"é😀\\u007f\\u0001\\n/"}""")

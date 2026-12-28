@@ -26,7 +26,7 @@ fn (m: mut Machine)->one(
         let node: Node = m.program.nodes[usize(id)]
         match node {
             Node.Identity => return input
-            // `shape` puts the value in place of `SameKey`'s.
+            // `member_value` looks up `SameKey` once the key is known.
             Node.Null, Node.SameKey => return NULL
             Node.Empty => return Stop.None
             Node.Boolean => return Value.boolean(node.value)
@@ -315,6 +315,7 @@ fn (m: mut Machine)->compute(
     io: std::Io,
 ) Value!Stop {
     match node {
+        Node.Object => return try m->object(node.entries, frame, input, io)
         Node.Array => return try m->collect(node.body, frame, input, io)
         Node.Try => return try m->attempt(node.body, node.handler, frame, input, tracks, io)
         Node.Reduce => {
@@ -417,6 +418,44 @@ fn (m: mut Machine)->until_break(
     return result.error
 }
 
+// Unlike function arguments, members arrive in storage order. Each completed operand
+// is a root until scoped drops the whole run, including on empty or error.
+fn (m: mut Machine)->object(entries: u32, frame: u32, input: Value, io: std::Io) Value!Stop {
+    let base: usize = m.kept.len()
+    for i in 0..<m.program.list(entries).len() {
+        let id: u32 = m.program.list(entries)[i]
+        if i % 2 == 0 {
+            let key: Node = m.program.nodes[usize(id)]
+            match key {
+                Node.String => {
+                    m.kept->push(m.strings[usize(key.text)])
+                    continue
+                }
+                _ => {}
+            }
+        }
+        var v: Value = try m->one(id, frame, input.lent(), false, io)
+        if i % 2 == 1 {
+            let key: Value = m.kept[base + i - 1]
+            v = try m->member_value(id, key, input, v)
+        }
+        m.kept->push(m.heap->keep(v))
+    }
+    return m.heap->object(mut m.kept[base..])
+}
+
+// jq checks the key only after its value succeeds.
+fn (m: mut Machine)->member_value(id: u32, key: Value, input: Value, v: Value) Value!Stop {
+    match m.program.nodes[usize(id)] {
+        Node.SameKey => return try m->look(input.lent(), key, false, false)
+        _ => {}
+    }
+    if key.kind != kind::STRING {
+        return m->raise("Cannot use ${builtin::described(m.heap, key)} as object key")
+    }
+    return v
+}
+
 // Evaluates each operand, then `combine` makes the result of them.
 fn (m: mut Machine)->with_operands(
     node: Node,
@@ -462,19 +501,11 @@ fn (m: mut Machine)->shape(
 ) Value!Stop {
     match node {
         Node.Object => {
-            // The key is only looked at when its value is there.
             if step % 2 == 0 {
                 return v
             }
-            let item: Node = m.program.nodes[usize(m.program.list(node.entries)[step])]
-            match item {
-                Node.SameKey => return try m->look(input.lent(), before, false, false)
-                _ => {}
-            }
-            if before.kind != kind::STRING {
-                return m->raise("Cannot use ${builtin::described(m.heap, before)} as object key")
-            }
-            return v
+            let id: u32 = m.program.list(node.entries)[step]
+            return try m->member_value(id, before, input, v)
         }
         Node.Interpolation => return try m->write_as(node.format, v)
         _ => return v

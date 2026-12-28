@@ -6,6 +6,11 @@ pub fn (h: mut Heap)->string(s: String) Value {
     return h->add_text(kind::STRING, false, s)
 }
 
+/// Check once whether even ASCII-only JSON can copy the contents verbatim.
+pub fn (h: mut Heap)->constant_string(s: String) Value {
+    return h->add_text(kind::STRING, plain_end(s.bytes(), 0, true) == s.len(), s)
+}
+
 /// `a` with `b` after it. Building a text piece by piece this way takes linear time.
 pub fn (h: mut Heap)->join_strings(a: Value, b: Value) Value {
     if b.size == 0 {

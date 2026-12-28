@@ -48,7 +48,9 @@ fn (h: Heap).check(v: Value) {
                 is_gone = h.cells[usize(v.at) - 1].kind != v.kind
             }
         }
-        STRING_KIND, NUMBER_KIND => is_gone = h.bytes[usize(v.at) + usize(v.size) - 1] == GONE_BYTE
+        STRING_KIND, NUMBER_KIND, SPAN => {
+            is_gone = h.bytes[usize(v.at) + usize(v.size) - 1] == GONE_BYTE
+        }
         _ => is_gone = true
     }
     if is_gone {

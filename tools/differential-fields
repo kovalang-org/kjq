@@ -59,6 +59,9 @@ def case(seed):
     query = pick([a, f'{a} | {b}', f'{a}, {b}', f'[{a} | {b}]', f'{{a, id, x: {a}, y: {b}}}',
                   f'select({a} > 0) | {b}', f'select({a} == {b}) | {{id, x: {c}}}',
                   f'if {a} then {b} else {c} end', f'.[]? | select({a}) | {b}', f'{{a, b: {b}}}'])
+    query = pick([query, '.', f'., {a}', f'[{a}, .]', f'{{record: ., field: {a}}}',
+                  f'select({a} > 0)', f'if {a} then . else {b} end', f'{a} | [., .]',
+                  '.[]', '[.] | .[0]', f'[., {a}] | .[]', f'{{x: ., y: {a}}} | .x', query])
     data = obj(3) if r.randrange(4) else value(3)
     if r.randrange(3) == 0:
         text = pick(BYTES) + pick([b'', b'', b'x', pick(BYTES)])
@@ -75,6 +78,13 @@ def case(seed):
         # diagnostic that depends on how far the reader looked ahead.
         data = b'{"record":' + data + b'}'
         query = f'.record | ({query})'
+    if r.randrange(4) == 0:
+        atom = pick(ATOMS + [b'-0', b'0.0000001', b'0.00', b'1.20', b'1E+2', b'1e2', b'007',
+                             br'"\/"', br'"\n\t\r\b\f"', br'"\u007f"', b'"\x7f"'])
+        pair = b'"id":' + atom
+        data = b'{' + pair + b',"a":[' + data + b'],"b":{"k":true}' + pick([
+            b'', b'', b'', b',"id":null', br',"\u0069d":false']) + b'}'
+        query = pick(['.', 'select(.id)', '.id, .', '[., .a]', '{id, a, root: .}', '.a[]'])
     # Vary line numbers without depending on how far past a result either
     # CLI reads ahead for runtime diagnostics. Parse positions use every byte.
     data = b'\n' * r.randrange(3) + data
@@ -94,22 +104,28 @@ def case(seed):
 
 
 def compare(group):
-    first, end, program = group
+    first, end, program, built = group
     counts = collections.Counter()
     for seed in range(first, end):
         query, parts = case(seed)
-        args = ['-ce', query]
+        args = [random.Random(seed).choice(['-ce'] * 10 + ['-cre', '-cje', '-cSe', '-cae', '-cCe', '-e']), query]
         want = subprocess.run([oracle.JQ, *args], input=b''.join(parts), capture_output=True, env=oracle.ENVIRONMENT, close_fds=False)
         # SOCK_SEQPACKET preserves boundaries, unlike a pipe. Limit the
         # number of sends so all packets fit before the reader starts.
-        reader, writer = socket.socketpair(type=socket.SOCK_SEQPACKET)
-        with reader, writer:
-            writer.setblocking(False)
-            for part in [*parts[:64], b''.join(parts[64:])]:
-                if part:
-                    writer.sendall(part)
-            writer.shutdown(socket.SHUT_WR)
-            got = subprocess.run([program, *args], stdin=reader, capture_output=True, env=oracle.ENVIRONMENT, close_fds=False)
+        def run(binary):
+            reader, writer = socket.socketpair(type=socket.SOCK_SEQPACKET)
+            with reader, writer:
+                writer.setblocking(False)
+                for part in [*parts[:64], b''.join(parts[64:])]:
+                    if part:
+                        writer.sendall(part)
+                writer.shutdown(socket.SHUT_WR)
+                return subprocess.run([binary, *args], stdin=reader, capture_output=True, env=oracle.ENVIRONMENT, close_fds=False)
+        got = run(program)
+        if built:
+            full = run(built)
+            if (full.returncode, full.stdout, full.stderr) != (got.returncode, got.stdout, got.stderr):
+                return seed, query, parts, full, got
         if (want.returncode < 0 or want.returncode != got.returncode or want.stdout != got.stdout
                 or want.stderr != got.stderr):
             return seed, query, parts, want, got
@@ -120,17 +136,18 @@ def compare(group):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('program', nargs='?', default=str(oracle.KJQ))
+    p.add_argument('--built', help='also compare to a kjq build without spans, with identical cuts')
     p.add_argument('--seed', type=int, default=0)
     p.add_argument('--count', type=int, default=200000)
     p.add_argument('--jobs', type=int, default=2)
     args = p.parse_args()
     end = args.seed + args.count
-    groups = ((i, min(i + 500, end), args.program) for i in range(args.seed, end, 500))
+    groups = ((i, min(i + 500, end), args.program, args.built) for i in range(args.seed, end, 500))
     counts = collections.Counter()
     with multiprocessing.Pool(args.jobs, oracle.start_worker) as pool:
         for result in pool.imap(compare, groups):
             if not isinstance(result, collections.Counter):
-                sys.exit(f'difference (seed, filter, pieces, jq, program): {result}')
+                sys.exit(f'difference (seed, filter, pieces, reference, program): {result}')
             counts += result
             if counts.total() % 10000 == 0:
                 print(counts.total(), flush=True)

@@ -42,7 +42,8 @@ pub struct Value {
     is_lent: bool,
     // An array whose items are some of another array's, a shared one: it has no header of its own.
     is_part: bool,
-    // Bytes of text, items, or cells of an object: two for a member. A number without a text has 0.
+    // Bytes of text, items, or cells of an object: two for a member. An odd
+    // object run starts with its compact span. A number without a text has 0.
     size: u32,
     // Where the text or the items start in the heap; the bits of a number without a text.
     at: u64,

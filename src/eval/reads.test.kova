@@ -75,3 +75,38 @@ test "bounded reads preserve keys, positions and iteration order" (sim: testing:
         == "{\"b\":{\"x\":1},\"a\":{}}",
     )
 }
+
+test "a compact result and a built result agree through constructors and overlapping reads" (
+    sim: testing::World,
+) {
+    let io: std::Io = sim.io()
+    let input: String = "{\"id\":42,\"a\":{\"b\":[1,2]},\"c\":[{},[]]}"
+    for f in [
+        ".",
+        "select(.id > 1)",
+        "[., .id, {record: .}]",
+        "{id, a, list: [.c[]]}",
+        "[.a, .a.b, .a.b[]]",
+        ".a | (., .b)",
+        ".a, (.a == {})",
+        "[., .[]]",
+        "[., .a] | .[1].b",
+        "{record: .} | .record.id",
+        "if .id then .a else .c end",
+        "[., input_line_number, $__loc__]",
+    ] {
+        var m = Machine.new()
+        m.output.style = value::COMPACT
+        let loaded: !query::Refused = m->load(f, [], [], io)
+        testing::expect(loaded.error == null)
+        m.inputs = Inputs.over("${input}                ")
+        m->project_inputs()
+        let v: ?Value!value::JsonError = m.inputs.reader->next(mut m.heap)
+        testing::expect(v.error == null && v != null)
+        if v.error == null && v != null {
+            let ended: !Stop = m->start(v, Machine.print, io)
+            testing::expect(ended.error == null)
+            testing::expect(m.output.text.replace_all("\n", " ").trim() == run(f, input, io))
+        }
+    }
+}

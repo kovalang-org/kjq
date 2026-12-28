@@ -261,7 +261,7 @@ fn (to: mut Survivors)->take(h: mut Heap, v: Value) Value {
         }
         return v
     }
-    if v.kind == kind::STRING || v.kind == kind::NUMBER {
+    if v.kind == kind::STRING || v.kind == kind::NUMBER || v.kind == SPAN {
         h.check(v)
         return to->take_text(h.bytes, v)
     }

@@ -11,7 +11,12 @@ enum Unbounded implements std::Error {
 /// input (even `.x | input`), so abandon the entire plan on failure.
 pub fn (m: mut Machine)->project_inputs() {
     var plan = Plan{ .. }
-    let root: u32!Unbounded = plan->reads(m.program, m.program.units[0].body, value::WHOLE, 0)
+    let style: value::Style = m.output.style
+    var need: u32 = value::WHOLE
+    if style.is_compact && !style.sort_keys && !style.ascii_only && m.output.colors.len() == 0 {
+        need = value::WRITE
+    }
+    let root: u32!Unbounded = plan->reads(m.program, m.program.units[0].body, need, 0)
     if root.error == null && root != value::WHOLE {
         m.inputs.reader->project(own plan.edges, root)
     }
@@ -35,8 +40,9 @@ fn (p: mut Plan)->both(a: u32, b: u32) u32 {
     if a == value::NONE || a == b {
         return b
     }
-    var result: u32 = a
-    var i: u32 = b
+    let output: u32 = (a | b) & value::OUTPUT
+    var result: u32 = a & ~value::OUTPUT
+    var i: u32 = b & ~value::OUTPUT
     for i != value::NONE {
         if p.edges.len() >= 256 {
             return value::WHOLE
@@ -46,7 +52,16 @@ fn (p: mut Plan)->both(a: u32, b: u32) u32 {
         edge.next = result
         result = p->add(own edge)
     }
-    return result
+    return result | output
+}
+
+// Constructors can carry opaque items only straight to the writer. If
+// anything inspects the result, all its items must be ordinary values.
+fn items_need(need: u32) u32 {
+    if need == value::WRITE {
+        return need
+    }
+    return value::WHOLE
 }
 
 fn (p: mut Plan)->reads(q: query::Program, id: u32, need: u32, depth: usize) u32!Unbounded {
@@ -102,7 +117,7 @@ fn (p: mut Plan)->reads(q: query::Program, id: u32, need: u32, depth: usize) u32
             let b: u32 = try p->reads(q, node.right, value::WHOLE, d)
             return p->both(a, b)
         }
-        Node.Array => return try p->reads(q, node.body, value::WHOLE, d)
+        Node.Array => return try p->reads(q, node.body, items_need(need), d)
         Node.Comma => {
             var all: u32 = value::NONE
             for f in q.list(node.items) {
@@ -124,7 +139,7 @@ fn (p: mut Plan)->reads(q: query::Program, id: u32, need: u32, depth: usize) u32
                     Node.String => {}
                     _ => return Unbounded.ReadsAll
                 }
-                let part: u32 = try p->reads(q, f, value::WHOLE, d)
+                let part: u32 = try p->reads(q, f, items_need(need), d)
                 all = p->both(all, part)
             }
             return all

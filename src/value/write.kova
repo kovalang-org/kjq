@@ -56,6 +56,7 @@ pub fn (h: Heap).write_in_colors(out: mut String, value: Value, style: Style, co
             out->append("<skipped: too deep>")
         } else {
             match v.kind {
+                SPAN => out->append(text_in(h.bytes, v))
                 NULL_KIND => out->append("null")
                 FALSE_KIND => out->append("false")
                 TRUE_KIND => out->append("true")
@@ -72,6 +73,10 @@ pub fn (h: Heap).write_in_colors(out: mut String, value: Value, style: Style, co
                 STRING_KIND => h.write_string(mut out, v, style)
                 _ => {
                     let is_object: bool = v.kind == kind::OBJECT
+                    if is_object && (v.size & 1) != 0 {
+                        v = h.cells[usize(v.at)]
+                        continue
+                    }
                     if is_object {
                         out->append("{")
                     } else {
@@ -224,13 +229,13 @@ fn (h: Heap).write_number(out: mut String, v: Value) {
 
 fn (h: Heap).write_string(out: mut String, v: Value, style: Style) {
     let s: String = text_in(h.bytes, v)
-    out->append("\"")
+    out->push('"')
     if v.is_plain && !style.ascii_only {
         out->append(s)
     } else {
         write_escaped(mut out, s, style.ascii_only)
     }
-    out->append("\"")
+    out->push('"')
 }
 
 fn write_escaped(out: mut String, s: String, ascii_only: bool) {

@@ -1,0 +1,215 @@
+import kjq::kind
+import std::utf8
+
+// OUTPUT adds a write to a list of reads. WRITE alone inspects nothing.
+pub const OUTPUT: u32 = 1 << 31
+pub const WRITE: u32 = OUTPUT | NONE
+
+// Only the compact writer can receive one of these. Like other text it
+// lives in heap bytes; unlike a string it already includes its delimiters.
+const SPAN: u8 = 7
+
+fn (p: Parser).span(s: []u8, at: mut usize, shift: usize, h: mut Heap, read: u32) ?Value {
+    var names: u64 = 0
+    if read != NONE {
+        let edge: Read = p.edges[usize(read - 2)]
+        // No iteration (it clears ascii_only), no array indexing here.
+        if s[at] != '{' || !edge.ascii_only {
+            return null
+        }
+        names = edge.names
+    }
+    // If there are lookups too, make an immutable object run. Its first
+    // cell gives the writer the entire text; find sees the pairs after it.
+    let first: usize = h.cells.len()
+    if read != NONE {
+        h.cells->push(EMPTY_OBJECT)
+        h.cells->push(NULL)
+    }
+    let end: usize = compact_end(s, at, 32, names, shift, mut h)
+    if end == 0 || end - at > usize(u32.MAX) || h.cells.len() - first > LINEAR + 1 {
+        return null
+    }
+    let text: Value = text_value(SPAN, at +% shift, end - at)
+    at.* = end
+    if read == NONE {
+        return text
+    }
+    h.cells[first + 1] = text
+    var v: Value = EMPTY_OBJECT
+    v.size = u32(h.cells.len() - first - 1)
+    h.cells[first] = v
+    v.at = u64(first + 1)
+    return v
+}
+
+// A strict subset of the compact writer's language. A possible duplicate,
+// any different spelling or a short read sends the entire attempt back to
+// the parser. Like container, only append cells; the caller can undo that.
+fn compact_end(s: []u8, start: usize, left: usize, names: u64, shift: usize, h: mut Heap) usize {
+    let object: bool = s[start] == '{'
+    let closer: u8 = closing_for(u64(u8(object)))
+    var i: usize = start +% 1
+    if i >= s.len() || left == 0 {
+        return 0
+    }
+    if s[i] == closer {
+        return i +% 1
+    }
+    // Bounded both in bytes per level and in work per key.
+    var seen = [128]u32.filled(0)
+    let least: u8x16 = u8x16.filled(32)
+    let count: u8x16 = u8x16.filled(95)
+    let quote: u8x16 = u8x16.filled('"')
+    let slash: u8x16 = u8x16.filled('\\')
+    for {
+        var keep = false
+        if object {
+            if i +% 20 > s.len() || s[i] != '"' {
+                return 0
+            }
+            let key: usize = i +% 1
+            let b: u8x16 = u8x16.load(s[key..<(key +% 16)])
+            let stop: mask8x16 = (b -% least >= count) | (b == quote) | (b == slash)
+            var end: usize = key +% (stop.first() ?? 16)
+            if s[end] != '"' {
+                end = quote_at(s, end, false, least, count, quote, slash)
+                if end == 0 || end +% 1 >= s.len() {
+                    return 0
+                }
+            }
+            if s[end +% 1] != ':' {
+                return 0
+            }
+            // Hash up to eight bytes. Equal keys always give the same
+            // nonzero tag. A clash or a full probe window costs a fallback.
+            let n: usize = end -% key
+            let word: u64 = u64.from_little_endian(s[key..<(key +% 8)])
+            var prefix: u64 = word
+            if n < 8 {
+                prefix &= (u64(1) << u64(n *% 8)) -% 1
+            }
+            let hash: u64 = (prefix +% u64(n)) *% 0x9e3779b97f4a7c15
+            let tag: u32 = u32(hash >> 32) | 1
+            var slot: usize = usize(hash >> 57)
+            var probes: usize = 0
+            for seen[slot] != 0 {
+                if seen[slot] == tag || probes >= 8 {
+                    return 0
+                }
+                probes +%= 1
+                slot = (slot +% 1) & 127
+            }
+            seen[slot] = tag
+            if (names & key_bit(s[key], n)) != 0 {
+                keep = true
+                h.cells->push(text_value(kind::STRING, key +% shift, n))
+            }
+            i = end +% 2
+        }
+        // A whole vector after the first byte, and one more for a quote.
+        if i +% 17 >= s.len() {
+            return 0
+        }
+        let from: usize = i
+        let c: u8 = s[i]
+        if c == '"' {
+            let b: u8x16 = u8x16.load(s[(i +% 1)..<(i +% 17)])
+            let stop: mask8x16 = (b -% least >= count) | (b == quote) | (b == slash)
+            i +%= 1 +% (stop.first() ?? 16)
+            if s[i] != '"' {
+                i = compact_quote(s, i, !keep)
+                if i == 0 {
+                    return 0
+                }
+            }
+            i +%= 1
+        } else if c -% '1' < 9 {
+            // No leading zero. The separator check rejects longer runs,
+            // exponents and empty fractions. Trailing zeroes stay.
+            let digits: u8x16 = u8x16.load(s[i..<(i +% 16)])
+            i +%= (digits -% u8x16.filled('0') >= u8x16.filled(10)).first() ?? 16
+            if s[i] == '.' {
+                i +%= 1
+                if i +% 16 > s.len() || s[i] -% '0' >= 10 {
+                    return 0
+                }
+                let more: u8x16 = u8x16.load(s[i..<(i +% 16)])
+                i +%= (more -% u8x16.filled('0') >= u8x16.filled(10)).first() ?? 16
+            }
+        } else if c == '{' || c == '[' {
+            if keep {
+                return 0
+            }
+            i = compact_end(s, i, left - 1, 0, shift, mut h)
+            if i == 0 {
+                return 0
+            }
+        } else {
+            i = other_end(s, i)
+            if i == 0 {
+                return 0
+            }
+        }
+        if keep {
+            match c {
+                '"' => h.cells->push(text_value(kind::STRING, from +% 1 +% shift, i -% from -% 2))
+                't' => h.cells->push(TRUE)
+                'f' => h.cells->push(FALSE)
+                'n' => h.cells->push(NULL)
+                _ => h.cells->push(text_value(kind::NUMBER, from +% shift, i -% from))
+            }
+        }
+        if i >= s.len() {
+            return 0
+        }
+        if s[i] == closer {
+            return i +% 1
+        }
+        if s[i] != ',' {
+            return 0
+        }
+        i +%= 1
+    }
+}
+
+// Only an unobserved string can keep its JSON escapes. A non-ASCII
+// sequence must be valid: the regular parser would otherwise repair it.
+fn compact_quote(s: []u8, start: usize, escaped: bool) usize {
+    var i: usize = start
+    for i +% 16 <= s.len() {
+        let b: u8x16 = u8x16.load(s[i..<(i +% 16)])
+        let stop: mask8x16 = (
+            (b -% u8x16.filled(32) >= u8x16.filled(95))
+            | (b == u8x16.filled('"'))
+            | (b == u8x16.filled('\\'))
+        )
+        let hit: ?usize = stop.first()
+        if hit == null {
+            i +%= 16
+            continue
+        }
+        i +%= hit
+        if s[i] == '"' {
+            return i
+        }
+        if s[i] == '\\' && escaped && i +% 1 < s.len() {
+            match s[i +% 1] {
+                '"', '\\', 'n', 't', 'b', 'r', 'f' => {
+                    i +%= 2
+                    continue
+                }
+                _ => {}
+            }
+        }
+        if s[i] >= 128 {
+            let c: ?utf8::Decoded = utf8::get(s, i)
+            if c != null && c.code_point != utf8::REPLACEMENT_CHARACTER {
+                i +%= c.encoded_length
+                continue
+            }
+        }
+        return 0
+    }
+    return 0
+}

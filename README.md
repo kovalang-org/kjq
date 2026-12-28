@@ -1,6 +1,6 @@
 # kjq
 
-**jq in pure Kova, 7.4x faster than jq on 38 public benchmarks, with a C ABI.**
+**jq in pure Kova, 13x faster than jq on 38 public benchmarks, with a C ABI.**
 
 Filters JSON with the jq language, and passes all 879 cases in jq's `.test` files. The command reads one value at a time by default, so a file of JSON records needn't fit in memory. From C, compile a filter once and reuse it.
 
@@ -98,7 +98,7 @@ fn main(io: std::Io) u8 {
 
 ## Benchmarks
 
-kjq 0.2.0 with Kova 0.3.0, 27 December 2026. Median of three measurements on an AMD Ryzen 5 8600G running Linux. Wall time with 4 CPUs allowed for builds and 1 CPU for runs. To run them yourself, use [`bench/build_vs_run`](https://github.com/kovalang-org/kova/tree/main/bench/build_vs_run) in the Kova repository.
+kjq 0.2.1 with Kova 0.3.2 on 28 December 2026, the others on 27 December. Median of three measurements on an AMD Ryzen 5 8600G running Linux. Wall time with 4 CPUs allowed for builds and 1 CPU for runs. To run them yourself, use [`bench/build_vs_run`](https://github.com/kovalang-org/kova/tree/main/bench/build_vs_run) in the Kova repository.
 
 <p align="center">
 <picture>
@@ -113,15 +113,15 @@ Run time is the geometric mean across the 38 benchmarks published by the authors
 
 | Program | Language | Build wall time | Run wall time[^wrong] | Compile memory | Correct / 38 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **kjq** | Kova | **0.185 s** (1×) | **0.0496 s** (1×) | 146 MB (1×) | 38 |
-| [jaq](https://github.com/01mf02/jaq) | Rust | 23.7 s (128×) | 0.174 s (3.51×) | 431 MB (2.94×) | 38 |
-| [bjq](https://github.com/anomalyco/blood/tree/v0.0.19/apps/bjq) | Blood | 16.1 s (87.1×) | ≥ 0.180 s (3.62×) | 669 MB (4.57×) | 32 |
-| [jq](https://github.com/jqlang/jq) | C | 12.2 s (65.8×) | 0.369 s (7.44×) | **96 MB** (0.658×) | 37 |
-| [gojq](https://github.com/itchyny/gojq) | Go | 1.06 s (5.73×) | ≥ 0.372 s (7.5×) | 217 MB (1.49×) | 37 |
+| **kjq** | Kova | **0.233 s** (1×) | **0.0285 s** (1×) | 137 MB (1×) | 38 |
+| [jaq](https://github.com/01mf02/jaq) | Rust | 23.7 s (102×) | 0.174 s (6.11×) | 431 MB (3.14×) | 38 |
+| [bjq](https://github.com/anomalyco/blood/tree/v0.0.19/apps/bjq) | Blood | 16.1 s (69.1×) | ≥ 0.180 s (6.31×) | 669 MB (4.87×) | 32 |
+| [jq](https://github.com/jqlang/jq) | C | 12.2 s (52.2×) | 0.369 s (13×) | **96 MB** (0.701×) | 37 |
+| [gojq](https://github.com/itchyny/gojq) | Go | 1.06 s (4.55×) | ≥ 0.372 s (13.1×) | 217 MB (1.58×) | 37 |
 
 Lower is better; in brackets, how many times kjq's. Compile time is a clean release build, and compile memory the peak of its largest process. jq's `configure` step isn't counted.
 
-[^wrong]: A wrong answer costs at least as much wall time as the slowest correct answer for that test, so skipping hard tests doesn't help. If we only count the 31 tests everyone gets right, kjq is still the fastest: 2.7× faster than bjq and 7.2× faster than jq.
+[^wrong]: A wrong answer costs at least as much wall time as the slowest correct answer for that test, so skipping hard tests doesn't help. If we only count the 31 tests everyone gets right, kjq is still the fastest: 5.0× faster than bjq and 14× faster than jq.
 
 <details>
 <summary>Wall time of each of the 38 benchmarks, in milliseconds</summary>
@@ -130,44 +130,44 @@ The names starting with `zq` and `blood` are queries on JSON files. The others a
 
 | Test | kjq | jaq | bjq | jq | gojq |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `empty` | **154** | 557 | 248 | 629 | 610 |
-| `bf-fib` | **80** | 330 | 364 | 571 | 331 |
-| `defs` | **17** | 28 | 34 | failed | 414 |
-| `upto` | **2** | 5 | failed | 351 | 123 |
-| `reduce-update` | **4** | 8 | 178 | 750 | 569 |
-| `reverse` | **13** | 27 | 82 | 365 | 188 |
-| `sort` | 93 | **82** | 176 | 410 | 347 |
-| `group-by` | **147** | 217 | 461 | 1,480 | 826 |
-| `min-max` | **21** | 119 | 111 | 181 | 193 |
-| `add` | **102** | 335 | 408 | 414 | 393 |
-| `kv` | **33** | 76 | 54 | 102 | 103 |
-| `kv-update` | **40** | 97 | 64 | 287 | 227 |
-| `kv-entries` | **68** | 372 | 122 | 622 | 543 |
-| `ex-implode` | **87** | 450 | failed | 632 | 389 |
-| `reduce` | **181** | 510 | >120,000 | 482 | >120,000 |
-| `try-catch` | **68** | 195 | 191 | 180 | 233 |
-| `repeat` | **62** | 142 | failed | 440 | 375 |
-| `from` | **73** | 236 | failed | 479 | 369 |
-| `last` | **14** | 20 | 31 | 91 | 87 |
-| `pyramid` | 313 | 244 | failed | **236** | 374 |
-| `tree-contains` | 105 | **62** | 5,664 | 479 | 152 |
+| `empty` | **119** | 557 | 248 | 629 | 610 |
+| `bf-fib` | **53** | 330 | 364 | 571 | 331 |
+| `defs` | **15** | 28 | 34 | failed | 414 |
+| `upto` | **1** | 5 | failed | 351 | 123 |
+| `reduce-update` | **3** | 8 | 178 | 750 | 569 |
+| `reverse` | **2** | 27 | 82 | 365 | 188 |
+| `sort` | **13** | 82 | 176 | 410 | 347 |
+| `group-by` | **23** | 217 | 461 | 1,480 | 826 |
+| `min-max` | **5** | 119 | 111 | 181 | 193 |
+| `add` | **66** | 335 | 408 | 414 | 393 |
+| `kv` | **23** | 76 | 54 | 102 | 103 |
+| `kv-update` | **32** | 97 | 64 | 287 | 227 |
+| `kv-entries` | **52** | 372 | 122 | 622 | 543 |
+| `ex-implode` | **79** | 450 | failed | 632 | 389 |
+| `reduce` | **116** | 510 | >120,000 | 482 | >120,000 |
+| `try-catch` | **45** | 195 | 191 | 180 | 233 |
+| `repeat` | **53** | 142 | failed | 440 | 375 |
+| `from` | **59** | 236 | failed | 479 | 369 |
+| `last` | **9** | 20 | 31 | 91 | 87 |
+| `pyramid` | 306 | 244 | failed | **236** | 374 |
+| `tree-contains` | 85 | **62** | 5,664 | 479 | 152 |
 | `tree-flatten` | **2** | 508 | 69 | 192 | 9 |
-| `tree-update` | **124** | 293 | 441 | 577 | 508 |
-| `tree-paths` | **60** | 108 | 382 | 198 | 377 |
-| `to-fromjson` | **6** | 42 | 9 | 239 | 35 |
-| `ack` | **83** | 396 | 340 | 323 | 350 |
-| `range-prop` | **53** | 253 | 111 | 157 | 126 |
-| `cumsum` | **61** | 187 | 230 | 202 | 344 |
-| `cumsum-xy` | **88** | 286 | 320 | 294 | 477 |
-| `str-slice` | 95 | 103 | 196 | 416 | **86** |
-| `zq-tiny` | **31** | 111 | 49 | 127 | 128 |
-| `zq-id` | 147 | 1,284 | **82** | 1,002 | 3,089 |
-| `zq-complex` | **564** | 6,152 | 992 | 2,628 | 4,370 |
-| `zq-select` | 203 | 1,402 | **88** | 1,106 | 2,731 |
-| `zq-select-wide` | 150 | 789 | **78** | 1,244 | 1,738 |
-| `blood-levels` | 20 | 182 | **18** | 158 | 434 |
-| `blood-select` | 30 | 229 | **19** | 192 | 394 |
-| `blood-array` | 35 | 203 | **17** | 277 | 421 |
+| `tree-update` | **108** | 293 | 441 | 577 | 508 |
+| `tree-paths` | **49** | 108 | 382 | 198 | 377 |
+| `to-fromjson` | **4** | 42 | 9 | 239 | 35 |
+| `ack` | **73** | 396 | 340 | 323 | 350 |
+| `range-prop` | **44** | 253 | 111 | 157 | 126 |
+| `cumsum` | **42** | 187 | 230 | 202 | 344 |
+| `cumsum-xy` | **71** | 286 | 320 | 294 | 477 |
+| `str-slice` | **9** | 103 | 196 | 416 | 86 |
+| `zq-tiny` | **29** | 111 | 49 | 127 | 128 |
+| `zq-id` | **62** | 1,284 | 82 | 1,002 | 3,089 |
+| `zq-complex` | **376** | 6,152 | 992 | 2,628 | 4,370 |
+| `zq-select` | **72** | 1,402 | 88 | 1,106 | 2,731 |
+| `zq-select-wide` | **65** | 789 | 78 | 1,244 | 1,738 |
+| `blood-levels` | **11** | 182 | 18 | 158 | 434 |
+| `blood-select` | **12** | 229 | 19 | 192 | 394 |
+| `blood-array` | **15** | 203 | 17 | 277 | 421 |
 
 </details>
 

@@ -469,3 +469,12 @@ test "text just past what is checked at once is checked too" (sim: testing::Worl
         )
     }
 }
+
+test "an escaped quote at every place of a block, cut everywhere" (sim: testing::World) {
+    for n in 0..<34 {
+        let text: String = "\"\\n${"a".repeat(n)}\\\"\\\\\"\n\"\\\\\"\n"
+        for piece in 1..=text.len() {
+            testing::expect(try read_stream(text, piece, sim) == text)
+        }
+    }
+}

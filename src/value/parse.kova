@@ -764,6 +764,30 @@ fn (token: mut Token)->scan_string(bytes: []u8) bool {
         }
         token.is_plain = bytes[i] == '"'
     }
+    // Escapes come in runs, so go over all of a block's at once.
+    for i + 16 <= bytes.len() {
+        let block: u8x16 = u8x16.load(bytes[i..<(i + 16)])
+        var next: usize = i + 16
+        var hits: u32 = u32(
+            ((block == u8x16.filled('"')) | (block == u8x16.filled('\\'))).to_bits()
+        )
+        for hits != 0 {
+            let n: usize = math::trailing_zeros(hits)
+            if bytes[i + n] == '"' {
+                token.end = i + n
+                return true
+            }
+            if n == 15 {
+                if i + 16 == bytes.len() {
+                    token.end = i + 15
+                    return false
+                }
+                next += 1
+            }
+            hits &= ~(u32(3) << u32(n))
+        }
+        i = next
+    }
     for i < bytes.len() {
         i = plain_end(bytes, i, false)
         if i == bytes.len() {

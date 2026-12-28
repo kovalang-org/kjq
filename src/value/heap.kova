@@ -127,6 +127,9 @@ fn (h: mut Heap)->add_run(kind: u8, items: []Value, may_be_lent: bool) Value {
         return v
     }
     v.size = u32(items.len())
+    // Reserve as in open_run: keep the header and its items in one growth step,
+    // with room for the next header too.
+    h.cells->reserve(items.len() + 2)
     h.cells->push(v)
     v.at = u64(h.cells.len())
     if may_be_lent {

@@ -35,6 +35,8 @@ struct Stream {
     pending: ?Value = null,
     // Whether `[path]` comes next, for a container whose last leaf has just been given.
     is_closing: bool = false,
+    // jq checks for another read between the leaf and its pending [path].
+    was_pending: bool = false,
     // The path of the last event, good until the heap forgets something. Where containers end their
     // paths are its first steps, one less each time.
     given: Value = NULL,
@@ -58,6 +60,7 @@ fn (s: Stream).path_value(h: mut Heap) Value {
 }
 
 fn (s: mut Stream)->event(h: mut Heap, leaf: Value) Value {
+    s.was_pending = false
     s.given = s.path_value(mut h)
     s.releases = h.releases
     return h->array([s.given.lent(), leaf])
@@ -73,6 +76,7 @@ fn (p: mut Parser)->close_event(h: mut Heap) Value {
         s.releases = h.releases
     }
     let event: Value = h->array([s.given.lent()])
+    s.was_pending = s.is_closing
     s.is_closing = false
     p->leave_stream()
     return event

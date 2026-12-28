@@ -28,6 +28,58 @@ fn write(file: String, text: String, io: std::Io) !std::IoError {
     try writer->write(text, io)
 }
 
+test "a runtime error at every split of the last line" (sim: testing::World) {
+    let text: String = "{\"a\":1,\"unused\":12}  \n"
+    for split in 0..=text.len() {
+        try write("data", "${" ".repeat(65536 - split)}${text}", sim.io())
+        for filter in [_]String([".a.b", ".a | error"]) {
+            let before: usize = sim.stderr().len()
+            testing::expect(try main(["kjq", "-ce", filter, "data"], sim.io()) == 5)
+            testing::expect(sim.stderr()[before..].starts_with("jq: error (at data:1)"))
+        }
+    }
+}
+
+test "a member not selected crosses a read" (sim: testing::World) {
+    let data: String = "{\"a\":1,\"unused\":\"${"x".repeat(65536)}\"}\n{\"a\":2}\n"
+    try write("data", data, sim.io())
+    let filter: String = "[.a,input_line_number]"
+    testing::expect(try main(["kjq", "-c", filter, "data"], sim.io()) == 0)
+    testing::expect(sim.stdout() == "[1,1]\n[2,2]\n")
+}
+
+test "line numbers follow jq reads, not file buffer boundaries" (sim: testing::World) {
+    let data: String = "${" ".repeat(65534)}[]\n${" ".repeat(4089)}[]\n"
+    // A literal needs the following byte. jq also finishes a split UTF-8 character.
+    let literal: String = "${" ".repeat(4087)}true\n"
+    let wide: String = "\"${"x".repeat(4089)}é${"x".repeat(4089)}\"\n"
+    try write("data", "${data}${literal}${wide}", sim.io())
+    testing::expect(try main(["kjq", "input_line_number", "data"], sim.io()) == 0)
+    testing::expect(sim.stdout() == "1\n1\n3\n4\n")
+}
+
+test "a pending stream close can fall in the next read" (sim: testing::World) {
+    try write("data", "\u{FEFF}${" ".repeat(4085)}[1]\n", sim.io())
+    testing::expect(try main(["kjq", "--stream", "input_line_number", "data"], sim.io()) == 0)
+    testing::expect(sim.stdout() == "0\n1\n")
+}
+
+test "looking for a line feed keeps the next value and stops at the file end" (
+    sim: testing::World,
+) {
+    try write("first", "${" ".repeat(65534)}[] {}\n[]", sim.io())
+    try write("last", "\n[]\n", sim.io())
+    let args: [_]String = ["kjq", "-c", "[input_filename,input_line_number,.]", "first", "last"]
+    testing::expect(try main(args, sim.io()) == 0)
+    testing::expect(sim.stdout() == """
+        ["first",1,[]]
+        ["first",1,{}]
+        ["first",1,[]]
+        ["last",2,[]]
+
+        """)
+}
+
 test "every way to the environment" (sim: testing::World) {
     let io: std::Io = sim.io()
     sim.set_env("A", "b")

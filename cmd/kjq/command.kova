@@ -255,6 +255,6 @@ fn (command: mut Command)->run_one(input: value::Value, io: std::Io) u8 {
     } else {
         kind = " (not a string)"
     }
-    stderr::print("jq: error (at ${m->place()})${kind}: ${m.shown(m.raised)}\n", io)
+    stderr::print("jq: error (at ${m->place(io)})${kind}: ${m.shown(m.raised)}\n", io)
     return FAILED
 }

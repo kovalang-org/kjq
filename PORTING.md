@@ -11,8 +11,8 @@ kjq behaves as jq 1.8.2 built with glibc does, `LC_ALL=C`. What differs on purpo
 ## Input
 
 - After "Malformed BOM" the input ends. jq gives that error again at every `input`.
-- After an error the rest of the line is skipped. In a line over 64 KiB jq skips only the piece it has read, and goes on in the middle of the line.
-- In a line that long an error of the filter still names the line; jq names the one before.
+- After a parse error kjq skips the rest of the line. jq skips only the rest of its read, so it can resume in the middle of a long line.
+- On a pipe, socket or terminal, a complete JSON value needn't wait for another write. If the LF that jq would count in the same 4,091-byte read hasn't reached kjq's buffer, `input_line_number` and filter errors give one less (possibly 0). With no such LF, both count only the preceding lines. On regular files kjq reads ahead when the number is needed.
 - With `--seq --stream`, a number or literal at the top that a record cuts short is given; jq reports it as truncated. A string there is reported as truncated; jq calls it an invalid literal.
 
 ## Command line

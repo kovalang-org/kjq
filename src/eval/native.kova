@@ -64,7 +64,7 @@ fn (m: mut Machine)->call_native(
             }
             return m.heap->string(m.inputs.name)
         }
-        INPUT_LINE_NUMBER => return Value.number(f64(m.inputs->lines_read()))
+        INPUT_LINE_NUMBER => return Value.number(f64(m.inputs->lines_read(io)))
         NOW => {
             let now: std::Timestamp = time::now(io)
             return Value.number(f64(now.unix_seconds()) + f64(now.subsecond() / 1us) / 1e6)

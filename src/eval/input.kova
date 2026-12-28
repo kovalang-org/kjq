@@ -35,19 +35,24 @@ pub fn Inputs.over(json: String) Inputs {
 }
 
 /// Where in the input it is, for messages.
-pub fn (m: mut Machine)->place() String {
+pub fn (m: mut Machine)->place(io: std::Io) String {
     if m.inputs.next_file == 0 {
         return "<unknown>"
     }
     let name: String = m.inputs.name.clone() ?? "<unknown>"
-    return "${name}:${m.inputs->lines_read()}"
+    return "${name}:${m.inputs->lines_read(io)}"
 }
 
-fn (inputs: mut Inputs)->lines_read() usize {
+fn (inputs: mut Inputs)->lines_read(io: std::Io) usize {
     if inputs.is_raw {
         return inputs.lines
     }
-    return inputs.reader->lines_read() - inputs.lines
+    let lines: usize!std::IoError = inputs.reader->lines_read(mut inputs.file, io)
+    if lines.error != null {
+        inputs->after_read(false, lines.error, io)
+        return inputs.reader.lines_counted() - inputs.lines
+    }
+    return lines - inputs.lines
 }
 
 /// The next input, or null at the end. After an error it can be called again.
@@ -134,7 +139,7 @@ fn (inputs: mut Inputs)->open_next(io: std::Io) bool {
             continue
         }
         if !inputs.is_raw {
-            inputs.lines = inputs.reader->lines_read()
+            inputs.lines = inputs.reader->start_file()
         }
         inputs.file = own file
     }

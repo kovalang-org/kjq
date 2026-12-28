@@ -1,6 +1,8 @@
 import kjq::kind
 import kjq::text
 import std
+import std::fs
+import std::math
 
 /// Reads the values of a stream, however they are cut into pieces. Its buffer grows to the longest
 /// token, not to the longest value.
@@ -26,6 +28,8 @@ pub struct Reader {
     line: usize,
     column: usize,
     counted: usize,
+    // Limit of jq’s current fgets, relative to the buffer.
+    read_end: usize,
     // Whether the stream is a JSON text sequence (RFC 7464): each value comes after a `RECORD`.
     is_sequence: bool,
     // Whether an error in a stream is given as an event, with the path to it.
@@ -33,6 +37,9 @@ pub struct Reader {
     // In a stream: the path to the last error.
     error_path: Value,
 }
+
+// Of 4096 bytes jq saves four for UTF-8 and one for the terminating NUL.
+const JQ_READ: usize = 4091
 
 const RECORD: u8 = 0x1E
 
@@ -68,6 +75,7 @@ fn Reader.with(buffer: own List<u8>, end: usize) Reader {
         line: 1,
         column: 0,
         counted: 0,
+        read_end: JQ_READ,
         is_sequence: false,
         gives_errors: false,
         error_path: EMPTY_ARRAY,
@@ -305,6 +313,7 @@ fn reserve_cells(cells: mut List<Value>) {
 fn (r: mut Reader)->make_room() {
     r->count(r.at)
     if r.at > 0 {
+        r.read_end -= r.at
         r.previous = r.buffer[r.at - 1]
         let left: usize = r.end - r.at
         for i in 0..<left {
@@ -339,6 +348,7 @@ fn (r: mut Reader)->skip_line() {
         r.is_skipping = r.buffer[r.at] != '\n'
         r.at += 1
     }
+    r.read_end = r.at + JQ_READ
     r.skipped += usize(!r.is_skipping)
     r.counted = r.at
 }
@@ -352,6 +362,10 @@ fn (r: mut Reader)->count(to: usize) {
     } else {
         r.line += count_lines(read)
         r.column = read.len() - last - 1
+        r.read_end = to - r.column + JQ_READ
+    }
+    for r.read_end < to {
+        r.read_end += JQ_READ + utf8_tail(r.buffer[..<r.read_end])
     }
     r.counted = to
 }
@@ -370,14 +384,78 @@ fn count_lines(read: []u8) usize {
     return lines
 }
 
-/// How many lines have been read, as jq counts: all of the line the last value ended in.
-pub fn (r: mut Reader)->lines_read() usize {
+// jq finishes a character split by fgets before starting the next read.
+fn utf8_tail(bytes: []u8) usize {
+    for seen in 1..=math::min(3, bytes.len()) {
+        match bytes[bytes.len() - seen] {
+            0x80..=0xBF => continue
+            0xC2..=0xDF => return 2 - math::min(2, seen)
+            0xE0..=0xEF => return 3 - seen
+            0xF0..=0xF4 => return 4 - seen
+            _ => return 0
+        }
+    }
+    return 0
+}
+
+/// Starts a new file, even in the middle of a token. Returns the lines before it.
+pub fn (r: mut Reader)->start_file() usize {
     r->count(r.at)
-    let lines: usize = r.line - 1 + r.skipped
+    r.read_end = r.end + JQ_READ
+    return r.lines_counted()
+}
+
+pub fn (r: Reader).lines_counted() usize {
+    return r.line - 1 + r.skipped
+}
+
+/// jq counts the LF in the read that yielded the value, not just the bytes parsed.
+pub fn (r: mut Reader)->lines_read(file: mut ?fs::FileReader, io: std::Io) usize!std::IoError {
+    r->count(r.at)
+    let lines: usize = r.lines_counted()
     if r.column == 0 {
         return lines
     }
-    return lines + usize(r.buffer[r.at..<r.end].index_of('\n') != null)
+    var left: usize = r.read_end - r.at
+    // A literal needs the next byte to end it. A comma ends a stream event itself.
+    if left == 0 {
+        match r.before(r.at) {
+            ']', '}' => {
+                if !r.parser.stream.was_pending {
+                    return lines
+                }
+                left = JQ_READ
+            }
+            '"', ',' => return lines
+            _ => left = JQ_READ
+        }
+    }
+    let end: usize = math::min(r.end, r.at + left)
+    if r.buffer[r.at..<end].index_of('\n') != null {
+        return lines + 1
+    }
+    if end - r.at == left || file == null || r.is_ended {
+        return lines
+    }
+    // Never wait for a writer. Some virtual files also look regular but report size zero.
+    let info: fs::Stat!std::IoError = file.stat(io)
+    if info.error != null || info.kind != fs::Kind.File || info.size == 0 {
+        return lines
+    }
+    // Keep the bytes for the parser, but don't consume another whole buffer on a shared fd.
+    r->make_room()
+    for r.end < left {
+        let got: ?[]u8 = try file->read(mut r.buffer[r.end..<left], io)
+        if got == null {
+            file.* = null
+            break
+        }
+        r.end += got.len()
+        if got.index_of('\n') != null {
+            return lines + 1
+        }
+    }
+    return lines
 }
 
 /// All values that `s` holds, in an array.

@@ -107,6 +107,12 @@ test "what jq's tests refuse" {
         "{",
         "jq: error: syntax error, unexpected end of file at <top-level>, line 1, column 1:\n    {\n    ^",
     )
+    for ending in ["\n", "\r\n"] {
+        expect_refused(
+            ". | # comment${ending} ",
+            "jq: error: syntax error, unexpected end of file at <top-level>, line 2, column 1:\n     \n    ^",
+        )
+    }
     expect_refused(
         "}",
         "jq: error: syntax error, unexpected INVALID_CHARACTER, expecting end of file at <top-level>, line 1, column 1:\n    }\n    ^",

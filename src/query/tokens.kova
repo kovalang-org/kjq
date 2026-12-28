@@ -241,6 +241,14 @@ fn (parser: mut Parser)->skip_space() {
                     }
                 }
             }
+            // The line ending belongs to the comment, not to the next run of spaces.
+            if at < source.len() {
+                last = at
+                if source[at - 1] == '\r' {
+                    last -= 1
+                }
+                at += 1
+            }
         } else if is_space(source[at]) {
             last = at
             at += 1

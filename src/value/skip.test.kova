@@ -86,6 +86,19 @@ test "a key probe may stop before the closing quote or before a spaced colon" (
     }
 }
 
+test "projected strings can cross a UTF-8 window or end it with a bad byte" (sim: testing::World) {
+    for n in 4091..=4095 {
+        let first: String = "{\"id\":\"é${"a".repeat(n)}😀\"}"
+        let s: String = "${first}{\"id\":\"\xC3x\"}                "
+        let want: String = "${first}\n{\"id\":\"�x\"}\n"
+        for piece in [first.len() - 3, first.len() + 1, s.len()] {
+            var r = Reader.new()
+            r->project(List<Read>.from([Read{ key: "id", child: WHOLE, .. }]), 2)
+            testing::expect(try r->read_with(s, piece, sim) == want)
+        }
+    }
+}
+
 test "a repeated or escaped key still wins" (sim: testing::World) {
     for key in ["id", "\\u0069d"] {
         let s: String = "{\"id\":1,\"other\":2,\"${key}\":3}                "

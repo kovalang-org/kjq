@@ -186,7 +186,9 @@ fn quote_at(
     slash: u8x16,
 ) usize {
     var i: usize = from
-    for i +% 16 <= s.len() {
+    // Callers need at least 17 bytes for a value or 20 for a key.
+    let last: usize = s.len() -% 16
+    for i <= last {
         let b: u8x16 = u8x16.load(s[i..<(i +% 16)])
         let stop: mask8x16
         if discard {
@@ -686,11 +688,14 @@ fn (p: mut Parser)->container<W: Walk>(
                 // first high byte is ordinary in a discarded string.
                 if child == NONE {
                     i = quote_at(s, i +% 1, true, least, count, quote, slash)
+                    if i == 0 {
+                        return null
+                    }
                 } else {
-                    i = quote_at(s, i +% 1, false, least, count, quote, slash)
-                }
-                if i == 0 {
-                    return null
+                    i = p.checked->string_end(s, i +% 1)
+                    if i == s.len() || s[i] != '"' {
+                        return null
+                    }
                 }
                 i +%= 1
             } else if c -% '1' < 9 {

@@ -115,10 +115,12 @@ fn (m: Machine).count_of(node: Node) Count {
             if gives_many(node.id) {
                 return Count.Many
             }
-            if node.id == FIRST || node.id == LAST || node.id == SUB || node.id == GSUB {
-                return Count.One
+            match node.id {
+                FIRST, LAST, SUB, GSUB, SORT_BY, GROUP_BY, UNIQUE_BY, MIN_BY, MAX_BY => {
+                    return Count.One
+                }
+                _ => return least(m.counts, m.program.list(node.arguments))
             }
-            return least(m.counts, m.program.list(node.arguments))
         }
         _ => return Count.One
     }

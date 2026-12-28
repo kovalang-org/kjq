@@ -123,11 +123,57 @@ fn (m: mut Machine)->call_native(
             )
         }
         STRPTIME => result = m.clock->parse_time(mut m.heap, input, argument, m.is_embedded, io)
-        SORT_BY => result = builtin::sort_by(mut m.heap, input, argument)
-        GROUP_BY => result = builtin::group_by(mut m.heap, input, argument)
-        UNIQUE_BY => result = builtin::unique_by(mut m.heap, input, argument)
-        MIN_BY => result = builtin::min_by(mut m.heap, input, argument)
-        MAX_BY => result = builtin::max_by(mut m.heap, input, argument)
+        _ => panic("unknown built-in")
+    }
+    if result.error != null {
+        return m->fail(result.error)
+    }
+    return result
+}
+
+// As map([f]), but one scalar key per item sorts just as well without the singleton arrays.
+fn (m: mut Machine)->order_by(id: u32, f: u32, frame: u32, input: Value, io: std::Io) Value!Stop {
+    if !input.is_container() {
+        return m->fail(builtin::not_iterable(mut m.heap, input))
+    }
+    let start: usize = m.heap.start_array()
+    var mark: value::Mark = m.heap->mark()
+    // Keep the full keys for an object's error message.
+    let single: bool = input.kind == kind::ARRAY && m.is_single(f, frame)
+    var wrapped = false
+    for i in 0..<input.len() {
+        let item: Value = m.child(input, i)
+        let key: Value!Stop
+        if single {
+            key = m->one(f, frame, item, false, io)
+        } else {
+            key = m->collect(f, frame, item, io)
+        }
+        if key.error == Stop.None {
+            wrapped = true
+            m.heap->gather(value::EMPTY_ARRAY)
+        } else if key.error != null {
+            m.heap->drop_gathered(start)
+            return key.error
+        } else if single && key.is_container() {
+            wrapped = true
+            m.heap->gather(m.heap->array([key]))
+        } else {
+            m.heap->gather(key)
+        }
+        m.heap->release(mut mark, mut m.kept)
+    }
+    if wrapped {
+        m.heap->wrap_scalars(start)
+    }
+    let keys: Value = m.heap->gathered_array(start)
+    let result: Value!builtin::Raised
+    match id {
+        SORT_BY => result = builtin::sort_by(mut m.heap, input, keys)
+        GROUP_BY => result = builtin::group_by(mut m.heap, input, keys)
+        UNIQUE_BY => result = builtin::unique_by(mut m.heap, input, keys)
+        MIN_BY => result = builtin::min_by(mut m.heap, input, keys)
+        MAX_BY => result = builtin::max_by(mut m.heap, input, keys)
         _ => panic("unknown built-in")
     }
     if result.error != null {

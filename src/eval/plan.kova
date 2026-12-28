@@ -108,11 +108,11 @@ fn native(name: String) ?u32 {
         "first/1" => return FIRST
         "last/1" => return LAST
         "limit/2" => return LIMIT
-        "_sort_by_impl/1" => return SORT_BY
-        "_group_by_impl/1" => return GROUP_BY
-        "_unique_by_impl/1" => return UNIQUE_BY
-        "_min_by_impl/1" => return MIN_BY
-        "_max_by_impl/1" => return MAX_BY
+        "sort_by/1" => return SORT_BY
+        "group_by/1" => return GROUP_BY
+        "unique_by/1" => return UNIQUE_BY
+        "min_by/1" => return MIN_BY
+        "max_by/1" => return MAX_BY
         _ => return null
     }
 }

@@ -30,6 +30,11 @@ fn (m: mut Machine)->one(
                 return try m->look(input, key, tracks, leaf.optional)
             }
         }
+        Node.Negate => {
+            if leaf.of == query::IDENTITY {
+                return try m->negate(input)
+            }
+        }
         _ => {}
     }
     if stack::is_low() {
@@ -223,6 +228,10 @@ fn (m: mut Machine)->compute(
         Node.Builtin => {
             let arguments: u32 = node.arguments
             match node.id {
+                SORT_BY, GROUP_BY, UNIQUE_BY, MIN_BY, MAX_BY => {
+                    let key: u32 = m.program.list(arguments)[0]
+                    return try m->order_by(node.id, key, frame, input, io)
+                }
                 PATH => return try m->path_of(m.program.list(arguments)[0], frame, input, io)
                 FIRST => return try m->first(m.program.list(arguments)[0], frame, input, tracks, io)
                 LAST => return try m->last(m.program.list(arguments)[0], frame, input, io)
@@ -523,14 +532,18 @@ fn (m: mut Machine)->combine(
         }
         Node.Negate => {
             let of: Value = m.kept[base]
-            let result: Value!builtin::Raised = builtin::negate(mut m.heap, of)
-            if result.error != null {
-                return m->fail(result.error)
-            }
-            return result
+            return try m->negate(of)
         }
         _ => panic("nothing to combine")
     }
+}
+
+fn (m: mut Machine)->negate(v: Value) Value!Stop {
+    let result: Value!builtin::Raised = builtin::negate(mut m.heap, v)
+    if result.error != null {
+        return m->fail(result.error)
+    }
+    return result
 }
 
 fn (m: mut Machine)->fail(cause: builtin::Raised) Stop {

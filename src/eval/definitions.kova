@@ -6,11 +6,6 @@ fn definition(name: String) ?String {
             return "def _strindices($i): if type != \"string\" then error(\"\\(type) (\\(tojson)) cannot be searched, as it is not a string\") elif ($i|type) != \"string\" then error(\"\\($i|type) (\\($i|tojson)) is not a string\") else indices($i) end;"
         }
         "halt_error/0" => return "def halt_error: halt_error(5);"
-        "sort_by/1" => return "def sort_by(f): _sort_by_impl(map([f]));"
-        "group_by/1" => return "def group_by(f): _group_by_impl(map([f]));"
-        "unique_by/1" => return "def unique_by(f): _unique_by_impl(map([f]));"
-        "max_by/1" => return "def max_by(f): _max_by_impl(map([f]));"
-        "min_by/1" => return "def min_by(f): _min_by_impl(map([f]));"
         "add/1" => return "def add(f): reduce f as $x (null; . + $x);"
         "del/1" => return "def del(f): delpaths([path(f)]);"
         "map_values/1" => return "def map_values(f): .[] |= f;"

@@ -47,6 +47,16 @@ pub fn (h: mut Heap)->gather(item: Value) {
     h.gathered->push(h->keep(item))
 }
 
+/// When not all sort keys were single scalars, put those that were in arrays too.
+pub fn (h: mut Heap)->wrap_scalars(start: usize) {
+    for i in start..<h.gathered.len() {
+        let item: Value = h.gathered[i]
+        if !item.is_container() {
+            h.gathered[i] = h->array([item])
+        }
+    }
+}
+
 pub fn (h: mut Heap)->gathered_array(start: usize) Value {
     let count: usize = h.gathered.len() - start
     if count == 0 {

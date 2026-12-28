@@ -82,6 +82,22 @@ test "steps and their order" (sim: testing::World) {
         """, sim.io())
 }
 
+test "key filters keep empty, compound and repeated keys in order" (sim: testing::World) {
+    expect_all("""
+        sort_by(select(. != 2)) => [3,1,2,1] => [2,1,1,3]
+        sort_by(.) => [1,[],null,{},[1],0] => [null,0,1,[],[1],{}]
+        sort_by(.%2, -.) => [3,1,2,1] => [2,3,1,1]
+        [range(300)] | sort_by(-.) | .[:3] => null => [299,298,297]
+        [range(300)] | sort_by(if . > 297 then -298 else -. end) | .[:3] => null => [298,299,297]
+        def ordered(f): sort_by(f); ordered(., -.) => [3,1,2] => [1,2,3]
+        def sort_by(f): [f]; sort_by(., 0) => 1 => [1,0]
+        try sort_by(., error(.)) catch . => [3,1,2] => 3
+        group_by(.), unique_by(.), min_by(.), max_by(.) => [3,1,2,1] => [[1,1],[2],[3]] [1,2,3] 1 3
+        [0, (try sort_by(if .==1 then error("x") else . end) catch .), 2] => [3,1,2] => [0,"x",2]
+        try group_by(.) catch . => {"k":1} => "object ({\\"k\\":1}) and array ([[1]]) cannot be sorted, as they are not both arrays"
+        """, sim.io())
+}
+
 test "variables and patterns" (sim: testing::World) {
     expect_all("""
         . as [$a, {b: $b, $c}] | [$a, $b, $c] => [1,{"b":2,"c":3}] => [1,2,3]

@@ -165,17 +165,22 @@ fn (entry: Entry).byte(i: usize) usize {
 fn by_prefix(entries: own List<Entry>) List<Entry> {
     var from: List<Entry> = own entries
     let first: Entry = from[0]
+    // A descending run must be strict: reversing equal prefixes could put ties out of order.
+    let descending: bool = from[1].is_before(first)
+    var end: usize = 2
+    for end < from.len() && from[end].is_before(from[end - 1]) == descending {
+        end += 1
+    }
+    if end == from.len() {
+        if descending {
+            from->reverse()
+        }
+        return from
+    }
     var differing = Entry{ prefix: 0, place: 0, kind: 0, is_exact: true }
-    var last: Entry = first
-    var is_sorted = true
-    for entry in from {
+    for entry in from[1..] {
         differing.prefix |= entry.prefix ^ first.prefix
         differing.kind |= entry.kind ^ first.kind
-        is_sorted = is_sorted && !entry.is_before(last)
-        last = entry
-    }
-    if is_sorted {
-        return from
     }
     var to = List<Entry>.filled(from.len(), first)
     for i in 0..<9 {
@@ -276,7 +281,7 @@ fn sort(h: mut value::Heap, v: value::Value) value::Value!Raised {
     return try sort_by(mut h, v, v)
 }
 
-/// `sort_by(f)`, where `by` is `map([f])`; so in the next four.
+/// `by` is `map([f])`, or `map(f)` for one scalar per item; so in the next four.
 pub fn sort_by(h: mut value::Heap, v: value::Value, by: value::Value) value::Value!Raised {
     try check_sortable(mut h, v, by)
     let keys: Keys = Keys.new(h, by)

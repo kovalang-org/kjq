@@ -2,8 +2,8 @@ import kjq::kind
 import std::testing
 import std::utf8
 
-// Check the representation as well as the bytes. A fallback should not
-// let every test pass if we stop recognizing compact containers.
+// Check the representation as well as the bytes. A fallback should not let every test pass if we
+// stop recognizing compact containers.
 test "a checked span is retained and moved as text" {
     let s: String = "{\"id\":-0,\"items\":[1.20,true,false,null,{},[],\"é\\t\\\\\\\"\"]}"
     for read in [WRITE, OUTPUT | 2] {

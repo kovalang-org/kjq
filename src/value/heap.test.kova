@@ -330,8 +330,8 @@ fn larger(a: usize, b: usize) usize {
     return a
 }
 
-// Changes random values, some lent and some given up, and checks after each step that the result
-// is that of the same change to a fresh copy and that no other value has changed.
+// Changes random values, some lent and some given up, and checks after each step that the result is
+// that of the same change to a fresh copy and that no other value has changed.
 test "no change shows anywhere else, and release moves values whole" {
     var rng = random::PredictableGenerator.new(7)
     for _ in 0..<30 {

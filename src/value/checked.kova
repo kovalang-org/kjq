@@ -7,7 +7,8 @@ import kjq::kind
 // and nothing that was released is used again. What stood in the old place is marked as gone, so
 // the next use of a value that still points there panics.
 
-// `tools/kova` makes this true in what it builds for development and tests. False, it costs nothing.
+// `tools/kova` makes this true in what it builds for development and tests. False, it costs
+// nothing.
 const CHECKED: bool = false
 
 /// Whether this is a development build, which checks each use of a value.

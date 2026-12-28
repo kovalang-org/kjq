@@ -5,8 +5,8 @@ import kjq::value
 import std
 import std::stack
 
-// Fast entry for a subtree known not to recurse. Its children share that proof.
-// Check before unbounded descent; calls and scopes check at their own entry.
+// Fast entry for a subtree known not to recurse. Its children share that proof. Check before
+// unbounded descent; calls and scopes check at their own entry.
 fn (m: mut Machine)->one(
     first: u32,
     first_frame: u32,
@@ -67,8 +67,8 @@ fn (m: mut Machine)->one(
                 return try m->negate(v)
             }
             Node.Binary => {
-                // jq runs the right side first. Keep it before giving the left ownership
-                // of the input: even a field can point back into a container it changes.
+                // jq runs the right side first. Keep it before giving the left ownership of the
+                // input: even a field can point back into a container it changes.
                 let rhs: Node = m.program.nodes[usize(node.right)]
                 let held: Value
                 match rhs {
@@ -241,8 +241,8 @@ fn (m: mut Machine)->bind_one(node: Node, frame: u32, input: Value, io: std::Io)
     }
 }
 
-// Inside a call, leave only scoped and follow on the stack across another call.
-// Going through one as well would keep all its operand temporaries at every level.
+// Inside a call, leave only scoped and follow on the stack across another call. Going through one
+// as well would keep all its operand temporaries at every level.
 fn (m: mut Machine)->descend(
     node: u32,
     frame: u32,
@@ -333,8 +333,8 @@ fn (m: mut Machine)->follow(
             Node.And => return try m->logical(node.left, node.right, false, frame, input, io)
             Node.Or => return try m->logical(node.left, node.right, true, frame, input, io)
             Node.Binary => {
-                // As in one, keep the right before the left. Only a recursive
-                // operand needs to leave this loop on the stack.
+                // As in one, keep the right before the left. Only a recursive operand needs to
+                // leave this loop on the stack.
                 if m.heights[usize(id)] != RECURSIVE {
                     return try m->one(id, frame, input, tracks, io)
                 }
@@ -475,8 +475,8 @@ fn (m: mut Machine)->until_break(
     return result.error
 }
 
-// Unlike function arguments, members arrive in storage order. Each completed operand
-// is a root until scoped drops the whole run, including on empty or error.
+// Unlike function arguments, members arrive in storage order. Each completed operand is a root
+// until scoped drops the whole run, including on empty or error.
 fn (m: mut Machine)->object(entries: u32, frame: u32, input: Value, io: std::Io) Value!Stop {
     let base: usize = m.kept.len()
     for i in 0..<m.program.list(entries).len() {
@@ -547,8 +547,8 @@ fn (m: mut Machine)->with_operands(
     return try m->combine(node, base, input, tracks, io)
 }
 
-// What `combine` takes for the result `v` of the operand `step`; `before` is that of the one before.
-// All that can fail for one operand has to, as in jq, before the next is evaluated.
+// What `combine` takes for the result `v` of the operand `step`; `before` is that of the one
+// before. All that can fail for one operand has to, as in jq, before the next is evaluated.
 fn (m: mut Machine)->shape(
     node: Node,
     step: usize,
@@ -814,8 +814,8 @@ fn (m: mut Machine)->look(v: Value, key: Value, tracks: bool, optional: bool) Va
 }
 
 fn (m: mut Machine)->operate(operator: query::Operator, a: Value, b: Value) Value!Stop {
-    // Comparisons use f64 unless both numbers carry digits. Leave division to its
-    // built-in without converting a literal twice.
+    // Comparisons use f64 unless both numbers carry digits. Leave division to its built-in without
+    // converting a literal twice.
     match operator {
         query::Operator.Divide => {}
         query::Operator.Modulo => {

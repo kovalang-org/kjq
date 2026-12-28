@@ -1,8 +1,8 @@
 import kjq::text
 import kjq::kind
 
-// Reads are lists of edges. 0 wants everything, 1 nothing, n >= 2
-// the list starting at edges[n - 2]. Neither key nor index means `.[]`.
+// Reads are lists of edges. 0 wants everything, 1 nothing, n >= 2 the list starting at edges[n -
+// 2]. Neither key nor index means `.[]`.
 pub const WHOLE: u32 = 0
 pub const NONE: u32 = 1
 
@@ -16,11 +16,10 @@ pub struct Read {
     pub next: u32 = NONE,
 }
 
-/// Before reading ordinary JSON. Only the paths in `edges` may be used afterwards.
-/// The first edge has index 2. Each next/child is an earlier index, WHOLE
-/// (child only), or NONE. An edge with neither key nor index reads every child.
-/// OUTPUT on root or child also needs its compact JSON. Use that flag only
-/// for results going straight to an unsorted, uncoloured compact writer.
+/// Before reading ordinary JSON. Only the paths in `edges` may be used afterwards. The first edge
+/// has index 2. Each next/child is an earlier index, WHOLE (child only), or NONE. An edge with
+/// neither key nor index reads every child. OUTPUT on root or child also needs its compact JSON.
+/// Use that flag only for results going straight to an unsorted, uncoloured compact writer.
 pub fn (r: mut Reader)->project(edges: own List<Read>, root: u32) {
     // Lists point backwards. The mask rejects misses but cannot identify a slot.
     for i in 0..<edges.len() {
@@ -59,8 +58,8 @@ pub fn (r: mut Reader)->project(edges: own List<Read>, root: u32) {
     }
 }
 
-// A bucket with one short key can compare the whole name in one word.
-// Longer names and collisions use the ordinary exact search of the row.
+// A bucket with one short key can compare the whole name in one word. Longer names and collisions
+// use the ordinary exact search of the row.
 struct Candidate {
     cell: usize = 0,
     size: usize = 0,
@@ -68,9 +67,9 @@ struct Candidate {
     mask: u64 = 0,
 }
 
-/// For a consumer that finishes each record before taking another.
-/// Bind before the run mark, on the heap used for all reads. Only named
-/// reads can see the row: missing and explicit null are equivalent there.
+/// For a consumer that finishes each record before taking another. Bind before the run mark, on the
+/// heap used for all reads. Only named reads can see the row: missing and explicit null are
+/// equivalent there.
 pub fn (r: mut Reader)->bind_fields(h: mut Heap, names: []String) {
     let p: mut Parser = mut r.parser
     if (p.root & OUTPUT) != 0 || p.root <= NONE {
@@ -97,8 +96,8 @@ pub fn (r: mut Reader)->bind_fields(h: mut Heap, names: []String) {
             pairs->push(NULL)
         }
     }
-    // The ordinary constructor folds duplicate spellings. All program
-    // string IDs for the same name get the same position below.
+    // The ordinary constructor folds duplicate spellings. All program string IDs for the same name
+    // get the same position below.
     p.row = h->object(mut pairs).lent()
     p.candidates = List<Candidate>.filled(64, Candidate{ .. })
     var cell: usize = usize(p.row.at)
@@ -128,8 +127,8 @@ pub fn (r: mut Reader)->bind_fields(h: mut Heap, names: []String) {
     r.direct = p.edges[usize(p.root - 2)].names
 }
 
-/// Only for a named lookup on an object. The row has a unique, nonzero
-/// cell address below the run mark. Other objects use ordinary lookup.
+/// Only for a named lookup on an object. The row has a unique, nonzero cell address below the run
+/// mark. Other objects use ordinary lookup.
 pub fn (h: Heap).field(r: Reader, input: Value, names: []String, name: u32) Value {
     let cell: ?usize
     if input.at == r.parser.row.at && input.at != 0 {
@@ -173,9 +172,8 @@ fn (p: Parser).wanted(read: u32, name: String, item: bool, index: usize) u32 {
     return found
 }
 
-// No UTF-8 check is needed in discarded strings: jq replaces malformed
-// bytes only after finding the quote. Keep controls and escapes checked.
-// Zero means fall back, including at the end of a piece.
+// No UTF-8 check is needed in discarded strings: jq replaces malformed bytes only after finding the
+// quote. Keep controls and escapes checked. Zero means fall back, including at the end of a piece.
 fn quote_at(
     s: []u8,
     from: usize,
@@ -203,8 +201,8 @@ fn quote_at(
             if s[i] == '"' {
                 return i
             }
-            // No decoding needed for an unused string. Unicode escapes
-            // (including surrogate pairs) still go to the normal parser.
+            // No decoding needed for an unused string. Unicode escapes (including surrogate pairs)
+            // still go to the normal parser.
             if discard && s[i] == '\\' && i + 1 < s.len() {
                 match s[i + 1] {
                     '"', '\\', '/', 'n', 't', 'b', 'r', 'f' => {
@@ -221,8 +219,8 @@ fn quote_at(
     return 0
 }
 
-// Only an unescaped key with a non-ASCII byte is known not to match
-// an ASCII name: UTF-8 repair cannot turn it into ASCII.
+// Only an unescaped key with a non-ASCII byte is known not to match an ASCII name: UTF-8 repair
+// cannot turn it into ASCII.
 fn foreign_end(s: []u8, from: usize) usize {
     var high = false
     for i in from..<s.len() {
@@ -281,8 +279,8 @@ fn long_end(s: []u8, at: usize) usize {
     return i
 }
 
-// After repeated misses, try less often. The first miss (often a piece
-// boundary) costs no skipped attempts. Only the choice of parser changes.
+// After repeated misses, try less often. The first miss (often a piece boundary) costs no skipped
+// attempts. Only the choice of parser changes.
 fn (p: mut Parser)->miss() {
     p.pause = p.delay
     if p.delay < 1023 {
@@ -294,9 +292,9 @@ pub fn (r: Reader).is_projected() bool {
     return r.parser.root != WHOLE
 }
 
-/// A run of records may share one bounded copy of the unread bytes. Keep
-/// it until end_piece, including while reporting a failed evaluation.
-/// Don't recopy the tail after a miss, even if the next record succeeds.
+/// A run of records may share one bounded copy of the unread bytes. Keep it until end_piece,
+/// including while reporting a failed evaluation. Don't recopy the tail after a miss, even if the
+/// next record succeeds.
 pub fn (r: mut Reader)->begin_piece(h: mut Heap, mark: Mark) Mark {
     if r.parser.row.at == 0 || r.parser.copied || r.end - r.at > BUFFER_SIZE {
         return mark
@@ -314,9 +312,9 @@ pub fn (r: mut Reader)->end_piece(h: mut Heap, mark: Mark) {
     }
 }
 
-/// After a complete input, take another from this piece without a refill.
-/// Only projected programs can run between steps: they cannot read ahead.
-/// On null, resume with next, which owns partial tokens and diagnostics.
+/// After a complete input, take another from this piece without a refill. Only projected programs
+/// can run between steps: they cannot read ahead. On null, resume with next, which owns partial
+/// tokens and diagnostics.
 pub fn (r: mut Reader)->more(h: mut Heap) ?Value {
     if r.parser.root == WHOLE || r.parser.pause != 0 {
         return null
@@ -329,8 +327,8 @@ pub fn (r: mut Reader)->more(h: mut Heap) ?Value {
     return v
 }
 
-// At top level there is no pending container state. Never consume a
-// byte on failure: the ordinary parser owns errors and partial tokens.
+// At top level there is no pending container state. Never consume a byte on failure: the ordinary
+// parser owns errors and partial tokens.
 fn (r: mut Reader)->projected(h: mut Heap) ?Value {
     if r.at == r.end || r.end -% r.at > BUFFER_SIZE {
         return null
@@ -367,8 +365,8 @@ fn (p: Parser).child_read() u32 {
         return NONE
     }
     if p.place == Place.Item {
-        // A single iteration edge gives every position the same demand.
-        // NONE still needs a placeholder for the number of results.
+        // A single iteration edge gives every position the same demand. NONE still needs a
+        // placeholder for the number of results.
         let edge: Read = p.edges[usize(p.read - 2)]
         if edge.next == NONE && edge.index == null && edge.key == null && edge.child != NONE {
             return edge.child
@@ -381,8 +379,8 @@ fn (p: Parser).child_read() u32 {
     return WHOLE
 }
 
-// Called only after child_read found no demand at this position. An
-// iteration edge would have matched, so only a later index can stop us.
+// Called only after child_read found no demand at this position. An iteration edge would have
+// matched, so only a later index can stop us.
 fn (p: Parser).discard_limit() usize {
     let index: usize = p.items.len() - p.first + p.keys.skipped
     var next: usize = usize.MAX
@@ -397,8 +395,8 @@ fn (p: Parser).discard_limit() usize {
     return next - index
 }
 
-// At most 32 demanded levels and another 32 discarded levels can be
-// open together. The caller leaves room for a pending key at each one.
+// At most 32 demanded levels and another 32 discarded levels can be open together. The caller
+// leaves room for a pending key at each one.
 fn (p: mut Parser)->projected_child(s: []u8, at: mut usize, h: mut Heap, read: u32) ?Value!Fault {
     let cells: usize = h.cells.len()
     let first: usize = p.items.len()
@@ -421,9 +419,9 @@ fn (p: mut Parser)->projected_child(s: []u8, at: mut usize, h: mut Heap, read: u
         p.items->keep_first(first)
         h.cells->keep_first(cells)
     } else {
-        // A complete top-level record costs one bounded copy. Children
-        // can accumulate across many reads, so promote only their retained
-        // text. Until this commit, every offset is relative to s.
+        // A complete top-level record costs one bounded copy. Children can accumulate across many
+        // reads, so promote only their retained text. Until this commit, every offset is relative
+        // to s.
         if read != NONE {
             let source: String = String.over(s)
             for cell in mut h.cells[cells..] {
@@ -443,10 +441,9 @@ fn (p: mut Parser)->projected_child(s: []u8, at: mut usize, h: mut Heap, read: u
     return v
 }
 
-// Specialize the destination, not the grammar. Record takes the separator
-// and writes flat objects in place. Arrays and nested plans use Child,
-// which stages the parent while its children append their own runs.
-// DiscardRun counts siblings in an open array without staging any.
+// Specialize the destination, not the grammar. Record takes the separator and writes flat objects
+// in place. Arrays and nested plans use Child, which stages the parent while its children append
+// their own runs. DiscardRun counts siblings in an open array without staging any.
 interface Walk {
     fn Self.record() bool
     fn Self.run() bool
@@ -492,8 +489,8 @@ fn scalar(c: u8, start: usize, end: usize, shift: usize) Value {
     }
 }
 
-// A child only appends. The root row is scratch until the close: each
-// hit replaces a whole slot, and a miss publishes neither cells nor text.
+// A child only appends. The root row is scratch until the close: each hit replaces a whole slot,
+// and a miss publishes neither cells nor text.
 fn (p: mut Parser)->container<W: Walk>(
     s: []u8,
     at: mut usize,
@@ -506,8 +503,8 @@ fn (p: mut Parser)->container<W: Walk>(
     if !W.record() && left == 0 {
         return null
     }
-    // A root owns its separator and promotes the record only on success.
-    // All descendants use its offset, or zero for an incremental child.
+    // A root owns its separator and promotes the record only on success. All descendants use its
+    // offset, or zero for an incremental child.
     var begin: usize = at
     var shift: usize = inherited
     if W.record() {
@@ -547,8 +544,8 @@ fn (p: mut Parser)->container<W: Walk>(
     } else {
         first = p.items.len()
     }
-    // One bit per open container, low bit for the innermost. Only
-    // demanded children need another call, and thus a separate run.
+    // One bit per open container, low bit for the innermost. Only demanded children need another
+    // call, and thus a separate run.
     var object: bool = false
     var i: usize = begin
     // A discard run starts inside an already open array.
@@ -578,8 +575,8 @@ fn (p: mut Parser)->container<W: Walk>(
             var child: u32 = NONE
             var slot: usize = 0
             if (nest & 1) != 0 {
-                // One vector after the opening quote plus room for a
-                // closing quote, colon and the first byte of a value.
+                // One vector after the opening quote plus room for a closing quote, colon and the
+                // first byte of a value.
                 if i +% 20 > s.len() {
                     return null
                 }
@@ -590,8 +587,8 @@ fn (p: mut Parser)->container<W: Walk>(
                     }
                 }
                 let b: u8x16 = u8x16.load(s[(i +% 1)..<(i +% 17)])
-                // Probe bytes 35..126 except backslash. This stops on a
-                // quote as well as on space and '!', which quote_at accepts.
+                // Probe bytes 35..126 except backslash. This stops on a quote as well as on space
+                // and '!', which quote_at accepts.
                 let stop: mask8x16 = (b -% u8x16.filled(35) >= u8x16.filled(92)) | (b == slash)
                 let key: usize = i +% 1
                 var n: usize = stop.first() ?? 16
@@ -684,8 +681,8 @@ fn (p: mut Parser)->container<W: Walk>(
             let start: usize = i
             let c: u8 = s[i]
             if c == '"' {
-                // Pick the check once, before the first block. Even its
-                // first high byte is ordinary in a discarded string.
+                // Pick the check once, before the first block. Even its first high byte is ordinary
+                // in a discarded string.
                 if child == NONE {
                     i = quote_at(s, i +% 1, true, least, count, quote, slash)
                     if i == 0 {
@@ -699,14 +696,14 @@ fn (p: mut Parser)->container<W: Walk>(
                 }
                 i +%= 1
             } else if c -% '1' < 9 {
-                // A nonzero digit and up to 15 further digits are plain.
-                // A longer run, or anything else not followed immediately
-                // by a legal separator below, goes to the normal parser.
+                // A nonzero digit and up to 15 further digits are plain. A longer run, or anything
+                // else not followed immediately by a legal separator below, goes to the normal
+                // parser.
                 let b: u8x16 = u8x16.load(s[i..<(i +% 16)])
                 i +%= ((b -% zero) >= ten).first() ?? 16
                 if s[i] == '.' {
-                    // The integer starts nonzero, so even a fraction
-                    // beginning with zero is canonical here.
+                    // The integer starts nonzero, so even a fraction beginning with zero is
+                    // canonical here.
                     i +%= 1
                     let point: usize = i
                     for i < s.len() && s[i] -% '0' < 10 {

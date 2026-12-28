@@ -3,7 +3,8 @@ import std::ascii
 import std::math
 
 // Numbers as text. jq reads a number into decNumber, at any size, and keeps it so until arithmetic
-// needs an `f64`: here such a literal stays the text it was, and these functions say what that means.
+// needs an `f64`: here such a literal stays the text it was, and these functions say what that
+// means.
 
 /// What `scan_number` made of a text that is a number.
 pub enum NumberText implements std::Equality {
@@ -37,9 +38,9 @@ pub fn scan_number(text: String) ?NumberText {
     }
 }
 
-/// Where a number ends that starts at `from` and is written as most are, which jq prints as it is: digits,
-/// perhaps with a `-` before and a fraction after them, without zeros that say nothing. `from` if there is
-/// none.
+/// Where a number ends that starts at `from` and is written as most are, which jq prints as it is:
+/// digits, perhaps with a `-` before and a fraction after them, without zeros that say nothing.
+/// `from` if there is none.
 pub fn plain_number_end(text: []u8, from: usize) usize {
     let first: usize = from + usize(u8(from < text.len() && text[from] == '-'))
     if first >= text.len() || text[first] -% '0' >= 10 {
@@ -143,8 +144,8 @@ pub fn literal_to_f64(text: String) f64 {
         // At most nine significant digits so far leaves room for another eight.
         for i + 8 <= text.len() && digits < 1000000000 {
             let block: u64 = u64.from_little_endian(text[i..<(i + 8)])
-            // In the first non-digit byte, one of the two operations sets
-            // the high bit. Earlier digits cannot carry or borrow into it.
+            // In the first non-digit byte, one of the two operations sets the high bit. Earlier
+            // digits cannot carry or borrow into it.
             let outside: u64 = (block -% 0x3030303030303030) | (block +% 0x4646464646464646)
             if (outside & 0x8080808080808080) != 0 {
                 break
@@ -161,8 +162,8 @@ pub fn literal_to_f64(text: String) f64 {
             i +%= 1
         }
         if i == text.len() {
-            // A whole number needs only the cast. With a point, divide only
-            // when the cast and the power of ten are both exact (Clinger).
+            // A whole number needs only the cast. With a point, divide only when the cast and the
+            // power of ten are both exact (Clinger).
             var x = f64(digits)
             if point < i {
                 let places: usize = i -% point -% 1
@@ -198,8 +199,8 @@ pub fn literal_to_f64(text: String) f64 {
     return size
 }
 
-// Combine adjacent decimal digits in parallel, then pairs, then groups of four
-// (Lemire, “Number Parsing at a Gigabyte per Second”). Low byte first.
+// Combine adjacent decimal digits in parallel, then pairs, then groups of four (Lemire, “Number
+// Parsing at a Gigabyte per Second”). Low byte first.
 fn eight_digits(block: u64) u64 {
     let d: u64 = block -% 0x3030303030303030
     let pairs: u64 = (d *% 10 +% (d >> 8)) & 0x00ff00ff00ff00ff
@@ -233,8 +234,8 @@ const POWERS: [_]f64 = [
     1e22,
 ]
 
-// `at` is past the first (at most 17) significant digits. `dot` is the
-// position of the point if seen, otherwise the length of the text.
+// `at` is past the first (at most 17) significant digits. `dot` is the position of the point if
+// seen, otherwise the length of the text.
 fn finish_decimal(text: String, start: usize, at: usize, dot: usize, prefix: u64) f64 {
     var i: usize = at
     var point: usize = dot
@@ -264,8 +265,8 @@ fn finish_decimal(text: String, start: usize, at: usize, dot: usize, prefix: u64
     if exponent == 0 || digits == 0 {
         return f64(digits)
     }
-    // Even after a carry, digits <= 10^17. Multiplying by at most 125 fits
-    // in u64, and scaling by the remaining power of two is exact.
+    // Even after a carry, digits <= 10^17. Multiplying by at most 125 fits in u64, and scaling by
+    // the remaining power of two is exact.
     if exponent >= 1 && exponent <= 3 {
         let five: [_]u64 = [1, 5, 25, 125]
         return f64(digits * five[usize(exponent)]) * f64(1 << usize(exponent))
@@ -280,8 +281,8 @@ fn finish_decimal(text: String, start: usize, at: usize, dot: usize, prefix: u64
     if exponent > 308 {
         return f64.INF
     }
-    // 2e-324 is less than half the least subnormal. Below exponent -340
-    // even a carry to 10^17 gives at most 1e-324.
+    // 2e-324 is less than half the least subnormal. Below exponent -340 even a carry to 10^17 gives
+    // at most 1e-324.
     if exponent <= -324 && (exponent < -340 || digits <= 2 * u64(POWERS[usize(-324 - exponent)])) {
         return 0.0
     }
@@ -289,15 +290,15 @@ fn finish_decimal(text: String, start: usize, at: usize, dot: usize, prefix: u64
     if dropped == 0 && text[start] != '.' && text[i - 1] != '.' {
         return f64.parse(text[start..]) ?? f64.INF
     }
-    // std's exact fallback takes text, not a coefficient and exponent. Borrow
-    // a stack buffer for rounded or nonstandard literals (18 digits, e-340).
+    // std's exact fallback takes text, not a coefficient and exponent. Borrow a stack buffer for
+    // rounded or nonstandard literals (18 digits, e-340).
     return parse_rounded(digits, exponent)
 }
 
-// jq reads with half-up rounding, then rounds to 17 digits with ties to even.
-// Of the discarded digits it keeps `limit` on input. An even prefix needs more
-// than .5000…; an odd one needs at least .5000…, so .4999… can carry into a tie.
-// In either borderline case the first digit beyond the limit decides the carry.
+// jq reads with half-up rounding, then rounds to 17 digits with ties to even. Of the discarded
+// digits it keeps `limit` on input. An even prefix needs more than .5000…; an odd one needs at
+// least .5000…, so .4999… can carry into a tie. In either borderline case the first digit beyond
+// the limit decides the carry.
 fn rounds_up(tail: String, odd: bool, limit: usize) bool {
     let guard: u8 = '5' - u8(odd)
     if tail[0] != guard {

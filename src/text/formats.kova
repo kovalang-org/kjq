@@ -2,8 +2,8 @@ import std
 import std::ascii
 import std::utf8
 
-// jq's `@` formats, each for one string. `@base64` is std's `base64::encode`. `@csv`, `@tsv`, `@html`
-// and `@sh` write a NUL as `\0`.
+// jq's `@` formats, each for one string. `@base64` is std's `base64::encode`. `@csv`, `@tsv`,
+// `@html` and `@sh` write a NUL as `\0`.
 
 /// Appends a string field of `@csv`, with its quotes.
 pub fn append_csv(out: mut String, text: String) {

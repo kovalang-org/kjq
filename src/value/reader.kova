@@ -107,9 +107,9 @@ pub fn (r: mut Reader)->fill(from: mut std::Reader, io: std::Io) bool!std::IoErr
     }
     r->make_room()
     r.parser.copied = false
-    // Reuse the space of a long token without reading giant chunks thereafter.
-    // make_room leaves at least half the buffer free.
-    // A full step of the buffer's growth: a token would else end between two and double it once too often.
+    // Reuse the space of a long token without reading giant chunks thereafter. make_room leaves at
+    // least half the buffer free. A full step of the buffer's growth: a token would else end
+    // between two and double it once too often.
     var limit: usize = BUFFER_SIZE
     for limit < r.end * 2 {
         limit *= 2
@@ -127,8 +127,8 @@ pub fn (r: mut Reader)->finish() {
     r.is_ended = true
 }
 
-/// The next value, or null if it needs more bytes or the stream has ended. After an error it can
-/// be called again: it goes on with the next line.
+/// The next value, or null if it needs more bytes or the stream has ended. After an error it can be
+/// called again: it goes on with the next line.
 pub fn (r: mut Reader)->next(h: mut Heap) ?Value!JsonError {
     if r.is_sequence || r.is_skipping || r.mark_read != null {
         return try r->next_from(mut h, h.fullness())
@@ -148,8 +148,8 @@ pub fn (r: mut Reader)->next(h: mut Heap) ?Value!JsonError {
     return try r->failed(mut h, v.error)
 }
 
-/// Like `next`, but can reclaim a discarded sequence record even across fills. Take `start`
-/// before reading the value and keep it until `next_from` gives a value or an error.
+/// Like `next`, but can reclaim a discarded sequence record even across fills. Take `start` before
+/// reading the value and keep it until `next_from` gives a value or an error.
 pub fn (r: mut Reader)->next_from(h: mut Heap, start: Mark) ?Value!JsonError {
     if !r.gives_errors {
         return try r->read_after_break(mut h, start)
@@ -313,9 +313,9 @@ fn (r: mut Reader)->skip_mark() !JsonError {
     r.counted = r.at
 }
 
-// When a container needs another buffer, let each run that has grown as large as a buffer
-// grow in place up to 32 MiB. Otherwise each doubling copies and faults in the same pages
-// again. Reserving address space doesn't touch the unused pages.
+// When a container needs another buffer, let each run that has grown as large as a buffer grow in
+// place up to 32 MiB. Otherwise each doubling copies and faults in the same pages again. Reserving
+// address space doesn't touch the unused pages.
 fn (p: mut Parser)->reserve_for_more(h: mut Heap) {
     if h.bytes.len() >= BUFFER_SIZE && h.bytes.len() < GROW_ROOM {
         h.bytes->reserve(GROW_ROOM - h.bytes.len())
@@ -331,8 +331,8 @@ fn reserve_cells(cells: mut List<Value>) {
     }
 }
 
-// Moves what isn't read yet to the front. For a long token, make room for another read
-// without allocating a second buffer just to fill the first with zeroes.
+// Moves what isn't read yet to the front. For a long token, make room for another read without
+// allocating a second buffer just to fill the first with zeroes.
 fn (r: mut Reader)->make_room() {
     r->count(r.at)
     if r.at > 0 {
@@ -428,8 +428,8 @@ fn utf8_tail(bytes: []u8) usize {
 pub fn (r: mut Reader)->start_file() usize {
     r->count(r.at)
     r.read_end = r.end + JQ_READ
-    // An unfinished string still starts at `at`. Its LFs belong to the old file,
-    // but the parser still needs to count them for the stream's error position.
+    // An unfinished string still starts at `at`. Its LFs belong to the old file, but the parser
+    // still needs to count them for the stream's error position.
     return r.lines_counted() + count_lines(r.buffer[r.at..<r.end])
 }
 

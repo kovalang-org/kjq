@@ -229,8 +229,8 @@ fn (command: mut Command)->run_inputs(io: std::Io) u8 {
     return status
 }
 
-// A projected filter cannot open another file or read ahead. Stop before
-// the next step if the evaluator has to report an error or output fails.
+// A projected filter cannot open another file or read ahead. Stop before the next step if the
+// evaluator has to report an error or output fails.
 fn (command: mut Command)->run_piece(
     printer: eval::RecordPrinter,
     mark: value::Mark,

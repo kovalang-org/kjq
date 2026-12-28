@@ -1,8 +1,8 @@
 import std::ascii
 import std::math
 
-// A TZif table, followed where it runs out by a pair of yearly rules from its
-// footer. A POSIX TZ string gives the rules alone.
+// A TZif table, followed where it runs out by a pair of yearly rules from its footer. A POSIX TZ
+// string gives the rules alone.
 pub struct Zone {
     offsets: List<Offset> = List<Offset>.new(),
     changes: List<Change> = List<Change>.new(),
@@ -10,8 +10,8 @@ pub struct Zone {
     future: ?usize = null,
     start: Rule = Rule{ .. },
     end: Rule = Rule{ .. },
-    // Like mktime, try the last successful offset first. This decides which
-    // occurrence of a repeated hour jq gets, even for a numeric strflocaltime.
+    // Like mktime, try the last successful offset first. This decides which occurrence of a
+    // repeated hour jq gets, even for a numeric strflocaltime.
     guess: i64 = 0,
 }
 
@@ -102,9 +102,9 @@ fn (z: Zone).local(seconds: i64) i64 {
     return seconds + z.offsets[z.index(seconds)].east
 }
 
-// strftime's %s takes a GMT calendar for local *standard* time. If that
-// lands in summer, glibc looks in both directions at just under a week's
-// intervals for the standard offset, even when the difference isn't an hour.
+// strftime's %s takes a GMT calendar for local *standard* time. If that lands in summer, glibc
+// looks in both directions at just under a week's intervals for the standard offset, even when the
+// difference isn't an hour.
 fn (z: Zone).standard(seconds: i64) i64 {
     // Stop after about seven years, as glibc does for permanent summer time.
     for step in 1..<382 {
@@ -131,8 +131,8 @@ fn (z: mut Zone)->epoch(wall: i64, standard: bool) i64 {
                 seconds = wall - z.standard(seconds)
             }
         } else {
-            // Alternating between two instants means the clock skipped this
-            // time. glibc prefers the summer side, even for negative DST.
+            // Alternating between two instants means the clock skipped this time. glibc prefers the
+            // summer side, even for negative DST.
             let gap: bool = seconds == before && seconds != previous
             if !gap || (!z.offsets[i].summer && (standard || summer)) {
                 before = previous
@@ -148,8 +148,8 @@ fn (z: mut Zone)->epoch(wall: i64, standard: bool) i64 {
     return -1
 }
 
-// Signed big-endian words, including negative transition times. All callers
-// check the whole block before reading any of its records.
+// Signed big-endian words, including negative transition times. All callers check the whole block
+// before reading any of its records.
 fn signed_word(data: String, at: usize, width: usize) i64 {
     var n: i64 = 0
     if data[at] >= 128 {

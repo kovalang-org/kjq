@@ -31,7 +31,8 @@ struct Stream {
     is_on: bool = false,
     path: List<Step> = List<Step>.new(),
     last: Last = Last.Comma,
-    // A leaf or key that no `,`, `:` or closing bracket has taken yet. There is none between events.
+    // A leaf or key that no `,`, `:` or closing bracket has taken yet. There is none between
+    // events.
     pending: ?Value = null,
     // Whether `[path]` comes next, for a container whose last leaf has just been given.
     is_closing: bool = false,

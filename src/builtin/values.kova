@@ -91,8 +91,8 @@ fn greatest(h: mut value::Heap, v: value::Value) value::Value!Raised {
     return try best_item(mut h, v, false)
 }
 
-// Keep the index so equal numbers retain the first minimum or last maximum,
-// including the original sign of zero. Other keys need jq's full comparison.
+// Keep the index so equal numbers retain the first minimum or last maximum, including the original
+// sign of zero. Other keys need jq's full comparison.
 fn numeric_best(h: value::Heap, v: value::Value, is_min: bool) ?usize {
     var best: usize = 0
     var winner: f64 = 0.0

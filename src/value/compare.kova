@@ -23,8 +23,8 @@ pub fn (h: Heap).compare(first: Value, second: Value) ?i32 {
     if first.kind == kind::OBJECT {
         return h.compare_containers(first, second, 0)
     }
-    // Tuples of scalars need no traversal stack. Nested values still start
-    // one level down, as they would with the array on the stack.
+    // Tuples of scalars need no traversal stack. Nested values still start one level down, as they
+    // would with the array on the stack.
     for i in 0..<math::min(first.len(), second.len()) {
         let a: Value = h.item(first, i)
         let b: Value = h.item(second, i)
@@ -69,8 +69,8 @@ fn (h: Heap).compare_containers(first: Value, second: Value, initial: usize) ?i3
                 Pair{ a: a, b: b, next: 0, a_order: List<u32>.new(), b_order: List<u32>.new() },
             )
         } else {
-            // jq compares arrays of object keys one level down, then the
-            // first two names another level down if both arrays have one.
+            // jq compares arrays of object keys one level down, then the first two names another
+            // level down if both arrays have one.
             let depth: usize = initial + open.len() + 1 + usize(u8(a.len() > 0 && b.len() > 0))
             if depth > MAX_COMPARE_DEPTH {
                 return null
@@ -147,10 +147,9 @@ pub fn (h: Heap).numeric_order(a: Value, b: Value, x: f64, y: f64) i32 {
     return 1
 }
 
-// jq compares two literals (input or filter) as decimals. Arithmetic loses
-// that identity, even +0; sign changes keep it. A compact written number
-// round-trips to the same decimal by construction. Restore it only for a
-// double tie against a number with text. Two compact literals need no text.
+// jq compares two literals (input or filter) as decimals. Arithmetic loses that identity, even +0;
+// sign changes keep it. A compact written number round-trips to the same decimal by construction.
+// Restore it only for a double tie against a number with text. Two compact literals need no text.
 fn (h: Heap).compare_tie(a: Value, b: Value) i32 {
     var digits = ""
     if a.size == 0 && a.is_written() && b.size != 0 {

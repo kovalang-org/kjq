@@ -3,8 +3,8 @@ import kjq::query
 import kjq::value
 import std
 
-// Only a single producer can own the final cells. Even a range can run
-// several times, for example if its upper bound is a generator.
+// Only a single producer can own the final cells. Even a range can run several times, for example
+// if its upper bound is a generator.
 fn (m: Machine).whole_array(body: u32, frame: u32) bool {
     var producer: Node = m.program.nodes[usize(body)]
     match producer {
@@ -94,8 +94,8 @@ fn (m: mut Machine)->map_range(
     return true
 }
 
-// Only immediate divisors can fail on a subsequent increment. In particular,
-// NaN % 0 succeeds, so the first result is not proof that % will keep working.
+// Only immediate divisors can fail on a subsequent increment. In particular, NaN % 0 succeeds, so
+// the first result is not proof that % will keep working.
 fn mapped_hint(code: []Calculation, start: f64, end: f64) usize {
     for step in code {
         let op: ?query::Operator = step.operator
@@ -113,8 +113,8 @@ fn mapped_hint(code: []Calculation, start: f64, end: f64) usize {
     return range_hint(start, end)
 }
 
-// Only numeric outputs have been appended on a miss. Nothing has been
-// published or retained; the ordinary iterator can start from item zero.
+// Only numeric outputs have been appended on a miss. Nothing has been published or retained; the
+// ordinary iterator can start from item zero.
 fn (m: mut Machine)->map_array(map: MapRun, array: Value) bool {
     let run: value::ArrayRun = m.heap->open_array(0)
     for i in 0..<array.len() {

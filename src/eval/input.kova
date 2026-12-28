@@ -155,8 +155,8 @@ fn (inputs: mut Inputs)->open_next(io: std::Io) bool {
         let path: String = inputs.files[inputs.next_file].clone()
         inputs.next_file += 1
         inputs.name = path.clone()
-        // jq starts numbering again even if the file cannot be opened. A pending
-        // token or raw line can still finish at EOF under the new name.
+        // jq starts numbering again even if the file cannot be opened. A pending token or raw line
+        // can still finish at EOF under the new name.
         if inputs.is_raw {
             inputs.lines = 0
         } else {
@@ -192,8 +192,8 @@ fn (inputs: mut Inputs)->after_read(is_more: bool, cause: ?std::IoError, io: std
     }
 }
 
-// A line may continue into another file, but a UTF-8 character cannot. jq repairs
-// each read separately, including the LF when slurping. Never split at a buffer edge.
+// A line may continue into another file, but a UTF-8 character cannot. jq repairs each read
+// separately, including the LF when slurping. Never split at a buffer edge.
 fn (inputs: mut Inputs)->finish_raw() {
     let tail: String = inputs.line[inputs.raw_from..]
     if !utf8::is_valid(tail) {

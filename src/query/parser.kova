@@ -1150,8 +1150,8 @@ fn (parser: mut Parser)->explain(start: usize, message: String) {
     }
 }
 
-// The same for an error in an object, which is about the key if a `:` with a value follows.
-// `start` is where the entry with the error begins.
+// The same for an error in an object, which is about the key if a `:` with a value follows. `start`
+// is where the entry with the error begins.
 fn (parser: mut Parser)->explain_key(start: usize, is_pattern: bool) {
     if parser.is_explained {
         return

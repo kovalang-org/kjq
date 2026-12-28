@@ -2,8 +2,8 @@ import std
 import std::ascii
 import std::utf8
 
-// jq's tokens (lexer.l), found one at a time as the parser asks for them. The inside of a string
-// is read by `Parser->string`.
+// jq's tokens (lexer.l), found one at a time as the parser asks for them. The inside of a string is
+// read by `Parser->string`.
 
 enum TokenKind implements std::Equality {
     End,

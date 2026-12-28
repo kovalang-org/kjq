@@ -52,7 +52,8 @@ const MAX_IMPORTS: usize = 200
 fn (m: mut Machine)->prepare() {
     for i in m.numbers.len()..<m.program.numbers.len() {
         let literal: Value = m.heap->number_from(m.program.numbers[i]) ?? NULL
-        // Without its text unless that says more. From 2^53 on, `==` tells literals of one `f64` apart.
+        // Without its text unless that says more. From 2^53 on, `==` tells literals of one `f64`
+        // apart.
         let x: f64 = m.heap.number(literal)
         m.doubles->push(x)
         let number = Value.number(x)

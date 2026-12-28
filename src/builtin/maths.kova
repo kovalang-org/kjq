@@ -3,8 +3,8 @@ import std::math
 // What jq takes from the C library and std::math lacks. The gamma, error and Bessel functions are
 // those of FreeBSD's msun as musl has them (Copyright 1993 Sun Microsystems, Inc.; permission to
 // use, copy, modify, and distribute this software is freely granted, provided that this notice is
-// preserved), which glibc's come from too; `tgamma` is musl's own.
-// For this source file retain the musl and Sun notices in NOTICES.
+// preserved), which glibc's come from too; `tgamma` is musl's own. For this source file retain the
+// musl and Sun notices in NOTICES.
 
 fn exp10(x: f64) f64 {
     return math::pow(10.0, x)

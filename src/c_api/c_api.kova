@@ -10,8 +10,7 @@ import std::ptr
 import std::stack
 
 // Options: the bits of `options` in `kjq_new`, joined with `|`. With 0 a result is on one line, as
-// after `jq -c`.
-// Results on several lines, indented by two spaces, as jq writes them without `-c`.
+// after `jq -c`. Results on several lines, indented by two spaces, as jq writes them without `-c`.
 export c const KJQ_OPTION_PRETTY: u64 = 1 << 0
 export c const KJQ_OPTION_SORT_KEYS: u64 = 1 << 1
 // Characters past ASCII as `\u` escapes.
@@ -65,9 +64,9 @@ struct Failure {
 }
 
 // Makes a filter that is `.`, which `kjq_free` frees: after that its pointer must not be used. One
-// thread at a time may use a filter; threads with one each need no lock. NULL where a comment doesn't
-// allow it ends the process with a message, except as a text of length 0.
-// Returns NULL if `options` has a bit that this version doesn't know.
+// thread at a time may use a filter; threads with one each need no lock. NULL where a comment
+// doesn't allow it ends the process with a message, except as a text of length 0. Returns NULL if
+// `options` has a bit that this version doesn't know.
 export c fn kjq_new(options: u64, io: std::Io) ?Kjq {
     if (options & ~ALL_OPTIONS) != 0 {
         return null
@@ -85,8 +84,8 @@ export c fn kjq_new(options: u64, io: std::Io) ?Kjq {
 
 export c fn kjq_free(q: own ?Kjq) {}
 
-// Gives `$name` a value, for the filters compiled from then on. `name` is without the `$`. `$ENV` is
-// an empty object unless it is set here. Returns 0, KJQ_ERROR_JSON or KJQ_ERROR_TOO_LARGE.
+// Gives `$name` a value, for the filters compiled from then on. `name` is without the `$`. `$ENV`
+// is an empty object unless it is set here. Returns 0, KJQ_ERROR_JSON or KJQ_ERROR_TOO_LARGE.
 export c fn kjq_set(q: mut Kjq, name: String, json: String) i32 {
     q.message = null
     if name.len() > MAX_TEXT || json.len() > MAX_TEXT {
@@ -109,10 +108,9 @@ export c fn kjq_set(q: mut Kjq, name: String, json: String) i32 {
     return 0
 }
 
-// Takes another filter, and drops the input. A filter reaches nothing outside but the clock (`now`):
-// `import` is refused, and `debug` and `stderr` print nothing.
-// Returns 0, KJQ_ERROR_FILTER or KJQ_ERROR_TOO_LARGE. After an error the filter and the input are as
-// before.
+// Takes another filter, and drops the input. A filter reaches nothing outside but the clock
+// (`now`): `import` is refused, and `debug` and `stderr` print nothing. Returns 0, KJQ_ERROR_FILTER
+// or KJQ_ERROR_TOO_LARGE. After an error the filter and the input are as before.
 export c fn kjq_compile(q: mut Kjq, filter: String, io: std::Io) i32 {
     q.message = null
     if filter.len() > MAX_TEXT {
@@ -125,9 +123,9 @@ export c fn kjq_compile(q: mut Kjq, filter: String, io: std::Io) i32 {
     return 0
 }
 
-// Takes the JSON values in `json`, any number of them, as the input, in place of what is left of the
-// last. Keeps a copy and reads nothing yet: an error in it comes when `kjq_next` gets there. Returns 0
-// or KJQ_ERROR_TOO_LARGE.
+// Takes the JSON values in `json`, any number of them, as the input, in place of what is left of
+// the last. Keeps a copy and reads nothing yet: an error in it comes when `kjq_next` gets there.
+// Returns 0 or KJQ_ERROR_TOO_LARGE.
 export c fn kjq_input(q: mut Kjq, json: String) i32 {
     q->clear()
     if json.len() > MAX_TEXT {
@@ -172,10 +170,10 @@ export c fn kjq_next(q: mut Kjq, io: std::Io) i64 {
 
 // Hands each result that is left to `on_result` as soon as it is made, as (ctx, status, text,
 // text_len). `status` is 0, or an error, whose message is the text; after an error it goes on as
-// `kjq_next` does. The text isn't NUL-terminated and lasts until `on_result` returns. That is 0 to go
-// on, or a number above 0 to stop, which drops what else there is for the same value of the input.
-// `on_result` may not use `q`, nor leave by `longjmp` or an exception. It may be called on another
-// thread, while this one waits: where the filter needs more stack than this thread has.
+// `kjq_next` does. The text isn't NUL-terminated and lasts until `on_result` returns. That is 0 to
+// go on, or a number above 0 to stop, which drops what else there is for the same value of the
+// input. `on_result` may not use `q`, nor leave by `longjmp` or an exception. It may be called on
+// another thread, while this one waits: where the filter needs more stack than this thread has.
 // Returns 0, or what `on_result` returned to stop.
 export c fn kjq_run(
     q: mut Kjq,
@@ -208,8 +206,8 @@ export c fn kjq_run(
 }
 
 // Copies the result that `kjq_next` moved on to, or the message of the error that the last call
-// returned, into `buf`: as much of it as `buf_size` bytes hold, without a NUL at the end. Returns the
-// length of the whole. `buf` may be NULL if `buf_size` is 0.
+// returned, into `buf`: as much of it as `buf_size` bytes hold, without a NUL at the end. Returns
+// the length of the whole. `buf` may be NULL if `buf_size` is 0.
 export c fn kjq_text(q: Kjq, buf: ?AnyPtr, buf_size: usize) usize {
     let text: String = q.text()
     let n: usize = math::min(text.len(), buf_size)
@@ -272,8 +270,8 @@ fn (q: mut Kjq)->compile_on_stack(filter: String, io: std::Io) {
     }
 }
 
-// The evaluator goes on in a task by itself where the stack ends, which costs as much each time. So a
-// filter that has needed that begins in one.
+// The evaluator goes on in a task by itself where the stack ends, which costs as much each time. So
+// a filter that has needed that begins in one.
 fn (q: mut Kjq)->run_on_stack(io: std::Io) {
     if !stack::is_low() && !q.machine.has_grown {
         q->run(io)
@@ -332,8 +330,8 @@ fn (q: mut Kjq)->compile(filter: String, io: std::Io) {
     q->clear()
 }
 
-// Without a host: runs the filter on the next value of the input that gives something, and collects it.
-// With one, gives it the results for all values, until it wants no more.
+// Without a host: runs the filter on the next value of the input that gives something, and collects
+// it. With one, gives it the results for all values, until it wants no more.
 fn (q: mut Kjq)->run(io: std::Io) {
     for !q.is_done && !q.has_waiting() {
         q->clear_results()

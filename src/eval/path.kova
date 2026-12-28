@@ -290,7 +290,8 @@ fn (m: mut Machine)->edit(
     if tracks {
         match change {
             Change.Set => {}
-            // What jq defines these by looks into a value of its own here, which is an error at once.
+            // What jq defines these by looks into a value of its own here, which is an error at
+            // once.
             _ => try m->look(m.heap->array([changed, doomed]), Value.number(0.0), true, false)
         }
     }
@@ -329,8 +330,8 @@ fn (m: mut Machine)->edit_items(
     }
 }
 
-// What `edit_all` finds paths for. `from` is where they start in `Machine.path`; `state` and `paths`
-// are places in `Machine.kept`, and after `paths` stands whether changes have been made.
+// What `edit_all` finds paths for. `from` is where they start in `Machine.path`; `state` and
+// `paths` are places in `Machine.kept`, and after `paths` stands whether changes have been made.
 struct Edit {
     from: usize,
     state: usize,

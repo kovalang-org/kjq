@@ -6,21 +6,20 @@ struct Checkpoint {
 }
 
 fn (p: mut Parser)->resume_discard() !Fault {
-    // All bytes through this comma are known good. Recreate only
-    // the open frames, outermost first. An object around another
-    // container has a (discarded) key waiting for its value.
+    // All bytes through this comma are known good. Recreate only the open frames, outermost first.
+    // An object around another container has a (discarded) key waiting for its value.
     var bit: u64 = 1
     for bit <= (p.checkpoint.nest >> 1) {
         bit <<= 1
     }
-    // An array run counts complete siblings as it goes. Its outermost
-    // bit belongs to the current frame, not a new one.
+    // An array run counts complete siblings as it goes. Its outermost bit belongs to the current
+    // frame, not a new one.
     if p.place == Place.Item {
         p.delay = 0
         bit >>= 1
         if bit == 1 {
-            // Unless we stopped at a wanted index, the run already
-            // tried the next child. Let the parser take it this time.
+            // Unless we stopped at a wanted index, the run already tried the next child. Let the
+            // parser take it this time.
             if p.run_left != 0 {
                 p->miss()
                 p.pause = 1
@@ -47,9 +46,9 @@ fn (p: Parser).discards_token() bool {
     return !p.has_value && p.child_read() == NONE
 }
 
-// The grammar still sees every key (including a non-string in key
-// position). An unused pair comes off the stack together. A comma after
-// the last such pair must still make the closing brace an error.
+// The grammar still sees every key (including a non-string in key position). An unused pair comes
+// off the stack together. A comma after the last such pair must still make the closing brace an
+// error.
 fn (p: mut Parser)->retain_token(h: mut Heap, bytes: []u8, from: usize, end: usize, v: Value) {
     if p.place == Place.Key {
         if p.read != NONE && v.kind == kind::STRING {
@@ -81,8 +80,8 @@ fn (p: mut Parser)->retain_token(h: mut Heap, bytes: []u8, from: usize, end: usi
             p.items->pop()
         }
     } else {
-        // Only a later hit needs placeholders. A missing index or the
-        // tail after the last hit can span arbitrarily many reads.
+        // Only a later hit needs placeholders. A missing index or the tail after the last hit can
+        // span arbitrarily many reads.
         if p.place == Place.Item {
             for _ in 0..<p.keys.skipped {
                 p.items->push(NULL)
@@ -99,9 +98,9 @@ struct DiscardedString {
     message: ?String = null,
 }
 
-// jq diagnoses an escape only at the closing quote. Until then, remember
-// the first error and keep finding the end, even across refills. An
-// unfinished escape stays in the reader (at most a surrogate pair).
+// jq diagnoses an escape only at the closing quote. Until then, remember the first error and keep
+// finding the end, even across refills. An unfinished escape stays in the reader (at most a
+// surrogate pair).
 fn (d: mut DiscardedString)->scan(s: []u8, at: mut usize, h: mut Heap) bool!Fault {
     var i: usize = at + usize(u8(!d.open))
     d.open = true

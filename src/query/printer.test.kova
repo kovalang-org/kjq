@@ -1,6 +1,6 @@
-// Writes the tree of the main filter back as a filter in which everything has its brackets and
-// each variable, parameter and function a name of its own. A function is defined where it is
-// called, since the tree doesn't say where that was.
+// Writes the tree of the main filter back as a filter in which everything has its brackets and each
+// variable, parameter and function a name of its own. A function is defined where it is called,
+// since the tree doesn't say where that was.
 struct Printer {
     out: String = "",
     // The parent of each frame opened so far, and which one is current.

@@ -13,8 +13,8 @@
 //   `Program.link`, or the evaluator with its built-ins and named arguments, replaces their nodes.
 //
 // Only what jq lowers without a trace is lowered: `.["a"]` is `.a`, a left out part of a slice is
-// null, a left out `else` or third part of `foreach` is `.`, `def f($a): b` is `def f(a): a as $a |
-// b`, and `$__loc__` is its object.
+// null, a left out `else` or third part of `foreach` is `.`, `def f($a): b` is
+// `def f(a): a as $a | b`, and `$__loc__` is its object.
 
 import std
 
@@ -171,8 +171,8 @@ pub enum Node {
         levels: u32,
         slot: u32,
     },
-    // Runs an argument of the function whose frame is `levels` out. As an argument itself it can
-    // be passed on as it is, so that a recursive function's arguments don't become a chain.
+    // Runs an argument of the function whose frame is `levels` out. As an argument itself it can be
+    // passed on as it is, so that a recursive function's arguments don't become a chain.
     Parameter {
         levels: u32,
         index: u32,
@@ -345,8 +345,8 @@ pub struct Program {
     pub functions: List<Function> = List<Function>.new(),
     // As written, which JSON doesn't allow for all: `.5`, `1.`, `007`. Some start with `-`.
     pub numbers: List<String> = List<String>.new(),
-    // Those of them, by index and in order, that jq computes, the lines of `$__loc__`: they compare by
-    // their doubles alone.
+    // Those of them, by index and in order, that jq computes, the lines of `$__loc__`: they compare
+    // by their doubles alone.
     pub computed: List<u32> = List<u32>.new(),
     pub strings: List<String> = List<String>.new(),
     // Each list's length, then its items.

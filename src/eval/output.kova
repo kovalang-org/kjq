@@ -68,7 +68,8 @@ fn (output: mut Output)->finish(truthy: bool, io: std::Io) {
     }
 }
 
-/// A program in C that wants each result when it is made. `emit` can call it on any stack: one at a time.
+/// A program in C that wants each result when it is made. `emit` can call it on any stack: one at a
+/// time.
 pub struct Host implements std::AnyThread {
     /// Takes `ctx`, 0 or the code of an error, and the text. Returns 0 to go on.
     pub on_result: c fn(?AnyPtr, i32, String) i32,

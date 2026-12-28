@@ -2,8 +2,8 @@ import kjq::kind
 import kjq::query
 import std
 
-// A projected record can have a result already in a field. Scalar tests
-// choose between destinations without opening frames or keeping values.
+// A projected record can have a result already in a field. Scalar tests choose between destinations
+// without opening frames or keeping values.
 enum Destination {
     Empty,
     Field {
@@ -30,8 +30,8 @@ pub struct RecordPrinter {
     arms: List<Destination> = List<Destination>.new(),
 }
 
-/// After projection and begin(Machine.print). The read plan already bounds
-/// the depth and total number of nodes visited here.
+/// After projection and begin(Machine.print). The read plan already bounds the depth and total
+/// number of nodes visited here.
 pub fn (m: Machine).record_printer() RecordPrinter {
     var printer = RecordPrinter{ .. }
     if m.inputs.reader.is_projected() {
@@ -112,8 +112,8 @@ fn (m: mut Machine)->print_fields(
     }
 }
 
-// Only literal, distinct keys have a fixed order. Include the separator
-// in the quoted key so that nothing but the fields varies between rows.
+// Only literal, distinct keys have a fixed order. Include the separator in the quoted key so that
+// nothing but the fields varies between rows.
 fn (printer: mut RecordPrinter)->bind_object(m: Machine, entries: []u32) ?Destination {
     let out: Output = m.output
     if entries.len() == 0 || !out.style.is_compact || out.style.sort_keys || out.colors.len() != 0 {
@@ -156,8 +156,8 @@ fn (printer: mut RecordPrinter)->bind_object(m: Machine, entries: []u32) ?Destin
 }
 
 fn (m: mut Machine)->print_object(members: []Member, input: Value, io: std::Io) {
-    // Each field stays at its input depth, within the JSON reader's
-    // depth limit. No member can fail after the first byte is written.
+    // Each field stays at its input depth, within the JSON reader's depth limit. No member can fail
+    // after the first byte is written.
     for member in members {
         let v: Value = m.field(input, member.name)
         m.output.text->append(member.prefix)

@@ -67,8 +67,8 @@ fn nibbles(word: u64) u64 {
     return (quads | (quads >> 16)) & 0xffffffff
 }
 
-// Only decoded bytes common to the whole column can be left out. The common
-// part may end inside a UTF-8 character, so work on bytes, not string slices.
+// Only decoded bytes common to the whole column can be left out. The common part may end inside a
+// UTF-8 character, so work on bytes, not string slices.
 fn (keys: Keys).common(h: value::Heap, first: []u8) usize {
     var n: usize = math::min(first.len(), 64)
     for item in h.items(keys.all)[1..] {
@@ -85,10 +85,9 @@ fn (keys: Keys).common(h: value::Heap, first: []u8) usize {
     return n
 }
 
-// Try to use sixteen columns instead of eight. Dropping the high nibbles
-// preserves order only when each is constant down its column. On failure
-// discard the trial entries, not their storage. Even a packed tie needs the
-// original strings: the seventeenth byte may decide it.
+// Try to use sixteen columns instead of eight. Dropping the high nibbles preserves order only when
+// each is constant down its column. On failure discard the trial entries, not their storage. Even a
+// packed tie needs the original strings: the seventeenth byte may decide it.
 fn (keys: Keys).strings(h: value::Heap, entries: mut List<Entry>) bool {
     let seed: value::Value = keys.at(h, 0)
     if seed.kind != kind::STRING {
@@ -182,8 +181,8 @@ fn Keys.new(h: value::Heap, all: value::Value) Keys {
     return Keys{ all: all, are_wrapped: true }
 }
 
-// As in DuckDB, carry a sortable key and a row number, not the row. The row number
-// breaks ties during insertion and run detection, but is never a radix digit.
+// As in DuckDB, carry a sortable key and a row number, not the row. The row number breaks ties
+// during insertion and run detection, but is never a radix digit.
 interface Decoration {
     fn (d: Self).entry() Entry
     fn (d: Self).digit(by_kind: bool, shift: u64, mask: u64) usize
@@ -201,8 +200,8 @@ fn (k: IntegerKey).entry() Entry {
     return Entry{ prefix: k.pair >> 32, place: u32.wrap(k.pair), kind: NUMBER_KIND, is_exact: true }
 }
 
-// An integral double isn't proof that the literal was integral. Accept only digits
-// we can accumulate exactly, leaving the spelling in the original array.
+// An integral double isn't proof that the literal was integral. Accept only digits we can
+// accumulate exactly, leaving the spelling in the original array.
 fn unsigned_digits(text: String) ?u64 {
     if text.len() > 15 {
         return null
@@ -218,8 +217,8 @@ fn unsigned_digits(text: String) ?u64 {
     return n
 }
 
-/// A double sufficient for ordering against other such keys. A retained
-/// decimal that only rounds to this double must not enter the same run.
+/// A double sufficient for ordering against other such keys. A retained decimal that only rounds to
+/// this double must not enter the same run.
 pub fn exact_number(h: value::Heap, key: value::Value) ?f64 {
     if key.kind != kind::NUMBER {
         return null
@@ -330,9 +329,9 @@ fn (keys: Keys).sorted(h: mut value::Heap) List<Entry>!Raised {
         }
     }
     var spare = List<Entry>.new()
-    // Two distinct literals can both tie with one computed double. This can
-    // happen inside a container too. Then even the shape of jq's merge tree
-    // matters: don't regroup by prefix or infer order from a single pair.
+    // Two distinct literals can both tie with one computed double. This can happen inside a
+    // container too. Then even the shape of jq's merge tree matters: don't regroup by prefix or
+    // infer order from a single pair.
     let transitive: bool = !containers && !(computed && precise)
     if entries.len() < 256 || !transitive {
         if !keys.sort(h, mut entries, mut spare, transitive) {
@@ -383,8 +382,8 @@ fn (a: Entry).is_before(b: Entry) bool {
     return a.kind < b.kind || (a.kind == b.kind && a.prefix < b.prefix)
 }
 
-// Take a digit starting at the lowest bit still distinguishing any two keys.
-// Each forward scatter preserves all earlier digits, including original order.
+// Take a digit starting at the lowest bit still distinguishing any two keys. Each forward scatter
+// preserves all earlier digits, including original order.
 fn radix<T: Decoration & std::Clone>(entries: own List<T>) List<T> {
     if stack::is_low() {
         var counts = List<u32>.filled(1024, 0)
@@ -556,8 +555,8 @@ pub enum Output implements std::Equality {
     Unique,
 }
 
-/// Exact numeric keys need no backing array, even for ties. Grow only as
-/// keys arrive: the next item may still force ordinary evaluation.
+/// Exact numeric keys need no backing array, even for ties. Grow only as keys arrive: the next item
+/// may still force ordinary evaluation.
 pub struct NumericOrder {
     small: List<IntegerKey>,
     wide: List<Entry>,
@@ -617,8 +616,8 @@ fn ordered(
     return try emit_order(mut h, v, keys, mut entries, output)
 }
 
-// Exact keys cannot raise a comparison error. Count boundaries before
-// opening the first group so the heap needn't copy a nearly full result.
+// Exact keys cannot raise a comparison error. Count boundaries before opening the first group so
+// the heap needn't copy a nearly full result.
 fn group_space<T: Decoration>(entries: []T, first_end: usize) usize {
     var groups: usize = 1
     var previous: u64 = entries[0].entry().prefix
@@ -700,8 +699,8 @@ fn (keys: Keys).is_same(h: mut value::Heap, a: Entry, b: Entry) bool!Raised {
         && a.prefix == b.prefix
         && (
             (a.is_exact && b.is_exact)
-            // Compare the original arrays: two references to the same [nan]
-            // are equal even though their unwrapped elements are not.
+            // Compare the original arrays: two references to the same [nan] are equal even though
+            // their unwrapped elements are not.
             || try equal(mut h, h.item(keys.all, usize(a.place)), h.item(keys.all, usize(b.place)))
         )
     )

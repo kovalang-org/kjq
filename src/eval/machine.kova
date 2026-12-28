@@ -9,10 +9,10 @@
 // Everything that ends a step early comes back as a `Stop`: no result, an error, a `break`, `halt`.
 // Whoever has a use for it takes it; all others pass it on with `try`.
 //
-// A path is found by the same two functions, with `tracks`: each step from a value into it is
-// added to `Machine.path`, and `Machine.at` is the value the path leads to. `one` leaves its steps
-// there with its result; `run` takes them back after each `emit`. A value that isn't the one at the
-// path only fails when something looks into it, as in jq.
+// A path is found by the same two functions, with `tracks`: each step from a value into it is added
+// to `Machine.path`, and `Machine.at` is the value the path leads to. `one` leaves its steps there
+// with its result; `run` takes them back after each `emit`. A value that isn't the one at the path
+// only fails when something looks into it, as in jq.
 //
 // What is held while other steps run is kept: `value::Heap->keep` first, then a slot, the list
 // `kept` or a local. An input that is used more than once is passed as `input.lent()`.
@@ -38,7 +38,8 @@ pub enum Stop implements std::Error, std::Equality {
     None,
     // An error: `Machine.raised`.
     Raised,
-    // A built-in has seen enough: `Machine.label`, its place in `kept`, says which. No `try` takes this for an error.
+    // A built-in has seen enough: `Machine.label`, its place in `kept`, says which. No `try` takes
+    // this for an error.
     Enough,
     // `halt`: `Machine.halted`.
     Halted,
@@ -93,8 +94,8 @@ pub struct Machine {
     // What steps that are still running have so far. Each adds its places when it begins and takes
     // them off when it ends, so that the places of those inside it always come after.
     kept: List<Value>,
-    // What is still to be done with the results of the steps that are running. Each takes off what it
-    // has put here.
+    // What is still to be done with the results of the steps that are running. Each takes off what
+    // it has put here.
     rests: List<Rest>,
     edits: List<Edit>,
     // Patterns that are still to be matched.
@@ -125,8 +126,8 @@ pub struct Machine {
     regexes: builtin::Regexes,
     clock: builtin::Clock,
     pub library_paths: List<String>,
-    /// Whether it runs inside another program: it reads no library and no other file, and `debug` and
-    /// `stderr` print nothing. It goes less deep, too.
+    /// Whether it runs inside another program: it reads no library and no other file, and `debug`
+    /// and `stderr` print nothing. It goes less deep, too.
     pub is_embedded: bool,
     pub host: ?Host,
     // The directories of the command and of the filter.
@@ -182,8 +183,8 @@ pub fn Machine.new() Machine {
     }
 }
 
-/// Runs the filter that `load` has read, and hands each result to `emit`. A `Stop.Raised` leaves its
-/// error in `raised`.
+/// Runs the filter that `load` has read, and hands each result to `emit`. A `Stop.Raised` leaves
+/// its error in `raised`.
 pub fn (m: mut Machine)->start(
     input: Value,
     emit: own fn(mut Machine, Value, std::Io) !Stop,
@@ -343,7 +344,8 @@ fn (rounds: mut Rounds)->bind(frame: u32) {
     rounds.bound = math::min(rounds.bound, frame)
 }
 
-// After `enter` has opened `frame` for the function, from the second call on. Gives the input, which may have moved.
+// After `enter` has opened `frame` for the function, from the second call on. Gives the input,
+// which may have moved.
 fn (m: mut Machine)->next_round(
     rounds: mut Rounds,
     function: u32,

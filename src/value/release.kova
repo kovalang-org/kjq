@@ -71,8 +71,8 @@ pub fn (h: mut Heap)->release(mark: mut Mark, kept: mut []Value) {
     mark.survived = h.settled - mark.size()
 }
 
-/// As `release` when nothing made since the mark is used again: also drops what was gathered for
-/// an array that was given up.
+/// As `release` when nothing made since the mark is used again: also drops what was gathered for an
+/// array that was given up.
 pub fn (h: mut Heap)->reset(mark: Mark) {
     h.gathered->keep_first(mark.gathered)
     h->forget(mark, h.base_for(mark))
@@ -168,8 +168,8 @@ struct Survivors {
     // from before the mark those are listed that have their new content.
     parts: Map<u64, Value> = Map<u64, Value>.new(),
     updated: Set<usize> = Set<usize>.new(),
-    // Cells from before the mark that the last of such parts have listed already: many slices of one
-    // array overlap.
+    // Cells from before the mark that the last of such parts have listed already: many slices of
+    // one array overlap.
     listed: Range = Range{ from: 0, to: 0 },
     // Before this cell lies what was gathered, below the next mark: nothing newer may come there.
     fixed: usize = 0,

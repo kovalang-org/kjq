@@ -3,8 +3,8 @@ import kjq::kind
 import kjq::query
 import std
 
-// Only the innermost operation can read two fields. Further right operands
-// are constants, so starting at the inner end preserves jq's right-first order.
+// Only the innermost operation can read two fields. Further right operands are constants, so
+// starting at the inner end preserves jq's right-first order.
 enum Source {
     Input,
     Field {
@@ -55,8 +55,8 @@ fn (m: Machine).source(id: u32, comparison: bool) ?Source {
     return null
 }
 
-// Append once per operator, never copy a child's code. Gaps, effects, and
-// expressions beyond the strict descent bound stay in the tree.
+// Append once per operator, never copy a child's code. Gaps, effects, and expressions beyond the
+// strict descent bound stay in the tree.
 fn (m: mut Machine)->prepare_scalars() {
     for i in 0..<m.program.nodes.len() {
         let node: Node = m.program.nodes[i]
@@ -213,8 +213,8 @@ fn (m: Machine).converted(source: Source, v: Value) f64 {
     }
 }
 
-// No allocation, retention or effects. A zero divisor needs the ordinary
-// operator, with the original operands, to produce the diagnostic.
+// No allocation, retention or effects. A zero divisor needs the ordinary operator, with the
+// original operands, to produce the diagnostic.
 fn accumulate(code: []Calculation, initial: f64, right: f64) ?f64 {
     var x: f64 = initial
     var y: f64 = right
@@ -332,8 +332,8 @@ fn transparent(node: u32) bool {
     return node == query::IDENTITY || node == query::EMPTY
 }
 
-// Bind a continuation on an identity edge; empty has no successor.
-// Only a single, path-independent test can be moved before a pipe.
+// Bind a continuation on an identity edge; empty has no successor. Only a single, path-independent
+// test can be moved before a pipe.
 fn (m: Machine).bind_pipe(pipe: Node, left: u32, right: u32) Node {
     let head: Node = m.program.nodes[usize(left)]
     match head {
@@ -446,8 +446,8 @@ fn (m: mut Machine)->test_scalar(last: u32, input: Value) bool!Stop {
     return result.is_truthy()
 }
 
-// `enter` forwards filter parameters with their original frame. Even when
-// another argument is a generator this one can still be a scalar test.
+// `enter` forwards filter parameters with their original frame. Even when another argument is a
+// generator this one can still be a scalar test.
 fn (m: Machine).test_index(id: u32, frame: u32) ?u32 {
     var node: Node = m.program.nodes[usize(id)]
     match node {

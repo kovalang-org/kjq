@@ -1,8 +1,8 @@
 import kjq::query
 
-// Follow call edges straight to the callee's body. Starting with every node marked,
-// remove leaves, then nodes with no remaining successor. Exactly the nodes from which
-// a cycle is reachable survive. Arguments are children of the call, not of the callee.
+// Follow call edges straight to the callee's body. Starting with every node marked, remove leaves,
+// then nodes with no remaining successor. Exactly the nodes from which a cycle is reachable
+// survive. Arguments are children of the call, not of the callee.
 fn (m: mut Machine)->mark_recursion() {
     if m.program.functions.len() == 0 {
         return
@@ -23,8 +23,8 @@ fn (m: mut Machine)->mark_recursion() {
         if parameters {
             break
         }
-        // A parameter can stand for any argument, including a call back to its
-        // caller. Only make that assumption if there really is a cycle.
+        // A parameter can stand for any argument, including a call back to its caller. Only make
+        // that assumption if there really is a cycle.
         for f in m.program.functions {
             if nodes[usize(f.body)] {
                 parameters = true

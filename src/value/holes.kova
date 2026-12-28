@@ -2,8 +2,8 @@ import kjq::kind
 
 // Taking a member out of a large object without moving the others.
 //
-// It leaves a hole: two `NULL` cells where its key and value were. An object that may have holes
-// is `is_plain`. Whoever reads its members by position needn't care (`cell_of`): next to the hash
+// It leaves a hole: two `NULL` cells where its key and value were. An object that may have holes is
+// `is_plain`. Whoever reads its members by position needn't care (`cell_of`): next to the hash
 // table lies a tree of counts, which finds the member at a position in a few steps. `settle` closes
 // the holes when a copy or more room is needed, so each hole costs its share once.
 //

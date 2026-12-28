@@ -4,8 +4,8 @@ import kjq::kind
 pub const OUTPUT: u32 = 1 << 31
 pub const WRITE: u32 = OUTPUT | NONE
 
-// Only the compact writer can receive one of these. Like other text it
-// lives in heap bytes; unlike a string it already includes its delimiters.
+// Only the compact writer can receive one of these. Like other text it lives in heap bytes; unlike
+// a string it already includes its delimiters.
 const SPAN: u8 = 7
 
 fn (p: Parser).span(s: []u8, at: mut usize, shift: usize, h: mut Heap, read: u32) ?Value {
@@ -18,8 +18,8 @@ fn (p: Parser).span(s: []u8, at: mut usize, shift: usize, h: mut Heap, read: u32
         }
         names = edge.names
     }
-    // If there are lookups too, make an immutable object run. Its first
-    // cell gives the writer the entire text; find sees the pairs after it.
+    // If there are lookups too, make an immutable object run. Its first cell gives the writer the
+    // entire text; find sees the pairs after it.
     let first: usize = h.cells.len()
     if read != NONE {
         h.cells->push(EMPTY_OBJECT)
@@ -42,9 +42,9 @@ fn (p: Parser).span(s: []u8, at: mut usize, shift: usize, h: mut Heap, read: u32
     return v
 }
 
-// A strict subset of the compact writer's language. A possible duplicate,
-// any different spelling or a short read sends the entire attempt back to
-// the parser. Like container, only append cells; the caller can undo that.
+// A strict subset of the compact writer's language. A possible duplicate, any different spelling or
+// a short read sends the entire attempt back to the parser. Like container, only append cells; the
+// caller can undo that.
 fn compact_end(s: []u8, start: usize, left: usize, names: u64, shift: usize, h: mut Heap) usize {
     let object: bool = s[start] == '{'
     let closer: u8 = closing_for(u64(u8(object)))
@@ -80,8 +80,8 @@ fn compact_end(s: []u8, start: usize, left: usize, names: u64, shift: usize, h: 
             if s[end +% 1] != ':' {
                 return 0
             }
-            // Hash up to eight bytes. Equal keys always give the same
-            // nonzero tag. A clash or a full probe window costs a fallback.
+            // Hash up to eight bytes. Equal keys always give the same nonzero tag. A clash or a
+            // full probe window costs a fallback.
             let n: usize = end -% key
             let word: u64 = u64.from_little_endian(s[key..<(key +% 8)])
             var prefix: u64 = word
@@ -124,8 +124,8 @@ fn compact_end(s: []u8, start: usize, left: usize, names: u64, shift: usize, h: 
             }
             i +%= 1
         } else if c -% '1' < 9 {
-            // No leading zero. The separator check rejects longer runs,
-            // exponents and empty fractions. Trailing zeroes stay.
+            // No leading zero. The separator check rejects longer runs, exponents and empty
+            // fractions. Trailing zeroes stay.
             let digits: u8x16 = u8x16.load(s[i..<(i +% 16)])
             i +%= (digits -% u8x16.filled('0') >= u8x16.filled(10)).first() ?? 16
             if s[i] == '.' {
@@ -172,8 +172,8 @@ fn compact_end(s: []u8, start: usize, left: usize, names: u64, shift: usize, h: 
     }
 }
 
-// Only an unobserved string can keep its JSON escapes. A non-ASCII
-// sequence must be valid: the regular parser would otherwise repair it.
+// Only an unobserved string can keep its JSON escapes. A non-ASCII sequence must be valid: the
+// regular parser would otherwise repair it.
 fn compact_quote(s: []u8, start: usize, escaped: bool) usize {
     var i: usize = start
     for i +% 16 <= s.len() {
@@ -216,9 +216,9 @@ fn compact_quote(s: []u8, start: usize, escaped: bool) usize {
     return 0
 }
 
-// The length of the valid non-ASCII character that four bytes, the first one
-// lowest, begin with, or 0. Each length is a constant behind a branch: one that
-// is computed would keep the next load waiting for it.
+// The length of the valid non-ASCII character that four bytes, the first one lowest, begin with,
+// or 0. Each length is a constant behind a branch: one that is computed would keep the next load
+// waiting for it.
 fn character_length(four: u32) usize {
     // C0 and C1 would spell ASCII.
     if (four & 0xC0E0) == 0x80C0 && (four & 0x1E) != 0 {

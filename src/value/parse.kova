@@ -35,8 +35,8 @@ struct Outer {
     keys: Keys,
 }
 
-// What is known of the keys an object has so far. Each sets a bit in both sets, and only one that finds
-// both set may be a repeated one: hardly any object has to be searched for them.
+// What is known of the keys an object has so far. Each sets a bit in both sets, and only one that
+// finds both set may be a repeated one: hardly any object has to be searched for them.
 struct Keys {
     starts: u64 = 0,
     ends: u64 = 0,
@@ -101,8 +101,8 @@ fn fault(message: String, end: usize) Fault {
     return Fault{ message: message.clone(), end: end }
 }
 
-// Specialize the same grammar once for building a whole value. In that
-// mode neither a projection nor a stream event can interrupt the loop.
+// Specialize the same grammar once for building a whole value. In that mode neither a projection
+// nor a stream event can interrupt the loop.
 interface Destination {
     fn Self.selective() bool
 }
@@ -119,12 +119,12 @@ fn Selective.selective() bool {
     return true
 }
 
-// Reads on from `at` until a value at the top is complete. Null if `bytes` end before: then `at`
-// is where the text of the next call has to start, unless `is_last`.
+// Reads on from `at` until a value at the top is complete. Null if `bytes` end before: then `at` is
+// where the text of the next call has to start, unless `is_last`.
 //
 // In whole containers, copy tokens in runs: a token at `k` of `bytes` will be at `k + shift`.
-// Whoever reads a text before, or adds another, copies first. In projected containers, settle
-// one token at a time so there is no pending run across a gap.
+// Whoever reads a text before, or adds another, copies first. In projected containers, settle one
+// token at a time so there is no pending run across a gap.
 fn (p: mut Parser)->next(bytes: []u8, at: mut usize, is_last: bool, h: mut Heap) ?Value!Fault {
     // A failed output span also falls back to keeping the entire root.
     if !p.stream.is_on && (p.root == WHOLE || (p.root & OUTPUT) != 0) {
@@ -153,8 +153,8 @@ fn (p: mut Parser)->walk<D: Destination>(
         let c: u8 = bytes[i]
         if D.selective() {
             if p.read != WHOLE {
-                // Projected frames settle each token below. Leave out punctuation
-                // and whitespace too, even when a discarded array spans many reads.
+                // Projected frames settle each token below. Leave out punctuation and whitespace
+                // too, even when a discarded array spans many reads.
                 shift = h.bytes.len() -% i
                 if p.discarded.open || (c == '"' && p.discards_token()) {
                     if !try p.discarded->scan(bytes, mut i, mut h) {
@@ -287,9 +287,9 @@ fn (p: mut Parser)->walk<D: Destination>(
                     && (p.place == Place.Item || p.place == Place.MemberValue)
                     && !p.has_value
                 ) {
-                    // The root didn't fit in a span, but its children still can, unless they
-                    // are indented. The run of pending text goes on through one, so there is
-                    // nothing to copy or undo.
+                    // The root didn't fit in a span, but its children still can, unless they are
+                    // indented. The run of pending text goes on through one, so there is nothing to
+                    // copy or undo.
                     if p.pause > 0 {
                         p.pause -%= 1
                     } else if p.depth + 128 < MAX_PARSE_DEPTH {
@@ -339,8 +339,8 @@ fn (p: mut Parser)->walk<D: Destination>(
             }
             _ => {
                 var end: usize = i
-                // An exponent changes the spelling, not the stored digits. Keep
-                // it in the pending text run; only the writer needs its value.
+                // An exponent changes the spelling, not the stored digits. Keep it in the pending
+                // text run; only the writer needs its value.
                 var plain: bool = true
                 if offset == 1 {
                     end = text::plain_number_end(bytes, i)
@@ -461,8 +461,8 @@ fn (p: mut Parser)->walk<D: Destination>(
     return null
 }
 
-// Indentation is usually a run of just one byte. Switch to the general
-// whitespace scan on a change of indentation, not once per vector.
+// Indentation is usually a run of just one byte. Switch to the general whitespace scan on a change
+// of indentation, not once per vector.
 fn indentation(bytes: []u8, at: usize) usize {
     if !is_space(bytes[at]) {
         return at
@@ -501,9 +501,9 @@ fn (h: mut Heap)->copy_text(bytes: []u8, from: usize, to: usize) {
     }
 }
 
-// At the start of a whole array, settle plain numbers directly into the
-// open frame. A cut, exponent or unexpected separator leaves the entire
-// token to walk. The normal close still checks and pops the frame.
+// At the start of a whole array, settle plain numbers directly into the open frame. A cut, exponent
+// or unexpected separator leaves the entire token to walk. The normal close still checks and pops
+// the frame.
 fn (p: mut Parser)->number_run(bytes: []u8, start: usize, shift: usize) usize {
     var i: usize = start
     for i < bytes.len() && (bytes[i] -% '0' < 10 || bytes[i] == '-') {
@@ -531,8 +531,8 @@ fn (p: mut Parser)->open(place: Place, end: usize, read: u32) !Fault {
     }
     p.outer->push(Outer{ read: p.read, place: p.place, first: p.first, keys: p.keys })
     p.keys = Keys{ .. }
-    // A span needs the complete container in one piece. On fallback
-    // keep it whole, including any fields not otherwise inspected.
+    // A span needs the complete container in one piece. On fallback keep it whole, including any
+    // fields not otherwise inspected.
     p.read = read
     if (read & OUTPUT) != 0 {
         p.read = WHOLE
@@ -711,8 +711,8 @@ fn ascii_end(bytes: []u8, from: usize) usize {
     return plain_end(bytes, until, true)
 }
 
-// Offsets in this parser's input buffer. A failed projection can send
-// us back before the start of the last checked run.
+// Offsets in this parser's input buffer. A failed projection can send us back before the start of
+// the last checked run.
 struct Checked {
     start: usize = 0,
     end: usize = 0,
@@ -759,8 +759,8 @@ struct Token {
     is_plain: bool = true,
 }
 
-// Keep scanning to the unescaped quote even on error: that is where jq
-// reports it. At most a partial character remains undecided on refill.
+// Keep scanning to the unescaped quote even on error: that is where jq reports it. At most a
+// partial character remains undecided on refill.
 fn (token: mut Token)->scan_string(bytes: []u8) bool {
     var i: usize = token.end
     if token.is_plain {
@@ -819,9 +819,9 @@ fn (token: mut Token)->scan_string(bytes: []u8) bool {
     return false
 }
 
-// Adds the text of a string token, `bytes[from..<end]`, to the heap's. `plain` is where the
-// scan stopped at an escape or a broken character, if that is known. Returns jq's words for the
-// first thing wrong with it.
+// Adds the text of a string token, `bytes[from..<end]`, to the heap's. `plain` is where the scan
+// stopped at an escape or a broken character, if that is known. Returns jq's words for the first
+// thing wrong with it.
 fn (h: mut Heap)->unescape(
     bytes: []u8,
     from: usize,

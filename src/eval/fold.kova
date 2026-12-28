@@ -4,8 +4,8 @@ import kjq::value
 import std
 import std::stack
 
-// Whether a filter, the source of a fold, surely doesn't look at its input. Then the first state can
-// be the input itself, to be changed in place: `reduce range(9) as $i (.; …)`.
+// Whether a filter, the source of a fold, surely doesn't look at its input. Then the first state
+// can be the input itself, to be changed in place: `reduce range(9) as $i (.; …)`.
 fn (m: Machine).ignores_input(first: u32) bool {
     var id: u32 = first
     for {

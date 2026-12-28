@@ -1,5 +1,5 @@
-// Adapted from jq’s src/builtin.jq, plus wrappers for native built-ins.
-// A definition is parsed only if a filter uses it.
+// Adapted from jq’s src/builtin.jq, plus wrappers for native built-ins. A definition is parsed only
+// if a filter uses it.
 fn definition(name: String) ?String {
     match name {
         "_strindices/1" => {

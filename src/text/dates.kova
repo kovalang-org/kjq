@@ -1,8 +1,8 @@
 import std::ascii
 import std::math
 
-// jq's dates, on the proleptic Gregorian calendar, with the names of the C locale. jq leaves
-// them to the C library; `PORTING.md` lists what of glibc's is left out here.
+// jq's dates, on the proleptic Gregorian calendar, with the names of the C locale. jq leaves them
+// to the C library; `PORTING.md` lists what of glibc's is left out here.
 
 /// A moment as jq takes it apart: the year, the month from 0, the day of the month from 1, hours,
 /// minutes, seconds, the day of the week from Sunday, 0, and the day of the year from 0.
@@ -81,8 +81,8 @@ pub fn (z: Zone).localtime(seconds: f64) ?BrokenTime {
     return broken
 }
 
-/// `mktime`; null for the second before 1970 or if the normalized year overflows.
-/// `time` is what the array holds, 8 numbers or fewer, none a NaN; fractions are dropped.
+/// `mktime`; null for the second before 1970 or if the normalized year overflows. `time` is what
+/// the array holds, 8 numbers or fewer, none a NaN; fractions are dropped.
 pub fn mktime(time: []f64) ?f64 {
     let seconds: i64 = seconds_of(time)
     if seconds == -1 || !fits_calendar(seconds) {
@@ -228,8 +228,8 @@ pub fn (z: mut Zone)->append_strftime(out: mut String, time: []f64, format: Stri
         d.name = offset.name.clone()
         d.east = offset.east
         d.wall = d.epoch + d.east
-        // %s calls mktime again on the normalized fields, so after a gap
-        // the next ambiguous time sees the offset on the chosen side.
+        // %s calls mktime again on the normalized fields, so after a gap the next ambiguous time
+        // sees the offset on the chosen side.
         if d.wall != wall && uses_epoch(format) {
             z.guess = d.east
         }

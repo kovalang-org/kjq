@@ -3,8 +3,8 @@ import std
 import std::testing
 import kjq::query
 
-// Look before evaluation too: a test that kept every input whole would
-// otherwise pass even if the optimization never ran.
+// Look before evaluation too: a test that kept every input whole would otherwise pass even if the
+// optimization never ran.
 fn projected(source: String, input: String, io: std::Io) String {
     var m = Machine.new()
     let loaded: !query::Refused = m->load(source, [], [], io)

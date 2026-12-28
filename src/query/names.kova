@@ -36,8 +36,8 @@ struct Reference {
     node: u32,
     used_in: usize,
     defined_in: usize,
-    // For a variable, its name and 1 + the index in `Parser.names` of what it means, 0 for
-    // nothing. `usize.MAX` if no pattern may change that.
+    // For a variable, its name and 1 + the index in `Parser.names` of what it means, 0 for nothing.
+    // `usize.MAX` if no pattern may change that.
     start: usize = 0,
     end: usize = 0,
     name: usize = usize.MAX,
@@ -267,8 +267,8 @@ fn (parser: mut Parser)->show_to_keys(mark: usize, first_reference: usize) {
     }
 }
 
-// Where a variable is more than once in a pattern without `?//`, jq keeps the first value it
-// comes to. The others go to slots that nothing reads.
+// Where a variable is more than once in a pattern without `?//`, jq keeps the first value it comes
+// to. The others go to slots that nothing reads.
 fn (parser: mut Parser)->keep_first(id: u32, seen: mut List<u32>) {
     let pattern: Pattern = parser.program.patterns[usize(id)]
     match pattern {

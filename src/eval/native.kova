@@ -165,8 +165,8 @@ fn (m: mut Machine)->numeric_key(plan: NumericKey, item: Value) ?f64 {
     return null
 }
 
-// Only prepared arithmetic and its leaf sources can be probed. Neither
-// publishes values or errors, so a miss can restart at the first item.
+// Only prepared arithmetic and its leaf sources can be probed. Neither publishes values or errors,
+// so a miss can restart at the first item.
 fn (m: mut Machine)->numeric_order(id: u32, f: u32, input: Value) ?Value!Stop {
     let node: Node = m.program.nodes[usize(f)]
     let plan: NumericKey
@@ -186,8 +186,8 @@ fn (m: mut Machine)->numeric_order(id: u32, f: u32, input: Value) ?Value!Stop {
         GROUP_BY => output = builtin::Output.Groups
         UNIQUE_BY => output = builtin::Output.Unique
         MIN_BY, MAX_BY => {
-            // Comparing exact doubles cannot fail. Keep only the position:
-            // the first minimum wins, but the last maximum does.
+            // Comparing exact doubles cannot fail. Keep only the position: the first minimum wins,
+            // but the last maximum does.
             var best: f64 = 0.0
             var winner: usize = 0
             for i in 0..<input.len() {
@@ -290,8 +290,8 @@ fn (m: mut Machine)->search(
     return found
 }
 
-// `sub` and `gsub`: the results in an array. Those of the replacement, too, are arrays, one for each
-// match.
+// `sub` and `gsub`: the results in an array. Those of the replacement, too, are arrays, one for
+// each match.
 fn (m: mut Machine)->substitute(
     function: builtin::RegexFunction,
     arguments: u32,

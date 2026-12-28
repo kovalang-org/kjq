@@ -6,9 +6,9 @@ enum Unbounded implements std::Error {
     ReadsAll,
 }
 
-/// For ordinary JSON only, after loading the program. Work backwards from
-/// what is needed of each result. Unknown code anywhere can read another
-/// input (even `.x | input`), so abandon the entire plan on failure.
+/// For ordinary JSON only, after loading the program. Work backwards from what is needed of each
+/// result. Unknown code anywhere can read another input (even `.x | input`), so abandon the entire
+/// plan on failure.
 pub fn (m: mut Machine)->project_inputs() {
     var plan = Plan{ .. }
     let style: value::Style = m.output.style
@@ -56,8 +56,8 @@ fn (p: mut Plan)->both(a: u32, b: u32) u32 {
     return result | output
 }
 
-// Constructors can carry opaque items only straight to the writer. If
-// anything inspects the result, all its items must be ordinary values.
+// Constructors can carry opaque items only straight to the writer. If anything inspects the result,
+// all its items must be ordinary values.
 fn items_need(need: u32) u32 {
     if need == value::WRITE {
         return need
@@ -75,9 +75,8 @@ fn (p: mut Plan)->reads(q: query::Program, id: u32, need: u32, depth: usize) u32
     match node {
         Node.Identity => return need
         Node.Empty, Node.Null, Node.Boolean, Node.String, Node.Number => return value::NONE
-        // Failed string and numeric lookups show only the type of the
-        // container, not its contents. Iteration errors can show the
-        // input, but only for scalars, which are never projected.
+        // Failed string and numeric lookups show only the type of the container, not its contents.
+        // Iteration errors can show the input, but only for scalars, which are never projected.
         Node.Field => {
             let key: String = q.strings[usize(node.name)].clone()
             let read: u32 = p->add(value::Read{ key: own key, child: need, .. })

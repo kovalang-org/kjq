@@ -543,8 +543,8 @@ struct Captures {
     aheads: List<usize>,
 }
 
-// Where the group `number` of a match has to end, for what is given back: the line feed after a `$`,
-// and what a lookahead read, but for the groups inside the lookahead.
+// Where the group `number` of a match has to end, for what is given back: the line feed after a
+// `$`, and what a lookahead read, but for the groups inside the lookahead.
 fn (g: Captures).end_of(m: regex::Groups, number: usize) usize {
     var end: usize = m.end
     for i in g.ends {
@@ -568,8 +568,8 @@ fn (g: mut Captures)->add(name: String) {
     g.names->push(name.clone())
 }
 
-// Adds the group that `rest` starts with, `(?<name>`, and returns the length of that. std has no `-`
-// in a name and no name twice, so it isn't told the name.
+// Adds the group that `rest` starts with, `(?<name>`, and returns the length of that. std has no
+// `-` in a name and no name twice, so it isn't told the name.
 fn (g: mut Captures)->add_named(rest: String) usize!BadPattern {
     let end: usize = rest.index_of(">") ?? rest.len()
     let name: String = rest[3..<end]
@@ -594,8 +594,8 @@ struct Open {
 
 const AHEAD_INSIDE: String = "(?= before the end of the pattern is not supported"
 
-// Writes a pattern in the syntax of `std::regex`. Most of Oniguruma's, `ONIG_SYNTAX_PERL_NG`, is the
-// same there, or an error; this rewrites what isn't.
+// Writes a pattern in the syntax of `std::regex`. Most of Oniguruma's, `ONIG_SYNTAX_PERL_NG`, is
+// the same there, or an error; this rewrites what isn't.
 fn translate(source: String, out: mut String) Captures!BadPattern {
     var groups = Captures{
         count: 0,
@@ -607,8 +607,8 @@ fn translate(source: String, out: mut String) Captures!BadPattern {
     var is_extended: bool = out.contains("x")
     // The groups that are open, the pattern itself first.
     var open: List<Open> = List<Open>.from([Open{ is_extended: is_extended, .. }])
-    // Whether a lookahead has just ended: only the end of an alternative, a group or the pattern can
-    // follow it.
+    // Whether a lookahead has just ended: only the end of an alternative, a group or the pattern
+    // can follow it.
     var is_ahead = false
     var is_in_class = false
     var at: usize = 0

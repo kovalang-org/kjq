@@ -3,15 +3,15 @@
 // A `Value` is 16 bytes that copy freely. What doesn't fit, texts, items and members, lies in the
 // `Heap` that made it, so keeping a value a second time costs the same however large it is.
 //
-// The heap changes a container in place when nobody else can see the change, and copies it otherwise.
-// A place past the end of what all others see is free: a longer array or object may share the cells
-// of the shorter one. Anything else changes in place only if nobody else has the container, which two
-// marks tell. A value read out of a container is lent: it still belongs there. Storing a lent value
-// (`array`, `push`, `put` do it, `keep` does it for a list of your own) marks the container it names
-// as shared, and what a shared one has is never changed again.
-// So the holder of a value that isn't lent must not use it twice: pass `v.lent()` to whoever only
-// looks, or `keep` that and hold on to it. What was lent is good until its owner is changed. A heap
-// built for development or tests panics where this was forgotten (`checked.kova`).
+// The heap changes a container in place when nobody else can see the change, and copies it
+// otherwise. A place past the end of what all others see is free: a longer array or object may
+// share the cells of the shorter one. Anything else changes in place only if nobody else has the
+// container, which two marks tell. A value read out of a container is lent: it still belongs there.
+// Storing a lent value (`array`, `push`, `put` do it, `keep` does it for a list of your own) marks
+// the container it names as shared, and what a shared one has is never changed again. So the holder
+// of a value that isn't lent must not use it twice: pass `v.lent()` to whoever only looks, or
+// `keep` that and hold on to it. What was lent is good until its owner is changed. A heap built for
+// development or tests panics where this was forgotten (`checked.kova`).
 //
 // Nothing is freed one by one. A loop that makes garbage takes a `mark` before it starts and calls
 // `release` after a pass.
@@ -42,8 +42,8 @@ pub struct Value {
     is_lent: bool,
     // An array whose items are some of another array's, a shared one: it has no header of its own.
     is_part: bool,
-    // Bytes of text, items, or cells of an object: two for a member. An odd
-    // object run starts with its compact span. A number without a text has 0.
+    // Bytes of text, items, or cells of an object: two for a member. An odd object run starts with
+    // its compact span. A number without a text has 0.
     size: u32,
     // Where the text or the items start in the heap; the bits of a number without a text.
     at: u64,

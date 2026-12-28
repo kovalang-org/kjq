@@ -22,8 +22,8 @@ pub fn (h: mut Heap)->array(items: []Value) Value {
     return h->add_run(kind::ARRAY, items, true)
 }
 
-/// An unpublished tail of the heap. Until close or discard, only read values and
-/// append items: no other allocation, mark or release may intervene.
+/// An unpublished tail of the heap. Until close or discard, only read values and append items: no
+/// other allocation, mark or release may intervene.
 pub struct ArrayRun {
     at: usize,
 }
@@ -53,8 +53,8 @@ pub fn (h: mut Heap)->close_array(run: ArrayRun) Value {
     return all
 }
 
-/// Take the single completed run after any intervening releases moved it.
-/// An empty operand may have prevented the producer from running at all.
+/// Take the single completed run after any intervening releases moved it. An empty operand may have
+/// prevented the producer from running at all.
 pub fn (h: mut Heap)->take_array(start: usize) Value {
     if h.gathered.len() == start {
         return EMPTY_ARRAY
@@ -63,8 +63,8 @@ pub fn (h: mut Heap)->take_array(start: usize) Value {
 }
 
 /// Begins an array whose items come one by one, from a loop that releases what it leaves behind.
-/// `gather` adds an item, and `gathered_array` makes the array of all since `start`. Other arrays may
-/// be made so in between.
+/// `gather` adds an item, and `gathered_array` makes the array of all since `start`. Other arrays
+/// may be made so in between.
 pub fn (h: Heap).start_array() usize {
     return h.gathered.len()
 }

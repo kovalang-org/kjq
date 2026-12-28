@@ -134,8 +134,8 @@ pub fn (h: mut Heap)->put(v: Value, name: Value, item: Value) Value {
     return longer
 }
 
-/// The value of the member `key`, a string, to be changed and given back with `put`, as `take_item`; null if
-/// there is none.
+/// The value of the member `key`, a string, to be changed and given back with `put`, as
+/// `take_item`; null if there is none.
 pub fn (h: mut Heap)->take_member(v: Value, key: Value) ?Value {
     let i: ?usize = h.find(v, h.text(key))
     if i == null {
@@ -144,8 +144,8 @@ pub fn (h: mut Heap)->take_member(v: Value, key: Value) ?Value {
     return h->take(v, i + 1)
 }
 
-/// The cells where an object's members start, for `key_in` and `member_in` until the object changes:
-/// to go through all costs less than by position.
+/// The cells where an object's members start, for `key_in` and `member_in` until the object
+/// changes: to go through all costs less than by position.
 pub fn (h: Heap).members(v: Value) List<u32> {
     h.check(v)
     var cells = List<u32>.new()

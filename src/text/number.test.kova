@@ -111,8 +111,8 @@ test "more than 17 digits are rounded to 17 first" {
 }
 
 test "rounding on input can make or break a tie at 17 digits" {
-    // Give the input room for two more digits instead of another 147 million.
-    // At .50, .501 rounds down to the tie while .505 rounds past it.
+    // Give the input room for two more digits instead of another 147 million. At .50, .501 rounds
+    // down to the tie while .505 rounds past it.
     testing::expect(!rounds_up("5.01", false, 2))
     testing::expect(rounds_up("505", false, 2))
     testing::expect(rounds_up("501", false, 3))

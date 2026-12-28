@@ -1,9 +1,9 @@
-// Going deeper than one stack holds. A task has a stack of its own, 8 MiB: what is deeper goes on in
-// one, while the caller waits for it.
+// Going deeper than one stack holds. A task has a stack of its own, 8 MiB: what is deeper goes on
+// in one, while the caller waits for it.
 //
-// Every recursion goes through `one`, `scoped`, `run` or `emit`, and each of them looks first whether the stack is
-// low. What is left then is enough for one more step and all it calls: a regular expression, say, is
-// read by a recursion of its own.
+// Every recursion goes through `one`, `scoped`, `run` or `emit`, and each of them looks first
+// whether the stack is low. What is left then is enough for one more step and all it calls: a
+// regular expression, say, is read by a recursion of its own.
 
 import kjq::value
 import std
@@ -13,11 +13,13 @@ const NESTED: usize = 8
 
 const MAX_STACKS: usize = 512
 
-// Inside another program: a thread that can't be had would end that, too, and it has a use for its own.
+// Inside another program: a thread that can't be had would end that, too, and it has a use for its
+// own.
 const MAX_EMBEDDED_STACKS: usize = 64
 
-// Whether this is likely to be in a recursion. What calls leave behind at the top goes with the next
-// pass of the loop they are in; moving a large result out of it there would be work for nothing.
+// Whether this is likely to be in a recursion. What calls leave behind at the top goes with the
+// next pass of the loop they are in; moving a large result out of it there would be work for
+// nothing.
 fn (m: Machine).is_nested() bool {
     // Checked at every call.
     return value::IS_CHECKED || m.depth >= NESTED || m.stacks > 0

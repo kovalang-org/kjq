@@ -78,8 +78,8 @@ test "a string prefix is proved for every key, and never decides a tie" {
             keys->push(h->string("${start}${a}-0123456789abc${b}${513 - i}"))
         }
         try check_stability(mut h, keys)
-        // Late failure of the high-nibble check, a short suffix, and a late
-        // mismatch in the shared prefix must all change the whole column.
+        // Late failure of the high-nibble check, a short suffix, and a late mismatch in the shared
+        // prefix must all change the whole column.
         keys[512] = h->string("${start}0-0123456789abcZ")
         try check_stability(mut h, keys)
         keys[511] = h->string("${start}0")

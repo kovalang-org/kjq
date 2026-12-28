@@ -7,8 +7,8 @@ pub struct Heap {
     // before the header, which says where its table lies in `tables`.
     cells: List<Value>,
     bytes: String,
-    // Hash tables of large objects: a member's position plus 1, or 0. A power of two each, and after
-    // it the counts of `holes.kova`.
+    // Hash tables of large objects: a member's position plus 1, or 0. A power of two each, and
+    // after it the counts of `holes.kova`.
     tables: List<u32>,
     // `release` leaves garbage alone until there are this many bytes of it.
     least_garbage: usize,
@@ -41,8 +41,8 @@ fn (v: Value).is_free() bool {
     return v.kind == kind::NULL && v.is_part
 }
 
-// Stands for an item that nobody saw at the last release: longer values that shared the run are gone.
-// Not `FREE`, as an object's table may still name the place.
+// Stands for an item that nobody saw at the last release: longer values that shared the run are
+// gone. Not `FREE`, as an object's table may still name the place.
 const UNSEEN: Value = Value{
     kind: kind::NULL,
     is_plain: false,
@@ -118,8 +118,8 @@ fn (h: mut Heap)->parsed_array(items: []Value) Value {
     return h->add_run(kind::ARRAY, items, false)
 }
 
-// Arrays of any size and objects of at most `LINEAR` cells need no table. Their value,
-// before we set its position, is also the run header. Parser items are already owned.
+// Arrays of any size and objects of at most `LINEAR` cells need no table. Their value, before we
+// set its position, is also the run header. Parser items are already owned.
 fn (h: mut Heap)->add_run(kind: u8, items: []Value, may_be_lent: bool) Value {
     var v: Value = EMPTY_ARRAY
     v.kind = kind
@@ -127,8 +127,8 @@ fn (h: mut Heap)->add_run(kind: u8, items: []Value, may_be_lent: bool) Value {
         return v
     }
     v.size = u32(items.len())
-    // Reserve as in open_run: keep the header and its items in one growth step,
-    // with room for the next header too.
+    // Reserve as in open_run: keep the header and its items in one growth step, with room for the
+    // next header too.
     h.cells->reserve(items.len() + 2)
     h.cells->push(v)
     v.at = u64(h.cells.len())
@@ -191,8 +191,8 @@ fn (h: mut Heap)->with_room(whole: Value, cells: usize) Value {
     if cells <= old && !is_tight {
         return v
     }
-    // Grow a large object to fit its new hash table. Otherwise the same
-    // table size can cost two copies and two rounds of hashing every key.
+    // Grow a large object to fit its new hash table. Otherwise the same table size can cost two
+    // copies and two rounds of hashing every key.
     if v.kind == kind::OBJECT && cells > LINEAR && !is_tight {
         return h->copy_run(v, 0, usize(v.size), table_size(cells), true)
     }

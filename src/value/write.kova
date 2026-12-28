@@ -190,8 +190,8 @@ fn (h: Heap).write_nested(out: mut String, value: Value, style: Style, colors: [
     }
 }
 
-// With neither colors nor a separate member order, stay on this level through strings
-// and numbers with their final spelling. Return the first item that needs the full writer.
+// With neither colors nor a separate member order, stay on this level through strings and numbers
+// with their final spelling. Return the first item that needs the full writer.
 fn (h: Heap).write_items(out: mut String, level: mut Level, depth: usize, style: Style) ?Value {
     for level.next < level.end {
         if level.written > 0 {

@@ -4,8 +4,8 @@ import std
 import std::fs
 import std::testing
 
-// What the filter gives for each value in `input`, on one line each: its results, and its error if it
-// ends in one.
+// What the filter gives for each value in `input`, on one line each: its results, and its error if
+// it ends in one.
 fn run(source: String, input: String, io: std::Io) String {
     return Machine.new().run_in(source, input, io)
 }
@@ -275,8 +275,8 @@ test "assignments" (sim: testing::World) {
 }
 
 test "only calls that can reach a cycle need the small entry" (sim: testing::World) {
-    // The names after the separator are the marked function bodies, including
-    // local definitions and the ones loaded from the built-in library.
+    // The names after the separator are the marked function bodies, including local definitions and
+    // the ones loaded from the built-in library.
     let cases = """
         def a: .; def b: a; b => -
         def a: a; def b: a; def c: .; b => a b
@@ -316,8 +316,8 @@ test "only calls that can reach a cycle need the small entry" (sim: testing::Wor
     }
 }
 
-// Two stacks leave room for the pending work, but not a full expression
-// dispatcher per level. Development builds also keep heap-use checks live.
+// Two stacks leave room for the pending work, but not a full expression dispatcher per level.
+// Development builds also keep heap-use checks live.
 test "pending expressions fit their stack budget" (sim: testing::World) {
     let cases = """
         8000 .+1|f|.+1 => 8000

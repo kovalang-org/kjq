@@ -73,6 +73,7 @@ pub struct Machine {
     pub heap: Heap,
     program: query::Program,
     // For each of the program's nodes and patterns.
+    heights: List<u8>,
     counts: List<Count>,
     pattern_counts: List<Count>,
     // Whether the program has `input`, `debug` or `stderr`.
@@ -132,6 +133,7 @@ pub fn Machine.new() Machine {
     return Machine{
         heap: Heap.new(),
         program: query::Program.new(),
+        heights: List<u8>.new(),
         counts: List<Count>.new(),
         pattern_counts: List<Count>.new(),
         reads_or_prints: false,
@@ -239,14 +241,14 @@ fn (m: Machine).argument(frame: u32, levels: u32, index: u32) Argument {
 }
 
 fn (m: Machine).is_single(node: u32, frame: u32) bool {
-    let count: Count = m.counts[usize(node)]
-    return count.is_single(m.frames[usize(frame)])
+    return m.single_in(m.counts[usize(node)], frame)
 }
 
-fn (count: Count).is_single(frame: Frame) bool {
+// Only a filter parameter needs to look up the caller's frame.
+fn (m: Machine).single_in(count: Count, frame: u32) bool {
     match count {
         Count.One => return true
-        Count.ByArguments => return frame.is_single
+        Count.ByArguments => return m.frames[usize(frame)].is_single
         Count.Many => return false
     }
 }

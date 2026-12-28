@@ -113,7 +113,7 @@ fn (m: mut Machine)->first(
     io: std::Io,
 ) Value!Stop {
     if m.is_single(node, frame) {
-        return try m->one(node, frame, input, tracks, io)
+        return try m->descend(node, frame, input, tracks, io)
     }
     let place: usize = m.kept.len()
     m.kept->push(NULL)
@@ -133,7 +133,7 @@ fn (m: mut Machine)->first(
 // `last(f)`. As in jq it is no path, even if `f` is.
 fn (m: mut Machine)->last(node: u32, frame: u32, input: Value, io: std::Io) Value!Stop {
     if m.is_single(node, frame) {
-        return try m->one(node, frame, input, false, io)
+        return try m->descend(node, frame, input, false, io)
     }
     let place: usize = m.kept.len()
     m.kept->push(NULL)

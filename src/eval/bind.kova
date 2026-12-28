@@ -10,7 +10,7 @@ struct Unpacking {
 }
 
 fn (m: Machine).is_simple(pattern: u32, frame: u32) bool {
-    return m.pattern_counts[usize(pattern)].is_single(m.frames[usize(frame)])
+    return m.single_in(m.pattern_counts[usize(pattern)], frame)
 }
 
 // Sets the variables of a simple pattern: one that matches in only one way.

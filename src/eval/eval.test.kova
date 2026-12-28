@@ -221,6 +221,18 @@ test "assignments" (sim: testing::World) {
         """, sim.io())
 }
 
+// The addition waits for the call, so every level still occupies stack space.
+test "non-tail calls fit in two stacks" (sim: testing::World) {
+    var m = Machine.new()
+    m.stacks = MAX_STACKS - 1
+    if value::IS_CHECKED {
+        // Development builds keep more on the stack to check each use of a value.
+        m.stacks = MAX_STACKS - 12
+    }
+    let source = "def f: if . < 8000 then 1 + (.+1 | f) else 0 end; f"
+    testing::expect((own m).run_in(source, "0", sim.io()) == "8000")
+}
+
 // Each repeats a step inside itself without end. None may overflow the stack.
 test "recursion without end is an error" (sim: testing::World) {
     let steps: [19]String = [
@@ -373,4 +385,38 @@ test "inside another program" (sim: testing::World) {
 fn (m: mut Machine)->collect_shown(v: Value, _: std::Io) !Stop {
     let text: String = m.shown(v)
     m.output.collected->append(text)
+}
+
+test "numeric operators compare digits when both numbers still have them" (sim: testing::World) {
+    expect_all("""
+        [. > 1, . >= 2, . == 2, . != 2, . < 2, . <= 2] => 2 => [true,true,true,false,false,true]
+        [. == 9007199254740992, . > 9007199254740992] => 9007199254740993 => [false,true]
+        [nan%0, 1%nan, infinite%2, (-infinite) % -1, (-7)%3, (-6)%3, 9223372036854775808%3] => null => [null,null,1,0,-1,0,1]
+        try (1 % 0.5) catch . => null => "number (1) and number (0.5) cannot be divided (remainder) because the divisor is zero"
+        [nan < nan, nan <= 0, nan == nan, nan != nan, 0 > nan, 0 >= nan] => null => [true,true,false,true,true,true]
+        """, sim.io())
+}
+
+test "bindings and filter arguments use their own frames" (sim: testing::World) {
+    expect_all("""
+        def f(g): 9 as $x | g + $x; 3 as $x | f($x) => null => 12
+        def f(g): . + g; [f(empty), f(1,2), try f(error("x")) catch .] => 3 => [4,5,"x"]
+        def f(g): . as $x | if . > 0 then .-1 | f(g) else g + $x end; 7 as $x | f($x) => 10000 => 7
+        def f(g): path(g); "a" as $k | f(.[$k].b) => {} => ["a","b"]
+        "k" as $k | . as {($k): $x} | $x + .k => {"k":2} => 4
+        """, sim.io())
+}
+
+test "single expressions borrow until the last use and stop in operand order" (
+    sim: testing::World,
+) {
+    expect_all("""
+        try ((1/0) + (2%0)) catch . => null => "number (2) and number (0) cannot be divided (remainder) because the divisor is zero"
+        [try ((1,2) + (3,4,error("x"))) catch .] => null => [4,5,5,6,"x"]
+        [false and (1/0), true or (1/0), 1 // (1/0), if false then 1/0 else 4 end] => null => [false,true,1,4]
+        (.+[3]) + . => [1,2] => [1,2,3,1,2]
+        (.a.b = 3) + .a => {"a":{"b":2}} => {"a":{"b":3},"b":2}
+        path(.a[.i].b) => {"i":0} => ["a",0,"b"]
+        """, sim.io())
+    testing::expect(run(".${"+1".repeat(20_000)}", "0", sim.io()) == "20000")
 }

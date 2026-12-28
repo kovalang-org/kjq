@@ -161,19 +161,26 @@ pub fn remainder(h: mut value::Heap, a: value::Value, b: value::Value) value::Va
     if a.kind != kind::NUMBER || b.kind != kind::NUMBER {
         return pair_error(mut h, a, b, "cannot be divided (remainder)")
     }
-    let x: f64 = h.number(a)
-    let y: f64 = h.number(b)
+    let result: ?f64 = number_remainder(h.number(a), h.number(b))
+    if result == null {
+        return pair_error(mut h, a, b, "cannot be divided (remainder) because the divisor is zero")
+    }
+    return value::Value.number(result)
+}
+
+/// Null if the divisor is zero after truncation. NaN takes precedence even then.
+pub fn number_remainder(x: f64, y: f64) ?f64 {
     if math::is_nan(x) || math::is_nan(y) {
-        return value::Value.number(f64.NAN)
+        return f64.NAN
     }
     let by: i64 = whole(y)
     if by == 0 {
-        return pair_error(mut h, a, b, "cannot be divided (remainder) because the divisor is zero")
+        return null
     }
     if by == -1 {
-        return value::Value.number(0.0)
+        return 0.0
     }
-    return value::Value.number(f64(whole(x) % by))
+    return f64(whole(x) % by)
 }
 
 fn whole(x: f64) i64 {

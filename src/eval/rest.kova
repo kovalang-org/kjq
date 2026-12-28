@@ -135,8 +135,7 @@ fn (m: mut Machine)->run_with(
 
 // Goes on with a result. Never ends in `Stop.None`: it would end what gives the results.
 fn (m: mut Machine)->emit(next: u32, result: Value, io: std::Io) !Stop {
-    let rest: Rest = m.rests[usize(next)]
-    match rest.step {
+    match m.rests[usize(next)].step {
         Step.Gather => {
             m.heap->gather(result)
             return
@@ -153,7 +152,7 @@ fn (m: mut Machine)->emit(next: u32, result: Value, io: std::Io) !Stop {
     }
     let depth: usize = m.depth
     m.depth += 1
-    let ended: !Stop = m->go_on(rest, result, io)
+    let ended: !Stop = m->go_on(next, result, io)
     m.depth = depth
     if ended.error != null && ended.error != Stop.None {
         return ended.error
@@ -161,11 +160,11 @@ fn (m: mut Machine)->emit(next: u32, result: Value, io: std::Io) !Stop {
 }
 
 // From step to step as long as each has one result.
-fn (m: mut Machine)->go_on(first: Rest, result: Value, io: std::Io) !Stop {
-    var rest: Rest = first
+fn (m: mut Machine)->go_on(first: u32, result: Value, io: std::Io) !Stop {
+    var next: u32 = first
     var v: Value = result
     for {
-        let step: Step = rest.step
+        let step: Step = m.rests[usize(next)].step
         match step {
             Step.Gather => {
                 m.heap->gather(v)
@@ -176,6 +175,7 @@ fn (m: mut Machine)->go_on(first: Rest, result: Value, io: std::Io) !Stop {
                 return
             }
             Step.Then => {
+                let rest: Rest = m.rests[usize(next)]
                 if rest.tracks || !m.is_single(step.node, rest.frame) {
                     try m->run(step.node, rest.frame, v, rest.tracks, rest.next, io)
                     return
@@ -183,6 +183,7 @@ fn (m: mut Machine)->go_on(first: Rest, result: Value, io: std::Io) !Stop {
                 v = try m->one(step.node, rest.frame, v, false, io)
             }
             Step.Update => {
+                let rest: Rest = m.rests[usize(next)]
                 let old: Value = m.kept[usize(step.place)]
                 m.kept[usize(step.place)] = NULL
                 let update: u32 = m.program.folds[usize(step.fold)].update
@@ -190,9 +191,10 @@ fn (m: mut Machine)->go_on(first: Rest, result: Value, io: std::Io) !Stop {
                     try m->run(update, rest.frame, old, rest.tracks, rest.next, io)
                     return
                 }
-                v = try m->one(update, rest.frame, old, false, io)
+                v = try m->descend(update, rest.frame, old, false, io)
             }
             Step.Bind => {
+                let rest: Rest = m.rests[usize(next)]
                 if !m->bind_variable(step.pattern, rest.frame, v) {
                     try m->bind_each(step.pattern, rest.frame, v, rest.next, io)
                     return
@@ -210,11 +212,12 @@ fn (m: mut Machine)->go_on(first: Rest, result: Value, io: std::Io) !Stop {
                 return
             }
             _ => {
+                let rest: Rest = m.rests[usize(next)]
                 try m->take_step(rest, v, io)
                 return
             }
         }
-        rest = m.rests[usize(rest.next)]
+        next = m.rests[usize(next)].next
     }
 }
 

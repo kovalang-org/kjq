@@ -21,6 +21,10 @@ fn least(counts: []Count, nodes: []u32) Count {
 // How many results each node has. A recursive function is taken to have one until its body says
 // otherwise: if it calls itself for its result, it has one or never ends.
 fn (m: mut Machine)->count_results() {
+    m.heights = List<u8>.filled(m.program.nodes.len(), 0)
+    for i, node in m.program.nodes {
+        m.heights[i] = m.height(node)
+    }
     m.counts = List<Count>.filled(m.program.nodes.len(), Count.One)
     m.pattern_counts = List<Count>.filled(m.program.patterns.len(), Count.One)
     var is_done = false
@@ -124,4 +128,56 @@ fn (m: Machine).count_of(node: Node) Count {
         }
         _ => return Count.One
     }
+}
+
+// A small tree that gives one value or raises, without running a continuation or releasing
+// the heap. Children normally precede their parent; a forward reference stays unproved.
+fn (m: Machine).height(node: Node) u8 {
+    match node {
+        Node.Identity,
+        Node.Null,
+        Node.Boolean,
+        Node.Number,
+        Node.String,
+        Node.Global,
+        Node.Variable => return 1
+        Node.Negate => return m.above([node.of])
+        Node.Field => {
+            if !node.optional {
+                return m.above([node.of])
+            }
+        }
+        Node.Index => {
+            if !node.optional {
+                return m.above([node.key, node.of])
+            }
+        }
+        Node.Binary => return m.above([node.left, node.right])
+        Node.And => return m.above([node.left, node.right])
+        Node.Or => return m.above([node.left, node.right])
+        Node.Alternative => return m.above([node.left, node.right])
+        Node.Pipe => return m.above([node.left, node.right])
+        Node.If => return m.above([node.condition, node.then, node.otherwise])
+        Node.Builtin => {
+            if node.id >= VALUE_FUNCTIONS && m.program.list(node.arguments).len() == 0 {
+                return 1
+            }
+        }
+        _ => {}
+    }
+    return 0
+}
+
+fn (m: Machine).above(children: []u32) u8 {
+    var height: u8 = 0
+    for child in children {
+        let h: u8 = m.heights[usize(child)]
+        if h == 0 || h >= 16 {
+            return 0
+        }
+        if h > height {
+            height = h
+        }
+    }
+    return height + 1
 }

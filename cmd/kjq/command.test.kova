@@ -299,3 +299,24 @@ test "only the active filter may take the next input or stop before a bad tail" 
     testing::expect(try main(["kjq", "-c", "halt", "end"], sim.io()) == 0)
     testing::expect(sim.stderr() == "")
 }
+
+test "plain and prepared fields share exact slots only on this record" (sim: testing::World) {
+    let rows: String = """
+        {"id":1,"ix":2,"id":3,"a":4,"abcdefgh":5,"abcdefghi":6,"":7}
+        {"ix":8,"iy":9,"a":10,"abcdefghj":11}
+        {"id":12,"\\u0069d":13,"a":14}
+        {"id":15,"a":16,"ix":17}
+        {}
+        """
+    try write("data", "${rows}                     ", sim.io())
+    let query: String = "[.id, .id + .a, .id == .ix, ({id:.ix}|.id), .abcdefgh, .abcdefghi, .\"\"]"
+    testing::expect(try main(["kjq", "-c", query, "data"], sim.io()) == 0)
+    testing::expect(sim.stdout() == """
+        [3,7,false,2,5,6,7]
+        [null,10,false,8,null,null,null]
+        [13,27,false,null,null,null,null]
+        [15,31,false,17,null,null,null]
+        [null,null,true,null,null,null,null]
+
+        """)
+}

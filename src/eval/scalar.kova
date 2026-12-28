@@ -181,7 +181,7 @@ fn (source: Source).member_of(input: Value) ?u32 {
 }
 
 fn (m: Machine).field(input: Value, name: u32) Value {
-    return m.heap.member(input, m.program.strings[usize(name)]) ?? NULL
+    return m.heap.field(m.inputs.reader, input, m.program.strings, name)
 }
 
 fn (m: mut Machine)->read_scalar(source: Source, input: Value, private: bool) Value!Stop {

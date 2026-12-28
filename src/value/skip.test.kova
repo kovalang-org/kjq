@@ -170,7 +170,7 @@ test "a missed step retries once in the parser and a hit clears the delay" {
     testing::expect(r->more(mut h) != null)
 }
 
-test "direct object runs commit only after the last member and never span a nested run" {
+test "bound fields commit only after the last member and never span a nested run" {
     let first: String = "{\"id\":1,\"x\":[2,3]}"
     let duplicate: String = "{\"id\":2,\"id\":3}"
     var r = Reader.over("${first}${duplicate}${first}                     ")
@@ -182,18 +182,25 @@ test "direct object runs commit only after the last member and never span a nest
         3,
     )
     var h = Heap.new()
+    let names: [_]String = ["x", "id", "id"]
+    r->bind_fields(mut h, names)
+    let mark: Mark = h->mark()
     let v: ?Value = try r->next(mut h)
     testing::expect(v != null && r.at == first.len() && r.direct != null)
-    let before: usize = h.cells.len()
-    testing::expect(r->more(mut h) == null && r.at == first.len())
-    testing::expect(h.bytes == first && h.cells.len() == before && r.parser.items.len() == 0)
-    let retry: ?Value = try r->next(mut h)
-    testing::expect(retry != null)
-    if retry != null {
-        var out = ""
-        h.write(mut out, retry, COMPACT)
-        testing::expect(out == "{\"id\":3}")
+    if v != null {
+        testing::expect(h.field(r, v, names, 0).kind == SPAN)
+        testing::expect(h.number(h.field(r, v, names, 1)) == 1.0)
     }
+    h->reset(mark)
+    let before: usize = h.cells.len()
+    let next: ?Value = r->more(mut h)
+    testing::expect(next != null && h.cells.len() == before)
+    if next != null {
+        testing::expect(next.is_same(r.parser.row))
+        testing::expect(h.field(r, next, names, 0).is_same(NULL))
+        testing::expect(h.number(h.field(r, next, names, 2)) == 3.0)
+    }
+    h->reset(mark)
     testing::expect(r->more(mut h) != null)
     for edge in [
         Read{ key: "x", child: 2, .. },
@@ -201,6 +208,7 @@ test "direct object runs commit only after the last member and never span a nest
         Read{ child: WRITE, .. },
     ] {
         r->project(List<Read>.from([Read{ key: "id", child: WHOLE, .. }, edge.clone()]), 3)
+        r->bind_fields(mut h, names)
         testing::expect(r.direct == null)
     }
 }

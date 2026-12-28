@@ -218,14 +218,14 @@ fn (h: Heap).find(v: Value, name: String) ?usize {
         }
         return null
     }
-    let run: []Value = h.cells[usize(v.at)..<v.end()]
     // An odd run starts with its compact text before the retained pairs.
-    var i: usize = run.len() & 1
-    for i < run.len() {
-        if usize(run[i].size) == name.len() && text_in(h.bytes, run[i]) == name {
+    var i: usize = usize(v.size & 1)
+    for i < usize(v.size) {
+        let key: Value = h.cells[usize(v.at) +% i]
+        if usize(key.size) == name.len() && text_in(h.bytes, key) == name {
             return i
         }
-        i += 2
+        i +%= 2
     }
     return null
 }

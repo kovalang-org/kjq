@@ -19,6 +19,7 @@ pub fn (m: mut Machine)->project_inputs() {
     let root: u32!Unbounded = plan->reads(m.program, m.program.units[0].body, need, 0)
     if root.error == null && root != value::WHOLE {
         m.inputs.reader->project(own plan.edges, root)
+        m.inputs.reader->bind_fields(mut m.heap, m.program.strings)
     }
 }
 

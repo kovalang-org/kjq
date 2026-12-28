@@ -46,7 +46,11 @@ pub fn (m: mut Machine)->print(v: Value, io: std::Io) !Stop {
         if output.is_sequence {
             output.text->push(0x1E)
         }
-        m.heap.write_in_colors(mut output.text, v, output.style, output.colors)
+        if v.has_digits() && v.is_written() && output.colors.len() == 0 {
+            output.text->append(m.heap.text(v))
+        } else {
+            m.heap.write_in_colors(mut output.text, v, output.style, output.colors)
+        }
     }
     if output.has_newlines {
         output.text->push('\n')

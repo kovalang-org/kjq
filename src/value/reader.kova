@@ -106,6 +106,7 @@ pub fn (r: mut Reader)->fill(from: mut std::Reader, io: std::Io) bool!std::IoErr
         return false
     }
     r->make_room()
+    r.parser.copied = false
     // Reuse the space of a long token without reading giant chunks thereafter.
     // make_room leaves at least half the buffer free.
     // A full step of the buffer's growth: a token would else end between two and double it once too often.

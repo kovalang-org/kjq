@@ -142,7 +142,9 @@ fn (h: mut Heap)->forget(mark: Mark, base: Mark) {
         h->wipe(mark, base)
     }
     h.cells->keep_first(base.cells)
-    h.bytes->keep_first(base.text)
+    if h.bytes.len() != base.text {
+        h.bytes->keep_first(base.text)
+    }
     h.tables->keep_first(base.tables)
     h.sealed = mark.cells
     h.releases += 1

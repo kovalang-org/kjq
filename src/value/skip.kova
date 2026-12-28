@@ -22,8 +22,7 @@ pub struct Read {
 /// OUTPUT on root or child also needs its compact JSON. Use that flag only
 /// for results going straight to an unsorted, uncoloured compact writer.
 pub fn (r: mut Reader)->project(edges: own List<Read>, root: u32) {
-    // A false hit only keeps an extra field. Exact matching is needed
-    // only to descend into the right subtree. Lists point backwards.
+    // Lists point backwards. The mask rejects misses but cannot identify a slot.
     for i in 0..<edges.len() {
         let next: u32 = edges[i].next
         var names: u64 = 0
@@ -52,31 +51,104 @@ pub fn (r: mut Reader)->project(edges: own List<Read>, root: u32) {
     }
     r.parser.edges = own edges
     r.parser.root = root
-    r.direct = r.parser.direct_names(root)
+    r.parser.row = NULL
+    r.parser.columns->clear()
+    r.direct = null
+    if root == NONE {
+        r.direct = 0
+    }
 }
 
-// A flat list of named reads can append straight into the final run:
-// a child span takes no cells, but a nested projection would split it.
-fn (p: Parser).direct_names(root: u32) ?u64 {
-    if (root & OUTPUT) != 0 || root == WHOLE {
-        return null
+// A bucket with one short key can compare the whole name in one word.
+// Longer names and collisions use the ordinary exact search of the row.
+struct Candidate {
+    cell: usize = 0,
+    size: usize = 0,
+    word: u64 = 0,
+    mask: u64 = 0,
+}
+
+/// For a consumer that finishes each record before taking another.
+/// Bind before the run mark, on the heap used for all reads. Only named
+/// reads can see the row: missing and explicit null are equivalent there.
+pub fn (r: mut Reader)->bind_fields(h: mut Heap, names: []String) {
+    let p: mut Parser = mut r.parser
+    if (p.root & OUTPUT) != 0 || p.root <= NONE {
+        return
     }
-    if root == NONE {
-        return 0
-    }
-    var edge: u32 = root
+    var keys = List<u32>.new()
+    var edge: u32 = p.root
     for edge > NONE {
         let e: Read = p.edges[usize(edge - 2)]
         if e.key == null || (e.child > NONE && e.child != WRITE) {
-            return null
+            return
         }
+        keys->push(edge - 2)
         edge = e.next
     }
-    return p.edges[usize(root - 2)].names
+    if keys.len() * 2 > LINEAR {
+        return
+    }
+    var pairs = List<Value>.new()
+    for i in 0..<keys.len() {
+        let key: ?String = p.edges[usize(keys[keys.len() - i - 1])].key
+        if key != null {
+            pairs->push(h->string(key))
+            pairs->push(NULL)
+        }
+    }
+    // The ordinary constructor folds duplicate spellings. All program
+    // string IDs for the same name get the same position below.
+    p.row = h->object(mut pairs).lent()
+    p.candidates = List<Candidate>.filled(64, Candidate{ .. })
+    var cell: usize = usize(p.row.at)
+    for cell < p.row.end() {
+        let key: String = h.text(h.cells[cell])
+        var first: u8 = '"'
+        if key.len() != 0 {
+            first = key[0]
+        }
+        let c: mut Candidate = mut p.candidates[bucket(first, key.len())]
+        if c.cell != 0 || key.len() > 8 {
+            c.size = usize.MAX
+        } else {
+            c.size = key.len()
+            for i, b in key.bytes() {
+                c.word |= u64(b) << u64(i * 8)
+                c.mask |= 255 << u64(i * 8)
+            }
+        }
+        c.cell = cell + 1
+        cell += 2
+    }
+    p.columns->clear()
+    for name in names {
+        p.columns->push(h.find(p.row, name))
+    }
+    r.direct = p.edges[usize(p.root - 2)].names
+}
+
+/// Only for a named lookup on an object. The row has a unique, nonzero
+/// cell address below the run mark. Other objects use ordinary lookup.
+pub fn (h: Heap).field(r: Reader, input: Value, names: []String, name: u32) Value {
+    let cell: ?usize
+    if input.at == r.parser.row.at && input.at != 0 {
+        cell = r.parser.columns[usize(name)]
+    } else {
+        cell = h.find(input, names[usize(name)])
+    }
+    if cell == null {
+        return NULL
+    }
+    return h.member_in(input, cell)
 }
 
 fn key_bit(first: u8, size: usize) u64 {
-    return 1 << ((u64(first) *% 7 +% u64(size)) & 63)
+    return 1 << u64(bucket(first, size))
+}
+
+fn bucket(first: u8, size: usize) usize {
+    return (usize(first) *% 7 +% size) & 63
 }
 
 // When two paths overlap keep the entire child rather than merging subtrees.
@@ -218,6 +290,26 @@ pub fn (r: Reader).is_projected() bool {
     return r.parser.root != WHOLE
 }
 
+/// A run of records may share one bounded copy of the unread bytes. Keep
+/// it until end_piece, including while reporting a failed evaluation.
+/// Don't recopy the tail after a miss, even if the next record succeeds.
+pub fn (r: mut Reader)->begin_piece(h: mut Heap, mark: Mark) Mark {
+    if r.parser.row.at == 0 || r.parser.copied || r.end - r.at > BUFFER_SIZE {
+        return mark
+    }
+    r.parser.copied = true
+    r.parser.piece = h.bytes.len() -% r.at
+    h.bytes->append(String.over(r.buffer[r.at..<r.end]))
+    return h->mark()
+}
+
+pub fn (r: mut Reader)->end_piece(h: mut Heap, mark: Mark) {
+    if r.parser.piece != null {
+        r.parser.piece = null
+        h->reset(mark)
+    }
+}
+
 /// After a complete input, take another from this piece without a refill.
 /// Only projected programs can run between steps: they cannot read ahead.
 /// On null, resume with next, which owns partial tokens and diagnostics.
@@ -271,6 +363,12 @@ fn (p: Parser).child_read() u32 {
         return NONE
     }
     if p.place == Place.Item {
+        // A single iteration edge gives every position the same demand.
+        // NONE still needs a placeholder for the number of results.
+        let edge: Read = p.edges[usize(p.read - 2)]
+        if edge.next == NONE && edge.index == null && edge.key == null && edge.child != NONE {
+            return edge.child
+        }
         return p.wanted(p.read, "", true, p.items.len() - p.first + p.keys.skipped)
     }
     if p.place == Place.MemberValue {
@@ -338,14 +436,6 @@ fn Child.record() bool {
     return false
 }
 
-fn collect<W: Walk>(p: mut Parser, h: mut Heap, v: Value) {
-    if W.record() {
-        h.cells->push(v)
-    } else {
-        p.items->push(v)
-    }
-}
-
 fn scalar(c: u8, start: usize, end: usize, shift: usize) Value {
     match c {
         '"' => return text_value(kind::STRING, start +% 1 +% shift, end -% start -% 2)
@@ -356,7 +446,8 @@ fn scalar(c: u8, start: usize, end: usize, shift: usize) Value {
     }
 }
 
-// Only append cells. Text is promoted after validation.
+// A child only appends. The root row is scratch until the close: each
+// hit replaces a whole slot, and a miss publishes neither cells nor text.
 fn (p: mut Parser)->container<W: Walk>(
     s: []u8,
     at: mut usize,
@@ -383,13 +474,13 @@ fn (p: mut Parser)->container<W: Walk>(
         if begin == s.len() || (s[begin] != '{' && s[begin] != '[') {
             return null
         }
-        shift = h.bytes.len() -% begin
+        shift = p.piece ?? (h.bytes.len() -% begin)
     }
     if W.record() && (direct == null || s[begin] == '[') {
         var end: usize = begin
         let part: ?Value = p->container<Child>(s, mut end, shift, mut h, read, left, null)
         if part != null {
-            if read != NONE {
+            if read != NONE && p.piece == null {
                 h.bytes->append(String.over(s[begin..<end]))
             }
             at.* = end
@@ -401,9 +492,11 @@ fn (p: mut Parser)->container<W: Walk>(
     }
     var first: usize = 0
     if W.record() {
-        first = h.cells.len()
-        if read != NONE {
-            h.cells->push(EMPTY_OBJECT)
+        first = usize(p.row.at)
+        var cell: usize = first +% 1
+        for cell < p.row.end() {
+            h.cells[cell] = NULL
+            cell +%= 2
         }
     } else {
         first = p.items.len()
@@ -432,6 +525,7 @@ fn (p: mut Parser)->container<W: Walk>(
     if i < s.len() && s[i] != '}' && s[i] != ']' {
         for {
             var child: u32 = NONE
+            var slot: usize = 0
             if (nest & 1) != 0 {
                 // One vector after the opening quote plus room for a
                 // closing quote, colon and the first byte of a value.
@@ -481,18 +575,36 @@ fn (p: mut Parser)->container<W: Walk>(
                 if nest == 3 && names != 0 && ascii {
                     let bit: u64 = key_bit(s[key], n)
                     if (names & bit) != 0 {
-                        if (seen & bit) != 0 || i >= s.len() {
+                        if i >= s.len() {
                             return null
                         }
-                        seen |= bit
-                        // Only containers need an exact lookup. A false hit
-                        // on a scalar just keeps an extra pair.
-                        child = WHOLE
-                        if s[i] == '[' || s[i] == '{' {
+                        if W.record() {
+                            let c: Candidate = p.candidates[bucket(s[key], n)]
+                            if c.size == n {
+                                let word: u64 = u64.from_little_endian(s[key..<(key +% 8)])
+                                if (word & c.mask) == c.word {
+                                    slot = c.cell
+                                    child = WHOLE
+                                }
+                            } else if c.size == usize.MAX {
+                                let cell: ?usize = h.find(p.row, String.over(s[key..<end]))
+                                if cell != null {
+                                    slot = first +% cell +% 1
+                                    child = WHOLE
+                                }
+                            }
+                        } else {
+                            if (seen & bit) != 0 {
+                                return null
+                            }
+                            seen |= bit
+                            child = WHOLE
+                        }
+                        if child != NONE && (s[i] == '[' || s[i] == '{') {
                             child = p.wanted(read, String.over(s[key..<end]), false, 0)
                         }
-                        if child != NONE {
-                            collect<W>(mut p, mut h, text_value(kind::STRING, key +% shift, n))
+                        if !W.record() && child != NONE {
+                            p.items->push(text_value(kind::STRING, key +% shift, n))
                         }
                     }
                 }
@@ -503,7 +615,7 @@ fn (p: mut Parser)->container<W: Walk>(
                 if !W.record() && nest == 2 && read != NONE {
                     child = p.wanted(read, "", true, p.items.len() - first)
                     if child == NONE {
-                        collect<W>(mut p, mut h, NULL)
+                        p.items->push(NULL)
                     }
                 }
             }
@@ -562,7 +674,11 @@ fn (p: mut Parser)->container<W: Walk>(
                     if v == null {
                         return null
                     }
-                    collect<W>(mut p, mut h, v)
+                    if W.record() {
+                        h.cells[slot] = v
+                    } else {
+                        p.items->push(v)
+                    }
                     child = NONE
                 } else {
                     if nest >= (1 << 32) {
@@ -584,7 +700,12 @@ fn (p: mut Parser)->container<W: Walk>(
                 }
             }
             if child != NONE {
-                collect<W>(mut p, mut h, scalar(c, start, i, shift))
+                let v: Value = scalar(c, start, i, shift)
+                if W.record() {
+                    h.cells[slot] = v
+                } else {
+                    p.items->push(v)
+                }
             }
             if i >= s.len() {
                 return null
@@ -627,22 +748,11 @@ fn (p: mut Parser)->container<W: Walk>(
         return NULL
     }
     if W.record() {
-        // The reserved header and all pairs are still contiguous.
-        let n: usize = h.cells.len() -% first -% 1
-        if n > LINEAR {
-            return null
+        if p.piece == null {
+            h.bytes->append(String.over(s[begin..<(i +% 1)]))
         }
         at.* = i +% 1
-        if n == 0 {
-            h.cells->keep_first(first)
-            return EMPTY_OBJECT
-        }
-        var result: Value = EMPTY_OBJECT
-        result.size = u32(n)
-        h.cells[first] = result
-        result.at = u64(first +% 1)
-        h.bytes->append(String.over(s[begin..<at]))
-        return result
+        return p.row
     }
     let v: Value
     if object {

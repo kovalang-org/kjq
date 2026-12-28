@@ -59,6 +59,11 @@ fn (keys: mut Keys)->add(first: u8, last: u8, len: usize) {
 struct Parser {
     edges: List<Read> = List<Read>.new(),
     root: u32 = WHOLE,
+    row: Value = NULL,
+    copied: bool = false,
+    piece: ?usize = null,
+    candidates: List<Candidate> = List<Candidate>.new(),
+    columns: List<?usize> = List<?usize>.new(),
     read: u32 = WHOLE,
     pause: usize = 0,
     delay: usize = 0,

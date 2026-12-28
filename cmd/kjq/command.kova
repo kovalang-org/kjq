@@ -234,18 +234,24 @@ fn (command: mut Command)->run_piece(mark: value::Mark, io: std::Io) u8 {
     if command.machine.inputs.failures != 0 {
         return 0
     }
+    let piece: value::Mark = command.machine.inputs.reader->begin_piece(
+        mut command.machine.heap,
+        mark,
+    )
+    var status: u8 = 0
     for !command.machine.output.is_broken && command.machine.halted == null {
         let record: ?value::Value = command.machine.inputs.reader->more(mut command.machine.heap)
         if record == null {
             break
         }
-        let status: u8 = command->run_one(record, io)
-        command.machine.heap->reset(mark)
+        status = command->run_one(record, io)
+        command.machine.heap->reset(piece)
         if status != 0 {
-            return status
+            break
         }
     }
-    return 0
+    command.machine.inputs.reader->end_piece(mut command.machine.heap, mark)
+    return status
 }
 
 // Runs the filter on an input and returns jq's exit status.

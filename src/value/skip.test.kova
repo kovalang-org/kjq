@@ -1,0 +1,69 @@
+import std::testing
+
+test "speculation can fail at any byte without changing diagnostics" (sim: testing::World) {
+    for tail in [
+        "1e",
+        "falsex",
+        "[1,]",
+        "{\"a\":3,}",
+        "\"\\q\"",
+        "\"\\ud800\"",
+        "\"x\ny\"",
+        "{\"x\":true]",
+        "[1 2]",
+        "[[[0",
+    ] {
+        // Roll back a completed child as well as the current one.
+        let s: String = "\n{\"a\":{\"x\":1},\"ignored\":${tail}}                "
+        let expected: String = try read_stream(s, s.len(), sim)
+        for n in 1..<(s.len() + 1) {
+            var r = Reader.new()
+            r->project(
+                List<Read>.from([
+                    Read{ key: "x", child: WHOLE, .. },
+                    Read{ key: "a", child: 2, .. },
+                ]),
+                3,
+            )
+            testing::expect(try r->read_with(s, n, sim) == expected)
+        }
+    }
+}
+
+test "a key bit collision rolls back completed children and only changes retry timing" {
+    let first: String = "\n{\"aa\":{\"x\":1},\"ab\":2}"
+    var r = Reader.over("${first}\n{\"aa\":{\"x\":3},\"z\":4}                ")
+    r->project(
+        List<Read>.from([Read{ key: "x", child: WHOLE, .. }, Read{ key: "aa", child: 2, .. }]),
+        3,
+    )
+    var h = Heap.new()
+    testing::expect(r->projected(mut h) == null)
+    testing::expect(r.at == 0 && r.counted == 0 && r.line == 1 && r.column == 0)
+    testing::expect(r.parser.items.len() == 0 && h.cells.len() == 0)
+    testing::expect(h.bytes.len() == 0 && h.tables.len() == 0)
+    testing::expect(r.parser.pause == 0 && r.parser.delay == 1)
+    r.at = first.len()
+    let part: ?Value = r->projected(mut h)
+    testing::expect(part != null && r.parser.delay == 0)
+    if part != null {
+        var out = ""
+        h.write(mut out, part, COMPACT)
+        testing::expect(out == "{\"aa\":{\"x\":3}}")
+    }
+    for _ in 0..<20 {
+        r.parser->miss()
+    }
+    testing::expect(r.parser.pause == 1023 && r.parser.delay == 1023)
+}
+
+test "a repeated or escaped key still wins" (sim: testing::World) {
+    for key in ["id", "\\u0069d"] {
+        let s: String = "{\"id\":1,\"other\":2,\"${key}\":3}                "
+        for n in 1..<(s.len() + 1) {
+            var r = Reader.new()
+            r->project(List<Read>.from([Read{ key: "id", child: WHOLE, .. }]), 2)
+            testing::expect(try r->read_with(s, n, sim) == "{\"id\":3,\"other\":2}\n")
+        }
+    }
+}

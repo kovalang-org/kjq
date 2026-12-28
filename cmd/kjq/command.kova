@@ -73,6 +73,13 @@ fn (command: mut Command)->run(io: std::Io) u8 {
     }
     if options.is_streamed {
         m.inputs.reader->stream(options.gives_errors)
+    } else if (
+        !options.is_slurped
+        && !options.is_raw_input
+        && !options.is_null_input
+        && !options.is_sequence
+    ) {
+        m->project_inputs()
     }
     return command->run_inputs(io)
 }

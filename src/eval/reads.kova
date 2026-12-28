@@ -1,0 +1,134 @@
+import kjq::query
+import kjq::value
+import std
+
+enum Unbounded implements std::Error {
+    ReadsAll,
+}
+
+/// For ordinary JSON only, after loading the program. Work backwards from
+/// what is needed of each result. Unknown code anywhere can read another
+/// input (even `.x | input`), so abandon the entire plan on failure.
+pub fn (m: mut Machine)->project_inputs() {
+    var plan = Plan{ .. }
+    let root: u32!Unbounded = plan->reads(m.program, m.program.units[0].body, value::WHOLE, 0)
+    if root.error == null && root != value::WHOLE {
+        m.inputs.reader->project(own plan.edges, root)
+    }
+}
+
+struct Plan {
+    edges: List<value::Read> = List<value::Read>.new(),
+    left: usize = 256,
+}
+
+// Lists can share tails: the two arms of an if receive the same demand.
+fn (p: mut Plan)->add(edge: own value::Read) u32 {
+    p.edges->push(own edge)
+    return u32(p.edges.len() + 1)
+}
+
+fn (p: mut Plan)->both(a: u32, b: u32) u32 {
+    if a == value::WHOLE || b == value::WHOLE {
+        return value::WHOLE
+    }
+    if a == value::NONE || a == b {
+        return b
+    }
+    var result: u32 = a
+    var i: u32 = b
+    for i != value::NONE {
+        if p.edges.len() >= 256 {
+            return value::WHOLE
+        }
+        var edge: value::Read = p.edges[usize(i - 2)].clone()
+        i = edge.next
+        edge.next = result
+        result = p->add(own edge)
+    }
+    return result
+}
+
+fn (p: mut Plan)->reads(q: query::Program, id: u32, need: u32, depth: usize) u32!Unbounded {
+    if depth >= 64 || p.left == 0 {
+        return Unbounded.ReadsAll
+    }
+    p.left -= 1
+    let d: usize = depth + 1
+    let node: Node = q.nodes[usize(id)]
+    match node {
+        Node.Identity => return need
+        Node.Empty, Node.Null, Node.Boolean, Node.String, Node.Number => return value::NONE
+        // Failed string and numeric lookups show only the type of the
+        // container, not its contents. Iteration errors can show the
+        // input, but only for scalars, which are never projected.
+        Node.Field => {
+            let key: String = q.strings[usize(node.name)].clone()
+            let read: u32 = p->add(value::Read{ key: own key, child: need, .. })
+            return try p->reads(q, node.of, read, d)
+        }
+        Node.Index => {
+            let key: Node = q.nodes[usize(node.key)]
+            match key {
+                Node.Number => {
+                    let index: ?u32 = u32.parse(q.numbers[usize(key.text)])
+                    // builtin::index clamps larger numbers to i32.MAX.
+                    if index != null && index <= u32(i32.MAX) {
+                        let read: u32 = p->add(value::Read{ index: index, child: need, .. })
+                        return try p->reads(q, node.of, read, d)
+                    }
+                }
+                _ => {}
+            }
+            return Unbounded.ReadsAll
+        }
+        Node.Iterate => {
+            let read: u32 = p->add(value::Read{ child: need, .. })
+            return try p->reads(q, node.of, read, d)
+        }
+        Node.Pipe => {
+            let right: u32 = try p->reads(q, node.right, need, d)
+            return try p->reads(q, node.left, right, d)
+        }
+        Node.If => {
+            let condition: u32 = try p->reads(q, node.condition, value::WHOLE, d)
+            let yes: u32 = try p->reads(q, node.then, need, d)
+            let no: u32 = try p->reads(q, node.otherwise, need, d)
+            let arms: u32 = p->both(yes, no)
+            return p->both(condition, arms)
+        }
+        Node.Binary => {
+            let a: u32 = try p->reads(q, node.left, value::WHOLE, d)
+            let b: u32 = try p->reads(q, node.right, value::WHOLE, d)
+            return p->both(a, b)
+        }
+        Node.Array => return try p->reads(q, node.body, value::WHOLE, d)
+        Node.Comma => {
+            var all: u32 = value::NONE
+            for f in q.list(node.items) {
+                let part: u32 = try p->reads(q, f, need, d)
+                all = p->both(all, part)
+            }
+            return all
+        }
+        Node.Object => {
+            let entries: []u32 = q.list(node.entries)
+            var all: u32 = value::NONE
+            for i, f in entries {
+                if i % 2 == 0 {
+                    continue
+                }
+                let key: Node = q.nodes[usize(entries[i - 1])]
+                match key {
+                    // The parser already lowers {a} to {a: .a}.
+                    Node.String => {}
+                    _ => return Unbounded.ReadsAll
+                }
+                let part: u32 = try p->reads(q, f, value::WHOLE, d)
+                all = p->both(all, part)
+            }
+            return all
+        }
+        _ => return Unbounded.ReadsAll
+    }
+}

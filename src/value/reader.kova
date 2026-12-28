@@ -140,6 +140,16 @@ fn (r: mut Reader)->read_next(h: mut Heap) ?Value!JsonError {
     if r.mark_read != null {
         try r->skip_mark()
     }
+    if r.parser.root != WHOLE && r.parser.place == Place.Top {
+        if r.parser.pause > 0 {
+            r.parser.pause -%= 1
+        } else {
+            let part: ?Value = r->projected(mut h)
+            if part != null {
+                return part
+            }
+        }
+    }
     let v: ?Value!Fault = r.parser->next(r.buffer[..<r.end], mut r.at, r.is_ended, mut h)
     if v.error == null {
         return v

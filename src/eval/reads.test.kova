@@ -1,0 +1,77 @@
+import kjq::value
+import std
+import std::testing
+import kjq::query
+
+// Look before evaluation too: a test that kept every input whole would
+// otherwise pass even if the optimization never ran.
+fn projected(source: String, input: String, io: std::Io) String {
+    var m = Machine.new()
+    let loaded: !query::Refused = m->load(source, [], [], io)
+    if loaded.error != null {
+        panic("${loaded.error.messages[0]}")
+    }
+    m.inputs = Inputs.over("${input}                ")
+    m->project_inputs()
+    let v: ?Value!value::JsonError = m.inputs.reader->next(mut m.heap)
+    if v.error != null {
+        return "${v.error}"
+    }
+    var out = ""
+    if v != null {
+        m.heap.write(mut out, v, value::COMPACT)
+    }
+    return out
+}
+
+test "whole observations and uncertain reads disable projection" (sim: testing::World) {
+    let input: String = "{\"a\":1,\"b\":2,\"other\":3}"
+    for f in [
+        ".",
+        "select(.a)",
+        "keys",
+        "length",
+        ".a | input",
+        ". as $x | $x.a",
+        "getpath([\"a\"])",
+        ".[.b]",
+        ". + .a",
+        ".a, .",
+    ] {
+        testing::expect(projected(f, input, sim.io()) == input)
+    }
+}
+
+test "plan only array positions the evaluator reads literally" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let input: String = "[1,2,3]"
+    testing::expect(projected(".[2147483647]", input, io) == "[null,null,null]")
+    // Larger integer indexes can read element 2147483647 instead.
+    for f in [".[2147483648]", ".[4294967295]", ".[4294967296]", ".[1.5]", ".[-1]"] {
+        testing::expect(projected(f, input, io) == input)
+    }
+}
+
+test "skip whitespace and UTF-8 only where decoding is unobservable" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let s: String = "{\n  \"id\" \t:\r1 , \"é\": 2, \"z\": [ \"東京\", {   } ] \n}"
+    testing::expect(projected(".id", s, io) == "{\"id\":1}")
+    testing::expect(projected(".\"é\"", s, io) == "{\"id\":1,\"é\":2,\"z\":[\"東京\",{}]}")
+}
+
+test "bounded reads preserve keys, positions and iteration order" (sim: testing::World) {
+    let io: std::Io = sim.io()
+    let rows: String = "[{\"x\":1,\"z\":2},{\"y\":3,\"x\":4}]"
+    testing::expect(projected(".[1].x", rows, io) == "[null,{\"x\":4}]")
+    testing::expect(projected(".[] | .x", rows, io) == "[{\"x\":1},{\"x\":4}]")
+    let record: String = "{\"a\":1,\"b\":{\"x\":3,\"y\":4},\"c\":5,\"d\":6}"
+    testing::expect(
+        projected("select(.a > 0) | {c, t:.b.x}", record, io)
+        == "{\"a\":1,\"b\":{\"x\":3},\"c\":5}",
+    )
+    testing::expect(projected(".b | (.x, .y)", record, io) == "{\"b\":{\"x\":3,\"y\":4}}")
+    testing::expect(
+        projected(".[] | .x", "{\"b\":{\"x\":1,\"a\":0},\"a\":{}}", io)
+        == "{\"b\":{\"x\":1},\"a\":{}}",
+    )
+}

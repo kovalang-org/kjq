@@ -1,0 +1,533 @@
+import kjq::text
+import kjq::kind
+
+// Reads are lists of edges. 0 wants everything, 1 nothing, n >= 2
+// the list starting at edges[n - 2]. Neither key nor index means `.[]`.
+pub const WHOLE: u32 = 0
+pub const NONE: u32 = 1
+
+pub struct Read {
+    // Filled by project: possible key hashes, and the subset requiring
+    // an exact lookup to decide which paths to take below the key.
+    pub ascii_only: bool = true,
+    pub names: u64 = 0,
+    pub nested: u64 = 0,
+    pub key: ?String = null,
+    pub index: ?u32 = null,
+    pub child: u32,
+    pub next: u32 = NONE,
+}
+
+/// Before reading ordinary JSON. Only the paths in `edges` may be used afterwards.
+/// The first edge has index 2. Each next/child is an earlier index, WHOLE
+/// (child only), or NONE. An edge with neither key nor index reads every child.
+pub fn (r: mut Reader)->project(edges: own List<Read>, root: u32) {
+    // A false hit only keeps an extra field. Exact matching is needed
+    // only to descend into the right subtree. Lists point backwards.
+    for i in 0..<edges.len() {
+        let next: u32 = edges[i].next
+        var names: u64 = 0
+        var nested: u64 = 0
+        if next > NONE {
+            edges[i].ascii_only = edges[usize(next - 2)].ascii_only
+            names = edges[usize(next - 2)].names
+            nested = edges[usize(next - 2)].nested
+        }
+        let key: ?String = edges[i].key
+        var bit: u64 = 0
+        if key != null {
+            for c in key.bytes() {
+                if c >= 128 {
+                    edges[i].ascii_only = false
+                }
+            }
+            if key.len() == 0 {
+                bit = key_bit('"', 0)
+            } else {
+                bit = key_bit(key[0], key.len())
+            }
+        } else if edges[i].index == null {
+            edges[i].ascii_only = false
+            bit = ~u64(0)
+        }
+        edges[i].names = names | bit
+        if edges[i].child > NONE {
+            nested |= bit
+        }
+        edges[i].nested = nested
+    }
+    r.parser.edges = own edges
+    r.parser.root = root
+}
+
+fn key_bit(first: u8, size: usize) u64 {
+    return 1 << ((u64(first) *% 7 +% u64(size)) & 63)
+}
+
+// When two paths overlap keep the entire child rather than merging subtrees.
+fn (p: Parser).wanted(read: u32, name: String, item: bool, index: usize) u32 {
+    var at: u32 = read
+    var found: u32 = NONE
+    for at > NONE {
+        let edge: Read = p.edges[usize(at - 2)]
+        at = edge.next
+        if edge.key != null && (item || edge.key != name) {
+            continue
+        }
+        if edge.index != null && (!item || usize(edge.index) != index) {
+            continue
+        }
+        // Even an unused child can be needed for the number of results.
+        if found != NONE || edge.child <= NONE {
+            return WHOLE
+        }
+        found = edge.child
+    }
+    return found
+}
+
+// No UTF-8 check is needed in discarded strings: jq replaces malformed
+// bytes only after finding the quote. Keep controls and escapes checked.
+// Zero means fall back, including at the end of a piece.
+fn quote_at(
+    s: []u8,
+    from: usize,
+    discard: bool,
+    least: u8x16,
+    count: u8x16,
+    quote: u8x16,
+    slash: u8x16,
+) usize {
+    var limit: u8x16 = count
+    if discard {
+        limit = u8x16.filled(224)
+    }
+    var i: usize = from
+    for i +% 16 <= s.len() {
+        let b: u8x16 = u8x16.load(s[i..<(i +% 16)])
+        let stop: mask8x16 = (b -% least >= limit) | (b == quote) | (b == slash)
+        let hit: ?usize = stop.first()
+        if hit != null {
+            i +%= hit
+            if s[i] == '"' {
+                return i
+            }
+            // No decoding needed for an unused string. Unicode escapes
+            // (including surrogate pairs) still go to the normal parser.
+            if discard && s[i] == '\\' && i + 1 < s.len() {
+                match s[i + 1] {
+                    '"', '\\', '/', 'n', 't', 'b', 'r', 'f' => {
+                        i +%= 2
+                        continue
+                    }
+                    _ => {}
+                }
+            }
+            break
+        }
+        i +%= 16
+    }
+    return 0
+}
+
+// Only an unescaped key with a non-ASCII byte is known not to match
+// an ASCII name: UTF-8 repair cannot turn it into ASCII.
+fn foreign_end(s: []u8, from: usize) usize {
+    var high = false
+    for i in from..<s.len() {
+        let c: u8 = s[i]
+        if c == '"' && high {
+            return i
+        }
+        if c < 32 || c == '\\' || c == '"' {
+            break
+        }
+        high = high || c >= 128
+    }
+    return 0
+}
+
+// The common run after a comma or colon is a single space.
+fn spaces(s: []u8, at: usize) usize {
+    if at +% 1 < s.len() && s[at] == ' ' && s[at +% 1] > 32 {
+        return at +% 1
+    }
+    return run_end(s, at)
+}
+
+fn nonspace(b: u8x16) ?usize {
+    let ws: mask8x16 = (
+        (b == u8x16.filled(' '))
+        | (b -% u8x16.filled('\t') < u8x16.filled(2))
+        | (b == u8x16.filled('\r'))
+    )
+    return (~ws).first()
+}
+
+// Keep the first vector inline for indentation and short runs.
+fn run_end(s: []u8, at: usize) usize {
+    if at +% 16 <= s.len() {
+        let end: ?usize = nonspace(u8x16.load(s[at..<(at +% 16)]))
+        if end != null {
+            return at +% end
+        }
+    }
+    return long_end(s, at)
+}
+
+fn long_end(s: []u8, at: usize) usize {
+    var i: usize = at
+    for i +% 16 <= s.len() {
+        let end: ?usize = nonspace(u8x16.load(s[i..<(i +% 16)]))
+        if end != null {
+            return i +% end
+        }
+        i +%= 16
+    }
+    for i < s.len() && is_space(s[i]) {
+        i +%= 1
+    }
+    return i
+}
+
+// After repeated misses, try less often. The first miss (often a piece
+// boundary) costs no skipped attempts. Only the choice of parser changes.
+fn (p: mut Parser)->miss() {
+    p.pause = p.delay
+    if p.delay < 1023 {
+        p.delay = p.delay * 2 + 1
+    }
+}
+
+// At top level there is no pending container state. Never consume a
+// byte on failure: the ordinary parser owns errors and partial tokens.
+fn (r: mut Reader)->projected(h: mut Heap) ?Value {
+    let s: []u8 = r.buffer[..<r.end]
+    var i: usize = r.at
+    if i == s.len() {
+        return null
+    }
+    if s[i] == '\n' {
+        i +%= 1
+    }
+    if i < s.len() && s[i] <= 32 {
+        i = run_end(s, i)
+    }
+    if i == s.len() {
+        return null
+    }
+    if s[i] != '{' && s[i] != '[' {
+        r.parser->miss()
+        return null
+    }
+    let start: usize = i
+    let cells: usize = h.cells.len()
+    let read: u32 = r.parser.root
+    let shift: usize = h.bytes.len() -% i
+    let part: ?Value = r.parser->container(s, mut i, shift, mut h, read, 32)
+    if part == null {
+        r.parser->miss()
+        r.parser.items->clear()
+        h.cells->keep_first(cells)
+        return null
+    }
+    r.parser.delay = 0
+    h.bytes->append(String.over(s[start..<i]))
+    r.at = i
+    return part
+}
+
+// A top-level array need not fit in a single piece to project its items.
+// Each call starts at depth one at most. Both the call stack and the bit
+// stack below hold up to 32 containers, well below jq's depth limit.
+fn (p: mut Parser)->projected_item(s: []u8, at: mut usize, shift: usize, h: mut Heap) ?Value {
+    let read: u32 = p.wanted(p.root, "", true, p.items.len())
+    if read == WHOLE {
+        return null
+    }
+    let cells: usize = h.cells.len()
+    let first: usize = p.items.len()
+    var i: usize = at
+    let v: ?Value = p->container(s, mut i, shift, mut h, read, 32)
+    if v == null {
+        p->miss()
+        p.items->keep_first(first)
+        h.cells->keep_first(cells)
+    } else {
+        p.delay = 0
+        at.* = i
+    }
+    return v
+}
+
+// Only append cells. The ordinary parser copies the text as usual on success;
+// on failure there is no text or hash table to undo.
+fn (p: mut Parser)->container(
+    s: []u8,
+    at: mut usize,
+    shift: usize,
+    h: mut Heap,
+    read: u32,
+    left: usize,
+) ?Value {
+    if left == 0 {
+        return null
+    }
+    let first: usize = p.items.len()
+    // One bit per open container, low bit for the innermost. Only
+    // demanded children need another call, and thus a separate run.
+    let object: bool = s[at] == '{'
+    var nest: u64 = 2 | u64(u8(object))
+    var i: usize = at + 1
+    var names: u64 = 0
+    var nested: u64 = 0
+    if read > NONE {
+        names = p.edges[usize(read - 2)].names
+        nested = p.edges[usize(read - 2)].nested
+    }
+    let least: u8x16 = u8x16.filled(32)
+    let count: u8x16 = u8x16.filled(95)
+    let quote: u8x16 = u8x16.filled('"')
+    let zero: u8x16 = u8x16.filled('0')
+    let ten: u8x16 = u8x16.filled(10)
+    let slash: u8x16 = u8x16.filled('\\')
+    var seen: u64 = 0
+    if i < s.len() && s[i] <= 32 {
+        i = run_end(s, i)
+    }
+    if i < s.len() && s[i] != '}' && s[i] != ']' {
+        for {
+            var child: u32 = NONE
+            if (nest & 1) != 0 {
+                // One vector after the opening quote plus room for a
+                // closing quote, colon and the first byte of a value.
+                if i +% 20 > s.len() || s[i] != '"' {
+                    return null
+                }
+                let b: u8x16 = u8x16.load(s[(i +% 1)..<(i +% 17)])
+                let stop: mask8x16 = (b -% least >= count) | (b == quote) | (b == slash)
+                let n: usize = stop.first() ?? 16
+                var end: usize = i +% 1 +% n
+                var bit: u64 = 0
+                if s[end] == '"' {
+                    bit = key_bit(s[i +% 1], n)
+                } else {
+                    end = quote_at(s, end, false, least, count, quote, slash)
+                    if end != 0 {
+                        bit = key_bit(s[i +% 1], end -% i -% 1)
+                    } else {
+                        if nest == 3 && read > NONE && !p.edges[usize(read - 2)].ascii_only {
+                            return null
+                        }
+                        end = foreign_end(s, i +% 1)
+                        if end == 0 {
+                            return null
+                        }
+                    }
+                    if end +% 2 >= s.len() {
+                        return null
+                    }
+                }
+                if nest == 3 && (names & bit) != 0 {
+                    if (seen & bit) != 0 {
+                        return null
+                    }
+                    seen |= bit
+                    child = WHOLE
+                    if (nested & bit) != 0 {
+                        child = p.wanted(read, String.over(s[(i +% 1)..<end]), false, 0)
+                    }
+                    if child != NONE {
+                        p.items->push(text_value(kind::STRING, i +% 1 +% shift, end -% i -% 1))
+                    }
+                }
+                i = end +% 1
+                if s[i] != ':' {
+                    i = run_end(s, i)
+                    if i +% 1 >= s.len() || s[i] != ':' {
+                        return null
+                    }
+                }
+                i +%= 1
+                if s[i] <= 32 {
+                    i = spaces(s, i)
+                }
+            } else if nest == 2 && read != NONE {
+                child = p.wanted(read, "", true, p.items.len() - first)
+                if child == NONE {
+                    p.items->push(NULL)
+                }
+            }
+            // As for keys, leave a complete vector after the first byte.
+            if i +% 17 > s.len() {
+                return null
+            }
+            let start: usize = i
+            let c: u8 = s[i]
+            if c == '"' {
+                let b: u8x16 = u8x16.load(s[(i +% 1)..<(i +% 17)])
+                let stop: mask8x16 = (b -% least >= count) | (b == quote) | (b == slash)
+                let n: usize = stop.first() ?? 16
+                i +%= n +% 1
+                if n == 16 || s[i] != '"' {
+                    i = quote_at(s, i, child == NONE, least, count, quote, slash)
+                    if i == 0 {
+                        return null
+                    }
+                }
+                i +%= 1
+            } else if c -% '1' < 9 {
+                // A nonzero digit and up to 15 further digits are plain.
+                // A longer run, or anything else not followed immediately
+                // by a legal separator below, goes to the normal parser.
+                let b: u8x16 = u8x16.load(s[i..<(i +% 16)])
+                i +%= ((b -% zero) >= ten).first() ?? 16
+                if s[i] == '.' {
+                    i = text::plain_number_end(s, start)
+                    if i == start {
+                        return null
+                    }
+                }
+            } else if c == '[' || c == '{' {
+                if child != NONE {
+                    if child == WHOLE {
+                        return null
+                    }
+                    var next: usize = i
+                    let v: ?Value = p->container(s, mut next, shift, mut h, child, left - 1)
+                    i = next
+                    if v == null {
+                        return null
+                    }
+                    p.items->push(v)
+                    child = NONE
+                } else {
+                    if nest >= (1 << 32) {
+                        return null
+                    }
+                    nest = (nest << 1) | u64(u8(c == '{'))
+                    i +%= 1
+                    if s[i] <= 32 {
+                        i = run_end(s, i)
+                    }
+                    if i < s.len() && s[i] != '}' && s[i] != ']' {
+                        continue
+                    }
+                }
+            } else {
+                i = other_end(s, i)
+                if i == 0 {
+                    return null
+                }
+            }
+            if child != NONE {
+                match c {
+                    '"' => {
+                        p.items->push(
+                            text_value(kind::STRING, start +% 1 +% shift, i -% start -% 2),
+                        )
+                    }
+                    't' => p.items->push(TRUE)
+                    'f' => p.items->push(FALSE)
+                    'n' => p.items->push(NULL)
+                    _ => p.items->push(text_value(kind::NUMBER, start +% shift, i -% start))
+                }
+            }
+            if i >= s.len() {
+                return null
+            }
+            if s[i] != ',' {
+                for {
+                    if s[i] <= 32 {
+                        i = run_end(s, i)
+                        if i >= s.len() {
+                            return null
+                        }
+                    }
+                    if s[i] == ',' || nest < 4 {
+                        break
+                    }
+                    if s[i] != closing_for(nest) {
+                        return null
+                    }
+                    nest >>= 1
+                    i +%= 1
+                    if i >= s.len() {
+                        return null
+                    }
+                }
+                if s[i] != ',' {
+                    break
+                }
+            }
+            i +%= 1
+            if i < s.len() && s[i] <= 32 {
+                i = spaces(s, i)
+            }
+        }
+    }
+    if i >= s.len() || s[i] != closing_for(nest) {
+        return null
+    }
+    at.* = i +% 1
+    if read == NONE {
+        return NULL
+    }
+    let v: Value
+    if object {
+        if p.items.len() - first > LINEAR {
+            return null
+        }
+        if p.items.len() == first {
+            return EMPTY_OBJECT
+        }
+        // As add_run, with no tables, holes, lent values or spare cells.
+        // For a few cells, pushing costs less than a bulk append.
+        var result: Value = EMPTY_OBJECT
+        result.size = u32(p.items.len() - first)
+        h.cells->push(result)
+        result.at = u64(h.cells.len())
+        for x in p.items[first..] {
+            h.cells->push(x)
+        }
+        v = result
+    } else {
+        v = h->add_run(kind::ARRAY, p.items[first..], false)
+    }
+    p.items->keep_first(first)
+    return v
+}
+
+fn closing_for(nest: u64) u8 {
+    if (nest & 1) == 0 {
+        return ']'
+    }
+    return '}'
+}
+
+fn other_end(s: []u8, i: usize) usize {
+    match s[i] {
+        't' => {
+            if s[i..].starts_with("true") {
+                return i + 4
+            }
+        }
+        'f' => {
+            if s[i..].starts_with("false") {
+                return i + 5
+            }
+        }
+        'n' => {
+            if s[i..].starts_with("null") {
+                return i + 4
+            }
+        }
+        _ => {
+            let end: usize = text::plain_number_end(s, i)
+            if end > i {
+                return end
+            }
+        }
+    }
+    return 0
+}

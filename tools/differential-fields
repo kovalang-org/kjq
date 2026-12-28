@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Compare field projections against jq. Send one small packet per reader fill (Linux)."""
+import argparse
+import collections
+import multiprocessing
+import random
+import sys
+import socket
+import subprocess
+
+sys.dont_write_bytecode = True
+import oracle
+
+
+KEYS = [b'"a"', b'"b"', b'"c"', b'"id"', b'"unused"', br'"\u0061"', br'"\u0069d"', '"é"'.encode()]
+ATOMS = [b'null', b'true', b'false', b'0', b'-42', b'3.25', b'2e-4', b'""', b'"text"',
+         br'"\u00e9"', br'"\ud83d\ude00"', br'"a\\\"b"', '"é😀"'.encode()]
+BAD = [b'', b',', b']', b'}', b'\n', b':', b'01x', b'nul', b'truex', b'1e', b'\xff', b'"\xff"',
+       b'"\x01"', br'"\q"', br'"\ud800"', br'"\uxxxx"', b'[1,]', b'{"a":2,}']
+
+
+# Include edge code points, stray continuations, overlong encodings,
+# surrogates, out-of-range leaders and every kind of truncated sequence.
+BYTES = [c.encode() for c in '\x7f\x80\u07ff\u0800\ud7ff\ue000\ufffd\uffff\U00010000\U0010ffff']
+BYTES += [bytes.fromhex(x) for x in ('80', 'bf', 'c080', 'c1bf', 'e08080', 'eda080', 'edbfbf',
+                                    'f0808080', 'f4908080', 'f5808080', 'fe', 'ff', 'c2',
+                                    'e1', 'e180', 'f1', 'f180', 'f18080', 'c26180', 'f1816180')]
+SPACE = [b'', b' ', b'\t', b'\r', b'\n', b'\r\n', b' \n\t\r', b' ' * 32]
+
+
+def case(seed):
+    r = random.Random(seed)
+    pick = r.choice
+    keys, atoms = (KEYS, ATOMS) if r.randrange(2) else (KEYS[:5], ATOMS[:6] + ATOMS[7:9])
+
+    varied = r.randrange(3) == 0
+
+    def ws():
+        return pick(SPACE) if varied else b''
+
+    def joined(left, items, right):
+        return left + ws() + (ws() + b',' + ws()).join(items) + ws() + right
+
+    def value(depth):
+        if depth == 0 or r.randrange(3) == 0:
+            return pick(atoms)
+        if r.randrange(3):
+            return obj(depth)
+        return joined(b'[', (value(depth - 1) for _ in range(r.randrange(4))), b']')
+
+    def obj(depth):
+        pairs = (pick(keys) + ws() + b':' + ws() + value(depth - 1) for _ in range(r.randrange(1, 5)))
+        return joined(b'{', pairs, b'}')
+
+    def field():
+        return pick(['.a', '.b', '.c', '.id', '."é"', '.[0]', '.[2]', '.[]?', '.a.b?', '.b[]?.id?'])
+
+    a, b, c = field(), field(), field()
+    query = pick([a, f'{a} | {b}', f'{a}, {b}', f'[{a} | {b}]', f'{{a, id, x: {a}, y: {b}}}',
+                  f'select({a} > 0) | {b}', f'select({a} == {b}) | {{id, x: {c}}}',
+                  f'if {a} then {b} else {c} end', f'.[]? | select({a}) | {b}', f'{{a, b: {b}}}'])
+    data = obj(3) if r.randrange(4) else value(3)
+    if r.randrange(3) == 0:
+        text = pick(BYTES) + pick([b'', b'', b'x', pick(BYTES)])
+        query = pick(['.id', '.id', '.a', '."�"', '."�x"', '.[]', query])
+        data = joined(b'{', [b'"id":1', b'"' + text + b'":"' + text + b'"', b'"a":"' + text + b'"'], b'}')
+    if r.randrange(2):
+        i = r.randrange(len(data))
+        data = pick([data[:i], data[:i] + pick(BAD + BYTES) + data[i + 1:],
+                     data[:i] + pick(SPACE[1:]) + data[i:],
+                     b'{"unused":' + pick(BAD) + b',"id":' + data + b'}'])
+        # A split decimal or an early closing bracket can otherwise
+        # produce several documents. Keep mutations inside one member,
+        # so an error on a later line is a parse error, not a runtime
+        # diagnostic that depends on how far the reader looked ahead.
+        data = b'{"record":' + data + b'}'
+        query = f'.record | ({query})'
+    # Vary line numbers without depending on how far past a result either
+    # CLI reads ahead for runtime diagnostics. Parse positions use every byte.
+    data = b'\n' * r.randrange(3) + data
+    # Include pieces large enough to exercise the speculative reader as well as
+    # one-byte cuts through literals, escapes and multibyte characters.
+    size = pick([1, 3, 8, 16, 32, 64, 128])
+    # Also let complete compact records through in a single piece, with a
+    # boundary on each side. Most very short pieces require the full parser.
+    if r.randrange(3) == 0:
+        return query, [b' ', data + b' ' * 16, b' ']
+    parts = []
+    while data:
+        n = r.randint(1, size)
+        parts.append(data[:n])
+        data = data[n:]
+    return query, parts
+
+
+def compare(group):
+    first, end, program = group
+    counts = collections.Counter()
+    for seed in range(first, end):
+        query, parts = case(seed)
+        args = ['-ce', query]
+        want = subprocess.run([oracle.JQ, *args], input=b''.join(parts), capture_output=True, env=oracle.ENVIRONMENT, close_fds=False)
+        # SOCK_SEQPACKET preserves boundaries, unlike a pipe. Limit the
+        # number of sends so all packets fit before the reader starts.
+        reader, writer = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        with reader, writer:
+            writer.setblocking(False)
+            for part in [*parts[:64], b''.join(parts[64:])]:
+                if part:
+                    writer.sendall(part)
+            writer.shutdown(socket.SHUT_WR)
+            got = subprocess.run([program, *args], stdin=reader, capture_output=True, env=oracle.ENVIRONMENT, close_fds=False)
+        if (want.returncode < 0 or want.returncode != got.returncode or want.stdout != got.stdout
+                or want.stderr != got.stderr):
+            return seed, query, parts, want, got
+        counts['parse error' if b'parse error:' in want.stderr else 'evaluation error' if want.stderr else 'valid'] += 1
+    return counts
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('program', nargs='?', default=str(oracle.KJQ))
+    p.add_argument('--seed', type=int, default=0)
+    p.add_argument('--count', type=int, default=200000)
+    p.add_argument('--jobs', type=int, default=2)
+    args = p.parse_args()
+    end = args.seed + args.count
+    groups = ((i, min(i + 500, end), args.program) for i in range(args.seed, end, 500))
+    counts = collections.Counter()
+    with multiprocessing.Pool(args.jobs, oracle.start_worker) as pool:
+        for result in pool.imap(compare, groups):
+            if not isinstance(result, collections.Counter):
+                sys.exit(f'difference (seed, filter, pieces, jq, program): {result}')
+            counts += result
+            if counts.total() % 10000 == 0:
+                print(counts.total(), flush=True)
+    print(f'{counts.total()} compared, seeds {args.seed}..{end - 1}, {dict(counts)}, 0 differ')
+
+
+if __name__ == '__main__':
+    main()

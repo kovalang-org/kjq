@@ -1,3 +1,7 @@
+## kjq 0.2.2
+
+Build from source with Kova 0.3.3.
+
 ## kjq 0.2.1
 
 - The command skips fields the filter doesn't read and can copy unchanged JSON straight to compact output. Sorting, arithmetic and counting characters also do less work. On 38 public benchmarks, 0.2.1 built with Kova 0.3.2 runs 1.7x faster than 0.2.0 built with Kova 0.3.0; it takes 0.05 seconds longer to compile.

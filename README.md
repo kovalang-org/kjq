@@ -27,7 +27,7 @@ printf '%s\n' '"pear,apple"' | kjq 'split(",") | sort[]'
 Each [release](https://github.com/kovalang-org/kjq/releases) has a `kjq-<version>-<platform>.tar.gz` archive with `kjq.h`, static and shared libraries and a `pkg-config` file. You can link it without installing Kova.
 
 ```sh
-v=0.2.1 p=linux-x86_64   # or linux-arm64, macos-arm64
+v=0.2.2 p=linux-x86_64   # or linux-arm64, macos-arm64
 d=kjq-$v-$p
 curl -fLO https://github.com/kovalang-org/kjq/releases/download/v$v/$d.tar.gz
 curl -fLO https://github.com/kovalang-org/kjq/releases/download/v$v/SHA256SUMS
@@ -70,10 +70,10 @@ cc -std=c11 -I"$d" main.c "$d/libkjq.a" -lm -pthread -o app
 
 ### From Kova
 
-In a Kova v0.3.2 package, add the dependency, save the example as `src/main.kova` and run `kova run`.
+In a Kova v0.3.3 package, add the dependency, save the example as `src/main.kova` and run `kova run`.
 
 ```sh
-kova add https://github.com/kovalang-org/kjq@0.2.1
+kova add https://github.com/kovalang-org/kjq@0.2.2
 ```
 
 ```kova
@@ -206,10 +206,10 @@ Found a bug? Open an issue with the version, your platform, the smallest input t
 
 ### Build From Source
 
-You need a C compiler and [Kova](https://github.com/kovalang-org/kova) v0.3.2. From the repository root:
+You need a C compiler and [Kova](https://github.com/kovalang-org/kova) v0.3.3. From the repository root:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/kovalang-org/kova/v0.3.2/install.sh | KOVA_VERSION=0.3.2 sh
+curl -fsSL https://raw.githubusercontent.com/kovalang-org/kova/v0.3.3/install.sh | KOVA_VERSION=0.3.3 sh
 tools/kova build --release
 tools/kova test --release
 ```

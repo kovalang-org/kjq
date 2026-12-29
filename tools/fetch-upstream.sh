@@ -52,17 +52,17 @@ echo "upstream/jq/jq: $(upstream/jq/jq --version)"
 
 if [[ ${1:-} == --jq-only ]]; then exit 0; fi
 
-# bjq v0.0.19, in the repository of the Blood language.
+# bjq v0.0.26, in the repository of the Blood language.
 if [ ! -d upstream/bjq/apps/bjq ]; then
-  download https://github.com/anomalyco/blood/archive/refs/tags/v0.0.19.tar.gz \
-    3e63ea13f5e72df13263e733975a7276aa9685b774a0806da41d4df758cc7859 "$work/blood-0.0.19.tar.gz"
+  download https://github.com/anomalyco/blood/archive/refs/tags/v0.0.26.tar.gz \
+    9f8c3d6cc20dab58c10172449c97c37328db9f6a08522da2ee43ab48b96d862b "$work/blood-0.0.26.tar.gz"
   rm -rf upstream/bjq
   mkdir upstream/bjq
-  tar -xzf "$work/blood-0.0.19.tar.gz" -C upstream/bjq --strip-components=1 \
-    blood-0.0.19/LICENSE blood-0.0.19/apps/bjq blood-0.0.19/pkg/regex
+  tar -xzf "$work/blood-0.0.26.tar.gz" -C upstream/bjq --strip-components=1 \
+    blood-0.0.26/LICENSE blood-0.0.26/apps/bjq blood-0.0.26/pkg/regex
   echo 'Workspace { members: ["apps/bjq", "pkg/regex"] }' >upstream/bjq/workspace.blood
 fi
-echo "upstream/bjq/apps/bjq: v0.0.19"
+echo "upstream/bjq/apps/bjq: v0.0.26"
 
 $measure || exit 0
 
@@ -99,10 +99,10 @@ if [ ! -x upstream/bjq/bjq ]; then
     echo "bjq not built: Blood's compiler is fetched for x86-64 Linux only; give tools/measure a bjq of your own" >&2
     exit 0
   fi
-  download https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz \
-    1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8 "$work/blood-0.0.19-linux-x86_64.tar.gz"
+  download https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz \
+    48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 "$work/blood-0.0.26-linux-x86_64.tar.gz"
   mkdir -p upstream/blood
-  tar -xzf "$work/blood-0.0.19-linux-x86_64.tar.gz" -C upstream/blood
+  tar -xzf "$work/blood-0.0.26-linux-x86_64.tar.gz" -C upstream/blood
   blood=$(pwd -P)/upstream/blood
   (cd upstream/bjq && HOME=$blood BLOOD_BUILD_JOBS=$jobs "$blood/blood" build --release bjq.main -o bjq) \
     >"$work/bjq-build.log" 2>&1 || { tail -n 20 "$work/bjq-build.log" >&2; exit 1; }

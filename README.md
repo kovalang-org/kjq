@@ -107,7 +107,7 @@ kjq 0.2.2 with Kova 0.3.3 and bjq with Blood 0.0.26 on 29 December 2026, the oth
 </picture>
 </p>
 
-Further right means faster to build and higher means faster to run, both relative to jq (C) on logarithmic scales.
+Further right means faster to run and higher means faster to build, both relative to jq (C) on logarithmic scales.
 
 Run time is the geometric mean across the 38 benchmarks published by the authors of other jq implementations: 30 from [jaq](https://github.com/01mf02/jaq), 5 from zq and 3 from Blood. gojq hit the CPU limit (120 seconds) once, so its run time is a lower bound.
 
